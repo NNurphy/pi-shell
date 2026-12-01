@@ -8,7 +8,7 @@ English · **[简体中文](README.md)**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node: ≥22.19](https://img.shields.io/badge/node-%E2%89%A522.19-green.svg)](https://nodejs.org)
-[![Tests: 230/230](https://img.shields.io/badge/tests-230%2F230-brightgreen.svg)](bridge/test)
+[![Tests: 242/242](https://img.shields.io/badge/tests-242%2F242-brightgreen.svg)](bridge/test)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-success.svg)](bridge/package.json)
 [![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-tested-informational.svg)](#faq)
 
@@ -263,8 +263,8 @@ Developed and tested on Windows 11 + Node 24; other platforms are not systematic
 | **Verify it** (what, how long, criteria) | [`docs/06-traceability-and-test.md`](docs/06-traceability-and-test.md) |
 | **Troubleshoot / release / roll back** | [`docs/RUNBOOK.md`](docs/RUNBOOK.md) |
 | **See what's in this release** | [`CHANGELOG.md`](CHANGELOG.md), [`RELEASE-NOTES.md`](RELEASE-NOTES.md), [`docs/WHATS-NEW.md`](docs/WHATS-NEW.md) |
-| **See proof it really ran** | [`bridge/test/`](bridge/test) (unit tests, fixture sessions only — `cd bridge && npm test` should print **230/230**) |
-| **Bail out** | stop process → delete the clone → `git clone` again → `cd bridge && npm test` (expect 230/230) |
+| **See proof it really ran** | [`bridge/test/`](bridge/test) (unit tests, fixture sessions only — `cd bridge && npm test` should print **242/242**) |
+| **Bail out** | stop process → delete the clone → `git clone` again → `cd bridge && npm test` (expect 242/242) |
 
 More background (Chinese): contract & measured facts (`docs/03-design.md`, the single source of truth), requirements & acceptance (`docs/02-prd.md`), decision log (`docs/05-decisions-and-open-questions.md`), glossary (`docs/00-glossary.md`), product brief (`docs/PRODUCT-BRIEF.md`), visual system (`docs/DESIGN-SYSTEM.md`).
 
