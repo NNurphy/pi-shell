@@ -244,8 +244,12 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     if (c.sessionPath && !samePath(c.sessionPath, session.path)) markRestored("");
     c.attachSessionRef = session;
     c.setAttachState("viewing");
+    // attach-coalesce：连发 open 时只认最后一次的结果 —— 先发的那次若后到（大文件读得慢），
+    // 不能把新会话的画面覆盖回旧会话（桥侧合并的是切换，这里是渲染的同一口径）。
+    const openSeq = (c.openSeq = (c.openSeq || 0) + 1);
     try {
       const data = await c.postJson("/api/session/open", { path: session.path });
+      if (openSeq !== c.openSeq) return data; // 已被更新的 open 取代：不渲染、不改本列身份
       c.sessionId = data.sessionId;
       c.lastTurn = null; // PIX-4：换会话后「本轮」由桥的新一轮/最近一轮决定
       c.bridgeSessionId = data.state?.sessionId ?? c.bridgeSessionId;

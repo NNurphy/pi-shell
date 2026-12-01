@@ -29,6 +29,7 @@ import {
   resolveIdleMs,
 } from "./engines.mjs";
 import { SseTail, DEFAULT_MAX_BYTES } from "./sse-tail.mjs";
+import { SessionOpenCoordinator, resolveSettleMs } from "./session-open-coordinator.mjs";
 import {
   createMcpShim,
   listAvailableServers,
@@ -405,7 +406,23 @@ const pool = new EnginePool({
   max: MAX_ENGINES,
   idleMs: IDLE_MS,
   log,
-  onRemove: (engine) => disposeMcpShim(engine),
+  onRemove: (engine) => {
+    attachCoordinator.forget(engine); // 引擎离池：连带丢掉排队目标/沉降计时器（防泄漏）
+    disposeMcpShim(engine);
+  },
+});
+
+// 接管连发合并（attach-coalesce）：同一引擎同一时刻只有一次 switch_session 在飞，连发只切一次。
+// 沉降窗口 PI_SHELL_ATTACH_SETTLE_MS（默认 120ms，0 = 严格 leading-edge；>200 截断）。
+const ATTACH_SETTLE_MS = resolveSettleMs(process.env.PI_SHELL_ATTACH_SETTLE_MS, { log });
+const attachCoordinator = new SessionOpenCoordinator({
+  settleMs: ATTACH_SETTLE_MS,
+  log,
+  runAttach: (engine, sessionPath) => attachSession(engine, sessionPath),
+  // 排队中的目标被重启/新建会话作废时，不静默挂住那次 open（前端正在「接管中」）—— 明确告知失败可重试
+  onDrop: (engine, sessionPath, reason) => {
+    broadcast(engine, { type: "session_attach_failed", sessionFile: sessionPath, code: "CANCELLED", reason: `已取消这次接管（${reason}）`, ms: 0 });
+  },
 });
 
 // ---------- 重连恢复：桥侧记住「每个客户端最后打开的会话」----------
@@ -661,7 +678,7 @@ engineSweep.unref?.();
 //   - 会话身份变了（switch_session / new_session / 引擎重启）→ resetSseTail：
 //     上一会话的未落盘帧绝不能补给新会话（S2b 风险 2）；
 //   - adopt（孤儿接管）**不清尾巴**：接管前后是同一个会话文件，尾巴就是「这一轮还在后台跑」的内容，
-//     清掉等于把「回到页面还能接着看」抹掉（bgUi A8）；上面三条已经把「尾巴必属于当前会话」这条不变量守住了。
+//     清掉等于把「回到页面还能接着看」抹掉；上面三条已经把「尾巴必属于当前会话」这条不变量守住了。
 //   - 连接时先发 `resume` 控制帧（{from,to,truncated}），再按 seq 回放，最后发 bridge_state 快照。
 // 15s 心跳注释行（: ping）防代理/浏览器空闲超时。
 
@@ -1611,6 +1628,7 @@ async function handleEngineRestart(req, res, headerClient) {
 
   engine.extra.restarting = true;
   engine.extra.attachToken += 1; // 取消还在路上的接管
+  attachCoordinator.reset(engine, "mcp-switch"); // 排队中的 open 目标作废（旧进程马上要停）
   engine.extra.pendingExtDialogs?.clear(); // 旧进程的对话框回执已经没有意义
   log("info", "engine_restart_start", {
     client: targetClient,
@@ -2083,39 +2101,57 @@ async function readAttachLeafId(engine, sessionFile, source) {
   }
 }
 
-/** 后台接管：switch_session → get_state → SSE session_attached / session_attach_failed */
-async function attachSession(engine, sessionPath, token, { cancelledByPrecheck = false, reason = "" } = {}) {
+/**
+ * 后台接管：switch_session → get_state → SSE session_attached / session_attach_failed
+ *
+ * attach-coalesce：本函数**只负责「一次」切换**，连发合并由 SessionOpenCoordinator 决定
+ * （同一引擎同一时刻只有一次在飞；被顶替的请求根本不会走到这里）。取消令牌改在「派发这一刻」取：
+ * 之后只要别的流程 ++extra.attachToken（引擎重启 / 换目录 / 重连恢复），本次结果就作废。
+ * @returns {Promise<{landed:string|null, superseded?:boolean}>} landed = 本次切换真正落地的会话文件
+ */
+async function attachSession(engine, sessionPath, { cancelledByPrecheck = false, reason = "" } = {}) {
   const rpc = engine.rpc;
   const startedAt = Date.now();
   if (cancelledByPrecheck) {
     broadcast(engine, { type: "session_attach_failed", sessionFile: sessionPath, code: "CONFLICT", reason, ms: 0 });
     log("warn", "session_attach_failed", { engine: engine.id, file: sessionPath, reason, ms: 0 });
-    return;
+    return { landed: null };
   }
+  const token = ++engine.extra.attachToken;
+  // 分段耗时：下次「接管慢」时先看是哪一段（pi 侧 switch / get_state / 我们侧的 cwd 与 leaf 读文件）
+  const phases = { switchMs: 0, stateMs: 0, cwdMs: 0, leafMs: 0 };
   // v1.2.0：接管期间引擎看起来 idle 且可能没有 SSE → 标记 busy，防止 idle-sweep 把 switch_session 杀掉
   engine.beginBusy();
   try {
     // 「离开旧会话」的这一刻就把尾巴清掉：此后产生的帧属于新会话（包括切换过程中已经开跑的那一轮，
-    // 它是新会话的画面，不能丢）。放在 switch 之后清会把这份「本轮已开始」的头几帧也抹掉（bgUi A8）。
+    // 它是新会话的画面，不能丢）。放在 switch 之后清会把这份「本轮已开始」的头几帧也抹掉。
     resetSseTail(engine, "switch_session");
+    const switchAt = Date.now();
     const switched = await rpc.request("switch_session", { sessionPath });
-    if (token !== engine.extra.attachToken) return; // 已被新的 open 覆盖
+    phases.switchMs = Date.now() - switchAt;
+    if (token !== engine.extra.attachToken) return { landed: null, superseded: true }; // 已被新的 open/full restart 覆盖
     if (switched?.cancelled === true) {
       broadcast(engine, { type: "session_attach_failed", sessionFile: sessionPath, code: "CANCELLED", reason: "扩展取消了切换", ms: Date.now() - startedAt });
       log("info", "session_attach_failed", { engine: engine.id, file: sessionPath, reason: "cancelled", ms: Date.now() - startedAt });
-      return;
+      return { landed: null };
     }
+    const stateAt = Date.now();
     const state = await rpc.request("get_state");
+    phases.stateMs = Date.now() - stateAt;
     rpc.noteGetState(state);
     engine.extra.claim = state?.sessionFile ? path.resolve(state.sessionFile) : sessionPath;
     // cwd 真相回写（T2）：接管成功后 extra.cwd == 会话 header 的 cwd
+    const cwdAt = Date.now();
     const sessionCwd = await readSessionCwd(engine.extra.claim);
-    if (token !== engine.extra.attachToken) return; // 读 header 期间又被新的 open 覆盖
+    phases.cwdMs = Date.now() - cwdAt;
+    if (token !== engine.extra.attachToken) return { landed: null, superseded: true }; // 读 header 期间又被新的 open 覆盖
     applySessionCwd(engine, sessionCwd, engine.extra.claim);
     // 重连恢复：接管成功就把「该客户端当前会话」记下来（引擎被回收后还能切回来）
     noteSessionForEngine(engine, state, engine.extra.cwd);
     // leafId 走文件直读 —— 接管主路径不再拉全量 get_entries（大会话会超单行上限 → 30s 超时）
+    const leafAt = Date.now();
     const leaf = await readAttachLeafId(engine, engine.extra.claim, "attach");
+    phases.leafMs = Date.now() - leafAt;
     const ms = Date.now() - startedAt;
     broadcast(engine, {
       type: "session_attached",
@@ -2125,11 +2161,15 @@ async function attachSession(engine, sessionPath, token, { cancelledByPrecheck =
       ms,
     });
     log("info", "session_attached", { engine: engine.id, sessionId: state?.sessionId ?? null, ms, entries: leaf.entries, entriesVia: "file" });
+    log("info", "attach_phases", { engine: engine.id, file: sessionPath, ...phases, totalMs: ms });
+    return { landed: engine.extra.claim };
   } catch (err) {
-    if (token !== engine.extra.attachToken) return;
+    if (token !== engine.extra.attachToken) return { landed: null, superseded: true };
     const code = /working directory does not exist/i.test(err?.message || "") ? "CONFLICT" : err?.code || "PI_ERROR";
     broadcast(engine, { type: "session_attach_failed", sessionFile: sessionPath, code, reason: err?.message || "接管失败", ms: Date.now() - startedAt });
     log("warn", "session_attach_failed", { engine: engine.id, file: sessionPath, code, reason: err?.message, ms: Date.now() - startedAt });
+    log("warn", "attach_phases", { engine: engine.id, file: sessionPath, ...phases, totalMs: Date.now() - startedAt, failed: true });
+    return { landed: null };
   } finally {
     engine.endBusy();
   }
@@ -2257,8 +2297,10 @@ async function handleSessionOpen(engine, req, res) {
   }
 
   // 已附着同一个文件：只取状态 + 直读文件条目（不重复 switch，避免 3s 的 MCP 重启）
+  // attach-coalesce：只有协调器空闲时才允许走快路径 —— 有切换在飞时「引擎手里的会话」还没落定，
+  // 此时回 attached 会让前端显示错误会话（紧接着那次切换又会把会话换走）。
   const attachedFile = rpc?.lastGetState?.sessionFile ? path.resolve(rpc.lastGetState.sessionFile) : null;
-  if (rpc && !rpc.failed && attachedFile === sessionPath && rpc.state !== "starting") {
+  if (attachCoordinator.idle(engine) && rpc && !rpc.failed && attachedFile === sessionPath && rpc.state !== "starting") {
     try {
       const state = await rpc.request("get_state");
       rpc.noteGetState(state);
@@ -2296,7 +2338,6 @@ async function handleSessionOpen(engine, req, res) {
   engine.extra.claim = sessionPath; // 读文件成功：本引擎占用它（同会话保护立即生效，不等 3s 接管）
 
   // 2) 预检 cwd：目标 cwd 不存在则不浪费 3s 去 switch，直接判接管失败（内容仍可看）
-  const token = ++engine.extra.attachToken;
   const sessionCwd = await readSessionCwd(sessionPath);
   let cwdMissing = false;
   if (sessionCwd) {
@@ -2307,28 +2348,45 @@ async function handleSessionOpen(engine, req, res) {
     }
   }
 
+  // 3) attach-coalesce：登记这次 open。协调器保证「同一引擎同一时刻只有一次 switch_session 在飞」，
+  //    在飞/排队期间到达的请求并入「最新者胜」并立即回 attach:"superseded"（不排进 pi 的串行队列等半天）。
+  //    预检失败（cwd 丢了）/ pi 未就绪不发切换，因此不占协调器。
+  const decision = rpc && !cwdMissing ? attachCoordinator.open(engine, sessionPath) : null;
+  const superseded = decision?.action === "superseded";
+
   sendJson(res, 200, {
     mode: "view",
     cancelled: false,
-    attach: "pending",
+    attach: superseded ? "superseded" : "pending",
     sessionId: view.sessionId,
     sessionFile: sessionPath,
     cwd: view.cwd,
     entries: view.entries,
     leafId: view.leafId,
   });
-  log("info", "session_view_opened", { engine: engine.id, sessionId: view.sessionId, entries: view.entries.length, cwdMissing });
+  log("info", superseded ? "session_open_superseded" : "session_view_opened", {
+    engine: engine.id,
+    sessionId: view.sessionId,
+    entries: view.entries.length,
+    cwdMissing,
+    ...(decision ? { reason: decision.reason, target: decision.target } : {}),
+  });
 
-  // 3) 后台接管（不阻塞响应）
+  // 4) 后台接管（不阻塞响应）
   if (!rpc) {
     broadcast(engine, { type: "session_attach_failed", sessionFile: sessionPath, code: "PI_NOT_READY", reason: "pi 未就绪", ms: 0 });
     return;
   }
-  setImmediate(() => {
-    attachSession(engine, sessionPath, token, { cancelledByPrecheck: cwdMissing, reason: cwdMissing ? `项目目录已移动或删除：${sessionCwd}` : "" }).catch((err) => {
-      log("error", "session_attach_crashed", { engine: engine.id, reason: err?.message });
+  if (cwdMissing) {
+    // 预检失败：只广播失败，不占协调器（没发出切换，下一次 open 该立即派发）
+    setImmediate(() => {
+      attachSession(engine, sessionPath, { cancelledByPrecheck: true, reason: `项目目录已移动或删除：${sessionCwd}` }).catch((err) => {
+        log("error", "session_attach_crashed", { engine: engine.id, reason: err?.message });
+      });
     });
-  });
+  }
+  // 其余情况：decision.action === "active" 由协调器在沉降窗口结束后派发 attachSession；
+  //           superseded 则等那一次落地（结果走 SSE session_attached / session_attach_failed）。
 }
 
 // ---------- DELETE /api/session（B-12：真删除，带可撤销备份）----------
@@ -2385,6 +2443,7 @@ async function restartEngineForCwd(engine, nextCwd) {
   const fromCwd = engine.extra.cwd;
   engine.extra.restarting = true;
   engine.extra.attachToken += 1; // 取消还在路上的接管
+  attachCoordinator.reset(engine, "session-new-cwd"); // 换目录：排队中的 open 目标作废
   engine.extra.pendingExtDialogs?.clear();
   log("info", "session_new_cwd_restart_start", { engine: engine.id, from: fromCwd, to: nextCwd, oldPid });
   try {
@@ -2457,6 +2516,7 @@ async function handleNewSession(engine, req, res) {
   try {
     // 与 switch_session 同一口径：「离开旧会话」这一刻就清尾巴（之后产生的帧属于新会话）
     resetSseTail(engine, "new_session");
+    attachCoordinator.reset(engine, "new-session"); // 新建空会话：排队中的 open 目标作废（否则会把会话又切回去）
     const data = await rpc.request("new_session");
     if (data?.cancelled === true) {
       log("warn", "session_new_cancelled", { engine: engine.id, reason: "extension" });
@@ -2544,6 +2604,11 @@ async function handlePrompt(engine, req, res) {
     sendError(res, 400, "BAD_REQUEST", "message 不能为空");
     return;
   }
+  // attach-coalesce：prompt 会被 pi 串行执行，但「已登记、还没派发」的接管不会排在它前面 ——
+  // 必须先把切换推到落定，否则 prompt 落到旧会话上，又被紧接着那次 switch_session 的 resetStream 抹掉。
+  // 没有待落定的接管时零成本（同步返回，不加延迟）。
+  const flushed = await attachCoordinator.flush(engine);
+  if (flushed.waitedMs > 0) log("info", "prompt_waited_for_attach", { engine: engine.id, waitedMs: flushed.waitedMs, ok: flushed.ok });
   // /plan 改写只影响发给 pi 的文本；会话里显示的用户消息由前端保留原文
   const planMessage = message ? rewritePlanPrompt(message, engine.extra?.cwd || primaryCwd()) : null;
   if (message) params.message = planMessage ?? message;
@@ -2711,6 +2776,7 @@ async function restoreEngineSessionInner(engine, clientId, memory) {
   if (!engine || !sessionFile) return;
   const startedAt = Date.now();
   const token = ++engine.extra.attachToken; // 与用户显式 open 共用取消令牌
+  attachCoordinator.reset(engine, "engine-restore"); // 恢复要独占这次切换，排队中的 open 目标作废
   const rpc = engine.rpc;
   const failed = (code, reason) => {
     broadcast(engine, {
