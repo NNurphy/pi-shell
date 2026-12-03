@@ -8,7 +8,7 @@ English · **[简体中文](README.md)**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node: ≥22.19](https://img.shields.io/badge/node-%E2%89%A522.19-green.svg)](https://nodejs.org)
-[![Tests: 242/242](https://img.shields.io/badge/tests-242%2F242-brightgreen.svg)](bridge/test)
+[![Tests: 268/268](https://img.shields.io/badge/tests-268%2F268-brightgreen.svg)](bridge/test)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-success.svg)](bridge/package.json)
 [![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-tested-informational.svg)](#faq)
 
@@ -148,6 +148,15 @@ Prerequisite: install [Tailscale](https://tailscale.com) on both the PC and the 
 - **Watching ≠ sending** — opening a session first renders it from disk (≤2s, zero side effects); you must "take over" before you can send (~3s, because pi restarts MCP on every session switch).
 - **Never open the same session in a terminal and pi-shell at once** — pi has no session locking and pi-shell cannot detect it; all it can do is warn and back up (see `docs/03-design.md` §9).
 - **If you start the bridge from a script, ignore its stdio** — logs mirror to stderr only on a TTY; piping stdio without consuming it will deadlock it (H-15).
+
+## What's new in 1.4.0
+
+- **Name your sessions** — hover a row in the sidebar for a pencil, double-click its title, or select it and press `F2` to rename in place; `Enter` saves, `Esc` cancels, saving an empty name restores the automatic summary. Names live in a separate metadata file (the session file is never touched), are cleaned up when the session is deleted, and search matches both old and new names.
+- **Two ways to pick a directory for a new session** — the recent-projects list is still there, and next to it a fixed-size built-in directory browser (one address bar, drive and home shortcuts, single click to enter a folder) that works on desktop and phone alike. On the local machine there is also a "System window…" button that opens the native folder picker (hidden for remote and mobile clients).
+- **Right-hand panels are strictly per column** — files, preview, session tree, stats, git diff, this turn's changes and plans only ever show the project of the active column, with the project name in the panel title; switching columns, sessions or directories refreshes them, so multi-project work never crosses wires.
+- **Three-view session tree** — it opens on "My messages only" (turn number, time, your message, tool-call count; technical noise hidden), with a pinned switcher for "Full conversation" and "All raw nodes"; the switcher stays put while you scroll a long tree.
+- **Single-slot, closable file preview** — the file list and the preview below it scroll independently; clicking another file replaces the preview in place, scrolls it back to the top and highlights the row. An explicit `×` closes it, `Esc` closes the preview first and the panel second, and changing directory clears the old preview.
+- **A modern-workbench look, and a far better phone experience** — four-step lightness ladders for light and dark plus restrained gradients, one consistent linear inline icon set; a de-cluttered top bar (idle now shows a green dot instead of a status word), body text and composer exactly the same width, user/AI turns laid out on opposite sides, and the old left-hand time rail removed; at `≤768px` the top bar keeps five core controls, secondary entries move to a bottom sheet, touch targets are 44×44, and narrow screens have no horizontal overflow.
 
 ## Slash commands and plans
 

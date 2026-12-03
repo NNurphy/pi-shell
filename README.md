@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node: ≥22.19](https://img.shields.io/badge/node-%E2%89%A522.19-green.svg)](https://nodejs.org)
-[![Tests: 242/242](https://img.shields.io/badge/tests-242%2F242-brightgreen.svg)](bridge/test)
+[![Tests: 268/268](https://img.shields.io/badge/tests-268%2F268-brightgreen.svg)](bridge/test)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-success.svg)](bridge/package.json)
 [![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-tested-informational.svg)](#常见问题)
 
@@ -148,6 +148,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-windows.ps1
 - **能看 ≠ 能发**：打开一个会话，先读文件渲染（≤2 秒、零副作用）；点「接管」后才能发送（约 3 秒，因为 pi 每次切换会话要重启 MCP）。
 - **不要和终端同开同一个会话**：pi 没有会话锁，pi-shell 检测不到，只能提示 + 备份（见 `docs/03-design.md` §9）。
 - **脚本方式启动请忽略 stdio**：桥的日志只在 TTY 上镜像到 stderr；用管道接管 stdio 又不消费，会卡死（H-15）。
+
+## 1.4.0 亮点
+
+- **会话可以自己命名**：侧栏悬停出铅笔，或双击标题、选中后按 `F2`，行内直接改名；`Enter` 保存、`Esc` 取消、清空保存即回到自动摘要。名字存在独立的元数据文件里（不改会话文件），删会话时一并清掉，搜索新旧名字都能命中。
+- **新会话选目录有两条路**：保留「最近项目」快捷列表，新增固定尺寸的「选择目录」内置浏览器——合一地址栏、盘符与主目录快捷位、单击即可进入子目录，桌面与手机通用；本机另给「系统窗口…」直连系统文件夹选择框（远程与手机自动隐藏）。
+- **右侧面板严格按列隔离**：文件 / 预览 / 会话树 / 统计 / Git Diff / 本轮改动 / 计划都只看当前这一列的项目，面板标题写明所属项目；切列、切会话、换目录都会自动刷新，多项目不再串台。
+- **会话树三档切换**：默认进入「仅我的消息」（轮次号、时间、你的话、工具调用次数，技术噪音收起），顶部常驻切换条可随时切到「完整对话」或「全部原始节点」；长树滚动时切换条置顶不跑丢。
+- **文件预览单槽、可关闭**：文件列表与下方预览两段独立滚动，点另一个文件原地替换预览并从头上看、列表同步高亮；右上角显式 `×` 关闭，`Esc` 先关预览再关面板，换目录自动清空旧预览。
+- **整体换成现代工作台的观感，手机上更顺手**：亮 / 暗各四层明度阶梯 + 克制微渐变、统一线性内联图标；顶栏去重（空闲时只留一个绿点，不再占一行状态文字）、正文与输入框严格同宽、对话一左一右排开、取消旧版左侧时间竖轨；`≤768px` 顶栏收成 5 项核心控件、次级入口进底部抽屉、44×44 触控热区、窄屏零横向溢出。
 
 ## 斜杠命令与计划
 

@@ -1,7 +1,7 @@
 # ARCHITECTURE · 架构与代码地图
 
-> 适用范围：**pi-shell v1.2.0**（bridge + 原生 ESM 前端，运行于本机官方 pi 1.5.0）
-> 最后更新：2026-11-25（接管/重连的初始 entries 改桥直读会话文件 —— 与会话体积解耦，§13.8）
+> 适用范围：**pi-shell 1.4.0**（bridge + 原生 ESM 前端，运行于本机官方 pi 1.5.0）
+> 最后更新：2026-12-03（会话自定义标题 sidecar、双轨目录选择、面板按列隔离、会话树三档、单槽文件预览、现代工作台视觉与移动端，§8 / §13.9–§13.10）
 > 维护者：开发 Agent（下一任）
 >
 > **维护约定**：每次小版本发版（`x.Y.0`）必须更新本文的版本号与新增机制小节（见 `docs/RUNBOOK.md` §3）。
@@ -61,7 +61,7 @@
 ```
 
 - **① SSE 按引擎路由**：`broadcast(engine, payload)` 只写给 `engine.extra.sseClients`——也就是只写给"这一列"的那条 `EventSource`。帧里带 `engine`（= 该列的 clientId），列与列之间不会串流。**已落盘的历史不缓存**，补齐靠 `session/open` + `GET /api/session/entries?since=<最后 entryId>`（`resync` 帧要求全量重载）；**未落盘的尾巴**（`sse-tail.mjs`）按 `?since=` / `Last-Event-ID` 回放，先发一帧 `resume={from,to,truncated}`（见 §13.4）。
-- **② HTTP**：34 条路由（`bridge/src/index.mjs` 实点），契约以 `docs/03 §5` 为单一事实来源。
+- **② HTTP**：38 条路由（`bridge/src/index.mjs` 实点；1.4.0 新增 `POST|PATCH /api/sessions/title`、`GET /api/fs/dirs`、`POST /api/fs/pick-dir`），契约以 `docs/03 §5` 为单一事实来源。
 - **③ 静态**：仅 `web/`，禁目录列表，越界/符号链接 403。
 
 ---
@@ -159,6 +159,7 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 - **扁平渲染**：一行一个 `div`，**不嵌套 DOM**（避免深链把布局吃掉）；缩进 = `min(depth, 3) * 12px`，超过 3 层显示 `D<depth>` 徽标而不是继续缩进。
 - **深链兜底**：主干 > 1500 节点时根侧留 300 + 叶子侧留 1200、中间折叠成"展开 500"；DOM 行数硬上限 4000、每页 500 行。实测 949 层、5000 节点仍可用（首屏 85ms、DOM 行 1502）。
 - **交互层**（PIX-2）：单击=选中（`aria-selected`，全局唯一，不动主对话）；双击或 `Enter`=在主对话中定位（`.is-located`）；`f`/「从此处继续」= `POST /api/session/fork`；「复制消息」= 剪贴板；`j`/`k` 上下选、`/` 聚焦搜索；「仅看分支点」只留 user 节点 / 分叉点 / 叶子。
+- **三档展示口径**（1.4.0，`web/src/main.js`）：顶部常驻切换条 `user`（仅我的消息，默认）/ `dialog`（完整对话）/ `raw`（全部原始节点）。`user` 与 `dialog` 都是**前端过滤派生**——隐去 `model_change` / `thinking_level_change` / `toolResult` 等技术噪音，补轮次号 / 时间 / 中文角色 / 工具数；`raw` 走既有主干 / 折叠 / 分页底盘，技术节点名中文化。切档**不改会话文件、不新增桥接口**，面板内部滚动时切换条置顶常驻。
 - **fork 只支持 user 节点**：assistant / 工具节点按钮禁用并给 tooltip——刻意口径（从 AI 的话中间分叉没有语义）。
 
 ---
@@ -198,7 +199,9 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 
 | 模块 | 职责 | 关键导出 / 入口 |
 |---|---|---|
-| `index.mjs` | HTTP 路由、静态、SSE 广播与尾巴回放、会话打开两段式编排（含孤儿接管）、会话视图、新会话选目录、引擎重启、本轮改动接线、绑定启动、日志 | `main()`、`broadcast(engine, payload)`、`resolveOpEngine()`、`handleEngineRestart()`、`handleSessionView()`、`handleNewSession()`、`restartEngineForCwd()`、`adoptOrphanEngine()`、`resetSseTail()` |
+| `index.mjs` | HTTP 路由、静态、SSE 广播与尾巴回放、会话打开两段式编排（含孤儿接管）、会话视图、新会话选目录、引擎重启、本轮改动接线、绑定启动、日志、**面板上下文路由（`resolvePanelContext(req)` 按 `X-Pi-Shell-Client` 定位活动列）**、**自定义标题端点** | `main()`、`broadcast(engine, payload)`、`resolvePanelContext()`、`resolveOpEngine()`、`handleEngineRestart()`、`handleSessionView()`、`handleNewSession()`、`handleSessionTitle()`、`handleFsDirs()`、`handleFsPickDir()`、`restartEngineForCwd()`、`adoptOrphanEngine()`、`resetSseTail()` |
+| `titles.mjs` | **会话自定义标题 sidecar**（1.4.0）：`<agentDir>/sessions-titles.json` 原子写、损坏降级空表、空串=删除记录（恢复默认摘要）、120 字上限 | `TITLES_FILE_NAME`、`TITLE_MAX_CHARS`、`readTitles()` / `setTitle()` / `deleteTitle()`（键口径与 `origins.mjs` / `sessions.mjs` 的 sidecar 一致） |
+| `dir-browser.mjs` | **双轨目录选择**（1.4.0）：内置浏览器只列子目录 + 盘符 / 主目录快捷位；原生文件夹弹窗仅 loopback、Windows、并发 409、120s 硬超时 | `listDirs()` / `pickNativeDir()`、`NATIVE_PICK_TIMEOUT_MS=120000`、`HIDDEN_DIR_NAMES`、`pickNativeDirImpl`（单测注入，绝不弹真窗） |
 | `log.mjs` | 日志按大小轮转：写前检查、启动整理其它日志、手动脚本共用同一套实现 | `rotateIfNeeded()` / `rotateIfNeededAsync()` / `appendWithRotation()` / `resolveLogLimits()` / `DEFAULT_ROTATE_FILES` |
 | `engines.mjs` | 引擎池与生命周期（pin / busy / 接管） | `EnginePool`（`getOrCreate/own/release/sweep/sessionOwner/adoptable/adopt/liveCount`）、`Engine.noteStreaming/noteSettled/beginBusy/endBusy`（`busy` 期间 `isAlive` 为真、不参与 `sweep`）、`MAX_PIN_MS`、`DEFAULT_ADOPT_GRACE_MS`、`resolveMaxEngines()`、`DEFAULT_MAX_ENGINES=4`、`DEFAULT_IDLE_MS=60000` |
 | `rpc.mjs` | spawn + JSONL 请求配对 + 握手 + 崩溃退避重启 | `PiRpc`（`request()`、`args()`：`--mode rpc` / `--session-dir` / `--no-mcp`、`env()`：`PI_CODING_AGENT_DIR`） |
@@ -222,13 +225,14 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 | 模块 | 职责 | 关键入口 |
 |---|---|---|
 | `index.html` | 结构：顶栏（含 `⋯` 菜单）、侧栏、`#columns`、Composer、设置/MCP/面板/模态/遮罩 | `#column-1`、`#overflow-menu`、`#mcp-panel`、`#panel` |
-| `src/main.js` | 外壳：建/关列、活动列、顶栏跟随、命令面板、设置、MCP 面板、重启桥、健康轮询（2s，兼作布局自愈时钟）、会话列表编排、全局快捷键 | `setColumnCount()`、`claimEngineFor()`、`pollHealth()`、`restartBridge()`、`openMcpPanel()` |
-| `src/column.js` | 一列的全部状态与请求（会话流/Composer/滚动/SSE/打开会话/本轮改动/列头） | `createColumn({key, clientId})`、`connect()`、`postJson()` |
+| `src/main.js` | 外壳：建/关列、活动列、顶栏跟随、命令面板、设置、MCP 面板、重启桥、健康轮询（2s，兼作布局自愈时钟）、会话列表编排、全局快捷键；**1.4.0 新增**：会话重命名（铅笔 / 双击 / `F2`）、双轨目录选择弹窗、面板请求统一出口（显式带 `X-Pi-Shell-Client`）、树三档切换条、单槽文件预览（列表 / 预览独立滚动 + `×` + `Esc` 分层）、移动端底部抽屉 | `setColumnCount()`、`claimEngineFor()`、`pollHealth()`、`restartBridge()`、`openMcpPanel()`、`treeModeTabs()`、`panelFetch()` |
+| `src/icons.js` | **统一线性内联 SVG 图标体系**（1.4.0）：38 枚图标，零外部资源，静态 `data-icon` 占位替换为内联 SVG | `ICON_NAMES`、`xIcon(name, opts)`、`hydrateIcons(root)` |
+| `src/column.js` | 一列的全部状态与请求（会话流 / Composer / 滚动 / SSE / 打开会话 / 本轮改动 / 列头）；斜杠候选面板（行内锚定、选中只插入不发送）与计划渲染（`PLAN_READY` 标记 → 计划卡片、原地升版、计划模式条） | `createColumn({key, clientId})`、`connect()`、`postJson()`、`openCommandPanel()`、`mountPlanCard()`、`splitPlanMarker()`、`syncPlanMode()` |
 | `src/list.js` | 会话列表：cwd 分组 + AGENT 独立板块 + 虚拟化（>200 项）+ 内存过滤 | 折叠键 `AGENT_SECTION` |
 | `src/render.js` | 条目 → DOM：折叠、工具耗时（`durationMs` 优先）、嵌套（`parentToolCallId`）、图片 | `renderEntries()`、`toolMeta` |
 | `src/markdown.js` | 最小 GFM 子集 → DOM（全 `textContent`/DOM API） | — |
 | `src/stream.js` | 实时事件 → 文本状态（增量 + `*_end` 覆盖） | — |
-| `src/tokens.css` / `style.css` | 设计 token 单一来源（light/dark）/ 全部布局规则（`≤900px` 单列+切换器，`≤768px` 移动） | `body[data-cols]` |
+| `src/tokens.css` / `style.css` | 设计 token 单一来源（light / dark **四层明度阶梯** + 克制微渐变，1.4.0）/ 全部布局规则（`≤900px` 单列 + 切换器；`≤768px` 移动：顶栏 5 个直接子元素、`100dvh` + 安全区、44×44 触控热区） | `body[data-cols]`、`body[data-theme]` |
 
 ### 8.3 脚本（`scripts/`）
 
@@ -288,6 +292,8 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 
 | 版本 | 主题 | 说明 |
 |---|---|---|
+| v1.4.0 | 现代工作台 | 会话自定义标题（sidecar 元数据）、新会话双轨目录选择（内置浏览器 + 本机原生窗口）、面板按列严格隔离、会话树三档、单槽可关闭文件预览、四层明度阶梯视觉与移动端重做；`bridge` 单测 268/268 |
+| v1.3.1 | 接管连发合并 | 同一引擎同一时刻只派发一次 `switch_session`，被顶替请求立即返回 `superseded`；`bridge` 单测 242/242 |
 | v1.2.0 | 接管与会话体积解耦 | 接管/重连/恢复的初始 entries 改桥直读会话文件（`entriesVia=file`），`get_entries` 只留给 `?since=` 增量与权威重载；接管/恢复期间引擎标记 `busy` 不被空闲回收；`bridge` 单测 226/226 |
 | v1.1.0 | 桌面化 + 超大会话接管修复 | LOGO 图标与快捷方式安装器（`setup-windows.ps1`）、系统托盘模式（`tray-pi-shell.ps1`）、JSONL 单行上限 8MiB→32MiB（`PI_SHELL_MAX_LINE_BYTES` 可调）；`bridge` 单测 223/223 |
 | v1.0.0 | 首个公开发布 | 多列并行、SSE 断线重连与恢复、后台不中断、会话记忆持久化、MCP 按需、树视图与本轮改动面板、模型配置 UI；`bridge` 单测 216/216 |
@@ -432,7 +438,28 @@ streaming 超过 MAX_PIN_MS（2h）→ 允许回收并记 warn engine_pin_expire
 
 **失败不判死**：直读取不到 leafId 时只记 `warn attach_leafid_read_failed` 并回 `leafId:null`——接管本身已成功（`get_state` 已换会话），不因一条 leafId 回退到 30s 全量 RPC。日志带 `entriesVia:"file"` 便于确认走的哪条路。
 
-### 13.9 限制（照实写）
+### 13.9 面板按列隔离（1.4.0，`resolvePanelContext`）
+
+**问题**：旧实现有一个全局写死「首引擎」的文件上下文，多列 / 多项目时右侧面板会串台——这一列点开「树 / 文件」看到的却是另一列项目的目录。
+
+**口径**：
+
+| 项 | 规则 |
+|---|---|
+| 归属判定 | 面板类只读端点（files / file / git diff / session tree / stats / turn-changes / plan / fork / clone）一律按请求头的 `X-Pi-Shell-Client` 找到**该列的引擎**，取其 cwd |
+| 显式 client 未绑定引擎 | 回 `409 ENGINE_NOT_BOUND`，**不静默回落**到主引擎或其他列 |
+| 未带 client（curl / 单列脚本） | 沿用主引擎，保持旧客户端可用 |
+| 附带的 `?cwd=` | 仍受白名单校验（只能是各列已绑定引擎的 cwd），其他目录 `403` |
+| 响应标识 | 面板响应额外带当前项目的 `cwd` / 项目名，前端把它显示在面板标题上 |
+
+前端所有面板请求走同一个出口（显式带活动列的 `X-Pi-Shell-Client`）；切列 / 切会话 / 换目录时面板重新取数，因此不会把上一个项目的列表与预览留在界面上。
+
+### 13.10 单槽文件预览与标题 sidecar（1.4.0）
+
+- **单槽预览**（`web/src/main.js`）：文件列表与预览是**两个独立滚动容器**；选中文件 = 原位替换预览 DOM 并把预览滚动归零，列表自身滚动位置不动、只同步高亮行。预览头部有显式 `×`；`Esc` 分层——先关预览，再按一次才关整块面板；切目录时清空预览，避免残留上一个项目的文件内容。
+- **会话自定义标题**（`bridge/src/titles.mjs`）：`<agentDir>/sessions-titles.json` 是**独立 sidecar**，键口径与 `origins.mjs` 的会话键一致；原子写（临时文件 + rename）、损坏 JSON 降级为空表、空串表示删除记录（回落到自动摘要）、上限 120 字。**会话 `.jsonl` 一个字节不改**，删会话时同步清理记录；搜索同时匹配自定义标题与原始摘要。
+
+### 13.11 限制（照实写）
 
 - **桥进程重启仍会丢回合**：优雅退出会 `releaseAll` 全部引擎（SIGKILL 时 pi 子进程可能变孤儿，老问题）。当前版本只解决「标签页关闭 / 断线 / 切走」。
 - 后台回合若恰好卡在扩展权限确认：无 SSE 10s 后自动 `cancelled:true`（`EXT_CANCEL_AFTER_MS`，未改）。
