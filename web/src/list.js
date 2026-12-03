@@ -268,6 +268,16 @@ export function createSessionList({ root, onOpen, onDelete, onRename, fetchJson 
     titleInput.addEventListener("blur", () => {
       titleLine.dataset.editing = "false";
     });
+    // AGENT 徽标放在标题与操作组之间 —— 标题 flex:1 1 auto + ellipsis 自然收缩，不与按钮重叠
+    if (isAgent) {
+      const badge = el("span", "origin-badge", "AGENT");
+      badge.dataset.role = "origin-badge";
+      badge.title = "由 PI AI / 派出的开发 Agent 发起";
+      titleLine.appendChild(badge);
+    }
+    // 重命名 + 删除收进同一个操作容器（先重命名后删除），共用一套尺寸 / 底色 / 显隐
+    const actions = el("span", "session-actions");
+    actions.dataset.role = "session-actions";
     if (onRename) {
       const rename = el("button", "session-rename");
       rename.type = "button";
@@ -280,14 +290,23 @@ export function createSessionList({ root, onOpen, onDelete, onRename, fetchJson 
       rename.addEventListener("pointerdown", (ev) => ev.preventDefault()); // 不让按钮抢焦点（否则 input 刚聚焦就失焦）
       rename.addEventListener("mousedown", (ev) => ev.preventDefault());
       rename.addEventListener("click",(ev) => beginEdit(ev));
-      titleLine.appendChild(rename);
+      actions.appendChild(rename);
     }
-    if (isAgent) {
-      const badge = el("span", "origin-badge", "AGENT");
-      badge.dataset.role = "origin-badge";
-      badge.title = "由 PI AI / 派出的开发 Agent 发起";
-      titleLine.appendChild(badge);
-    }
+    // B-12：删除按钮。独立按钮（不叠在标题上）→ 点标题仍然是「打开会话」。
+    // agent 会话同样可删（分类不影响删除，只影响归属展示）。
+    const del = el("button", "session-delete");
+    del.setAttribute("aria-label", `删除会话：${s.title || "(无标题)"}`);
+    del.appendChild(xIcon("trash", { size: 14 }));
+    del.type = "button";
+    del.dataset.role = "session-delete";
+    del.title = `删除「${s.title || "(无标题)"}」（移到 backups/deleted-sessions，可从磁盘恢复）`;
+    del.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation(); // 关键：不要顺带触发外层 session-row 的「打开」
+      onDelete?.(s);
+    });
+    actions.appendChild(del);
+    titleLine.appendChild(actions);
     main.appendChild(titleLine);
 
     // 三行密度：标题 / 元数据（时间 · 状态）/ 摘要。缺失的维度不占位（不编数字）。
@@ -304,21 +323,6 @@ export function createSessionList({ root, onOpen, onDelete, onRename, fetchJson 
     snippet.dataset.field = "lastSnippet";
     main.appendChild(snippet);
     node.appendChild(main);
-
-    // B-12：删除按钮。独立按钮（不叠在标题上）→ 点标题仍然是「打开会话」。
-    // agent 会话同样可删（分类不影响删除，只影响归属展示）。
-    const del = el("button", "session-delete");
-    del.setAttribute("aria-label", `删除会话：${s.title || "(无标题)"}`);
-    del.appendChild(xIcon("trash", { size: 14 }));
-    del.type = "button";
-    del.dataset.role = "session-delete";
-    del.title = `删除「${s.title || "(无标题)"}」（移到 backups/deleted-sessions，可从磁盘恢复）`;
-    del.addEventListener("click", (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation(); // 关键：不要顺带触发外层 session-row 的「打开」
-      onDelete?.(s);
-    });
-    node.appendChild(del);
 
     node.addEventListener("click", () => onOpen?.(s));
     return node;

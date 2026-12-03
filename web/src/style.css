@@ -730,8 +730,6 @@ button {
   align-items: center;
   gap: var(--sp-3);
   min-width: 0;
-  /* 右侧留给绝对定位的删除按钮，避免重命名按钮与它重叠（点击互相抢） */
-  padding-right: 28px;
 }
 .session-title-line .session-title {
   flex: 1 1 auto;
@@ -792,35 +790,53 @@ button {
   text-overflow: ellipsis;
 }
 
-/* 行内删除：桌面 hover / 当前会话才显现；触摸端常显（≤768px） */
+/* 行内操作组（重命名 + 删除）—— 同一容器 / 同一套几何与显隐。
+   旧实现：删除按钮 position:absolute; right:4px 直接凸出内收卡片（::before 左右缩进 8px），
+   且尺寸（24）/ 底色（surface-2）/ 位置体系与重命名完全割裂。现在两者都是 flex 项：
+   桌面 24×24（行左右 padding = 12px > 卡片缩进 8px → 按钮严格落在卡片内），移动端 44×44 命中区。 */
+.session-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+.session-rename,
 .session-delete {
-  position: absolute;
-  right: var(--sp-2);
-  top: var(--sp-3);
+  flex: 0 0 auto;
   width: 24px;
   height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   padding: 0;
-  font-size: var(--fs-micro);
-  line-height: 1;
   color: var(--ink-3);
-  background: var(--surface);
+  background: transparent;
   border: 1px solid transparent;
   border-radius: var(--r-sm);
   opacity: 0;
-  transition: opacity var(--dur-1) var(--ease-std), color var(--dur-1) var(--ease-std);
+  transition: opacity var(--dur-1) var(--ease-std), color var(--dur-1) var(--ease-std),
+    background-color var(--dur-1) var(--ease-std), border-color var(--dur-1) var(--ease-std);
 }
+.session-row:hover .session-rename,
 .session-row:hover .session-delete,
+.session-row[data-current="true"] .session-rename,
 .session-row[data-current="true"] .session-delete,
+.session-row:focus-within .session-rename,
+.session-row:focus-within .session-delete,
+.session-rename:focus-visible,
 .session-delete:focus-visible {
   opacity: 1;
 }
+/* 仅 hover 态做语义区分（常态两者完全一致，不靠底色暗示危险操作） */
+.session-rename:hover {
+  color: var(--ink);
+  background: var(--surface-2);
+  border-color: var(--line);
+}
 .session-delete:hover {
   color: var(--danger);
-  border-color: var(--danger);
   background: var(--danger-soft);
+  border-color: transparent;
 }
 
 /* ============================== 主区 ============================== */
@@ -834,7 +850,7 @@ button {
   background: var(--canvas);
 }
 
-/* ---------- 多列（Q4 · 同页 1–3 列，每列独立引擎/会话/滚动/输入） ----------
+/* ---------- 多列（Q4 · 同页 1–2 列，每列独立引擎/会话/滚动/输入） ----------
    依据 docs/design/LAYOUT.md §3：列宽均分 1fr，列之间只有 1px --line（不留 gutter），
    列头 36px 仅多列时显示，活动列用列头下边 2px accent 标记（插入阴影，避免 1px 跳动）。
    ≤900px：只显示当前列 + 顶部列切换器（降级不销毁列：后台列继续收事件）。 */
@@ -981,7 +997,7 @@ button {
   background: var(--danger);
 }
 
-/* 顶栏分栏控件（1/2/3）：包在 span 里，不算顶栏入口 */
+/* 顶栏分栏控件（单列 / 双列）：包在 span 里，不算顶栏入口 */
 .split-wrap {
   display: inline-flex;
   align-items: center;
@@ -994,6 +1010,9 @@ button {
   height: 24px;
   min-width: 24px;
   padding: 0 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font: var(--fs-micro) / 1 var(--font-mono);
   color: var(--ink-3);
   background: transparent;
@@ -1143,16 +1162,24 @@ button {
   margin-bottom: var(--sp-5);
 }
 
-/* 元数据行（谁 · 耗时）：等宽小号，不抢戏 */
+/* 元数据行（谁 · 时间 · 耗时）：等宽小号，不抢戏 */
 .entry-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: var(--sp-3);
   margin: 0 0 var(--sp-3);
   min-height: 18px;
   font: 600 var(--fs-sm) / 18px var(--font-ui);
   color: var(--ink);
   letter-spacing: -0.005em;
+}
+/* 正文时间戳（历史 + 直播共用）：等宽数字体，宽度固定不跳，克制不与头像抢位 */
+.entry-time {
+  font: 400 var(--fs-micro) / 1 var(--font-mono);
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex: none;
 }
 .entry-head .sep {
   color: var(--line-strong);
@@ -1547,27 +1574,41 @@ button {
   align-items: center;
   gap: var(--sp-2);
 }
-/* 图片/文件：quiet（无边框，hover 出底） */
+/* 图片/文件：quiet（无边框，hover 出底）。图标与文字垂直居中、间距均匀、桌面精致利落 */
 .file-label {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 5px;
   height: 28px;
-  padding: 0 var(--sp-3);
-  font-size: var(--fs-label);
+  padding: 0 9px;
+  font: 500 var(--fs-label) / 1 var(--font-ui);
   line-height: 1;
   color: var(--ink-2);
   background: transparent;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: var(--r-sm);
   white-space: nowrap;
   user-select: none;
   cursor: pointer;
-  transition: background-color var(--dur-1) var(--ease-std);
+  transition: background-color var(--dur-1) var(--ease-std), border-color var(--dur-1) var(--ease-std),
+    color var(--dur-1) var(--ease-std);
+}
+.file-label .ico {
+  color: var(--ink-3);
+}
+.file-label .ico > svg {
+  width: 14px;
+  height: 14px;
+  display: block;
 }
 .file-label:hover {
   color: var(--ink);
   background: var(--surface-hover);
+  border-color: var(--line);
+}
+.file-label:hover .ico {
+  color: var(--ink);
 }
 .composer-toolbar select {
   height: 28px;
@@ -1579,6 +1620,11 @@ button {
   border-radius: var(--r-sm);
 }
 .composer-toolbar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  vertical-align: middle;
   height: 32px;
   padding: 0 var(--sp-6);
   font: 600 var(--fs-sm) / 1 var(--font-ui);
@@ -1590,29 +1636,51 @@ button {
   white-space: nowrap;
   transition: background-color var(--dur-1) var(--ease-std), border-color var(--dur-1) var(--ease-std);
 }
-/* 发送：primary（全屏唯一实底强调）。用 class 选择器：多列时每列一份，id 会重复 */
+/* 图标 14px + 文字 line-height:1 → 图标/文字垂直中心误差 ≤1px（像素检查硬断言 ≤1.5px） */
+.composer-toolbar button .ico > svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+.composer-toolbar .btn-text {
+  display: inline-block;
+  line-height: 1;
+}
+/* 发送：primary（全屏唯一实底强调）；定稿原型同款 --grad-accent 微渐变 + inset 高光。
+   用 class 选择器：多列时每列一份，id 会重复 */
 .composer .btn-primary {
   min-width: 76px;
+  height: 30px;
+  padding: 0 13px;
+  border-radius: var(--r-sm);
+  font: 600 var(--fs-label) / 1 var(--font-ui);
   color: var(--ink-inverse);
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--grad-accent);
+  border: 1px solid transparent;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 1px 2px rgba(16, 18, 22, 0.12);
 }
 .composer .btn-primary:hover:not(:disabled) {
-  background: var(--accent-ink);
-  border-color: var(--accent-ink);
+  filter: brightness(1.06);
 }
 .composer .btn-primary:disabled {
   color: var(--ink-3);
   background: var(--surface-hover);
   border-color: var(--line);
+  box-shadow: none;
+  filter: none;
   cursor: not-allowed;
 }
-/* 中止：danger ghost（透明底 + danger 字 + 控件边框） */
+/* 中止：danger ghost（透明底 + danger 字 + 控件边框）。
+   与发送同尺寸 / 同 flex 居中 / 同圆角 → streaming 切换时同一个位置零跳动 */
 .composer .btn-danger {
-  min-width: 68px;
+  min-width: 76px;
+  height: 30px;
+  padding: 0 13px;
+  border-radius: var(--r-sm);
+  font: 600 var(--fs-label) / 1 var(--font-ui);
   color: var(--danger);
   background: transparent;
-  border-color: var(--line-control);
+  border: 1px solid var(--line-control);
 }
 .composer .btn-danger:hover:not(:disabled) {
   background: var(--danger-soft);
@@ -2460,8 +2528,7 @@ button {
 /* 宽度跟 composer 卡片走（单列 860 / 多列铺满）——否则面板会比输入框窄一截（廉价下拉感） */
 @media (min-width: 769px) {
   body[data-cols="1"] .palette-inline { max-width: min(100%, 860px); }
-  body[data-cols="2"] .palette-inline,
-  body[data-cols="3"] .palette-inline { max-width: none; }
+  body[data-cols="2"] .palette-inline { max-width: none; }
 }
 /* 小屏降级（小屏：面板铺满列宽，触摸命中区 44）：面板铺满列宽、触摸行/关闭命中区 44 */
 @media (max-width: 1099px) {
@@ -3206,6 +3273,9 @@ body[data-hints="off"] .composer textarea::placeholder {
   :root {
     --h-header: 48px;
     --log-pad-x: var(--sp-6);
+    /* 移动端行内操作是 44×44 触控区（标题行因此变高）→ 行高同步抬到 88，
+       让「标题 / 元数据 / 摘要」三行与按钮都完整落在内收卡片内（不再溢出到下一行）。 */
+    --row-session-h: 88px;
   }
   .ws,
   .engines,
@@ -3216,10 +3286,14 @@ body[data-hints="off"] .composer textarea::placeholder {
     max-width: 130px;
   }
   /* 触摸端：行内操作常显（不做 hover-only） */
+  .session-actions {
+    gap: var(--sp-2);
+  }
+  .session-rename,
   .session-delete {
+    width: 40px;
+    height: 40px;
     opacity: 1;
-    width: 32px;
-    height: 32px;
   }
   .qbtn,
   .iconbtn {
@@ -3364,7 +3438,8 @@ body[data-hints="off"] .composer textarea::placeholder {
     bottom: 0;
     z-index: 10;
     padding: 8px 12px max(8px, env(safe-area-inset-bottom));
-    background: var(--canvas);
+    /* 不要纯色遮住画布渐变；顶部极柔和过渡，防滚动文本从缝隙里穿上来 */
+    background: linear-gradient(180deg, transparent 0%, var(--canvas) 38%);
   }
   .composer-card {
     padding: 8px 12px 6px;
@@ -3484,12 +3559,10 @@ body[data-hints="off"] .composer textarea::placeholder {
   }
 
   /* ---------- 命中区 ≥ 44px ---------- */
-  .session-row {
-    padding-right: 44px;
-  }
+  /* 按钮是弹性项（不是绝对定位）→ 行不再需要给右侧预留固定宽度；
+   * 触控面积 44×44（既有 M8 覆盖口径），落在内收卡片框内。 */
+  .session-rename,
   .session-delete {
-    top: 4px;
-    right: 0;
     width: 44px;
     height: 44px;
     opacity: 1;
@@ -3511,8 +3584,9 @@ body[data-hints="off"] .composer textarea::placeholder {
   }
 }
 
-/* 触摸设备：hover-only 的行内操作常显（否则手机上看不到删除按钮） */
+/* 触摸设备：hover-only 的行内操作常显（否则手机上看不到重命名/删除） */
 @media (hover: none) {
+  .session-rename,
   .session-delete {
     opacity: 1;
   }
@@ -3556,7 +3630,7 @@ body[data-hints="off"] .composer textarea::placeholder {
      #log 左右 padding 收到 24px（原 32px）。
    - 同类内容同宽：assistant 正文 / thinking / 工具块 / 代码块 / 用户气泡 都等于容器宽度
      （68ch / 56ch 的单独限宽已在上面删除）。
-   - 多列（2/3 列）：取消 860 上限，按列宽铺满（列本身较窄，再限宽只会更窄）。 */
+   - 多列（2 列）：取消 860 上限，按列宽铺满（列本身较窄，再限宽只会更窄）。 */
 @media (min-width: 769px) {
   body[data-cols="1"] .log {
     padding-left: 24px;
@@ -3571,10 +3645,7 @@ body[data-hints="off"] .composer textarea::placeholder {
   }
   body[data-cols="2"] .entries,
   body[data-cols="2"] .live,
-  body[data-cols="2"] .composer-card,
-  body[data-cols="3"] .entries,
-  body[data-cols="3"] .live,
-  body[data-cols="3"] .composer-card {
+  body[data-cols="2"] .composer-card {
     max-width: none;
   }
 }
@@ -4539,30 +4610,7 @@ body.resizing embed {
 .session-title-line[data-editing="true"] .session-title {
   display: none;
 }
-.session-rename {
-  flex: 0 0 auto;
-  width: 22px;
-  height: 22px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  color: var(--ink-3);
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: var(--r-sm);
-  opacity: 0;
-  transition: opacity var(--dur-1) var(--ease-std), color var(--dur-1) var(--ease-std);
-}
-.session-row:hover .session-rename,
-.session-row[data-current="true"] .session-rename,
-.session-rename:focus-visible {
-  opacity: 1;
-}
-.session-rename:hover {
-  color: var(--accent-ink);
-  background: var(--accent-soft);
-}
+/* 重命名/删除的几何与显隐现由上方 .session-actions 统一提供（不再单列 22px 补丁） */
 @media (hover: none), (max-width: 768px) {
   .session-rename,
   .session-delete {
@@ -4784,6 +4832,19 @@ body.resizing embed {
   background-repeat: no-repeat;
   background-position: top center;
 }
+/* 每列自己承接 --grad-canvas（双列时各自顶部也有柔和氛围光）。
+   修前它是纯色 var(--canvas)，把 .main 的渐变 100% 盖死 → 实测整个画布毫无渐变。 */
+.column {
+  background-color: var(--canvas);
+  background-image: var(--grad-canvas);
+  background-repeat: no-repeat;
+  background-position: top center;
+}
+/* 列头 / 输入区不得再用不透明纯色二次盖住顶部渐变（否则等于没修） */
+.col-head,
+.composer {
+  background: transparent;
+}
 .sidebar {
   background-color: var(--surface);
   background-image: var(--grad-sidebar);
@@ -4959,9 +5020,14 @@ body:not([data-engine="idle"]) .state-dot {
   min-width: 28px;
   padding: 0 var(--sp-2);
 }
+/* 图标严格居中（两枚图标都靠 flex 居中，不靠字号/行高碰运气） */
+.split-btn .ico {
+  pointer-events: none;
+}
 .split-btn .ico > svg {
   width: 14px;
   height: 14px;
+  display: block;
 }
 .changes {
   border-radius: var(--r-full);
@@ -5025,15 +5091,14 @@ body:not([data-engine="idle"]) .state-dot {
   transition: background-color var(--dur-1) var(--ease-std), border-color var(--dur-1) var(--ease-std);
   pointer-events: none;
 }
-/* 卡片底的伪元素在 z 轴 0 层 → 行内内容抬到 1 层；绝对定位按钮（删除/重命名）保持自身定位，
-   否则会退化成 flex 项被挤窄（现场：删除按钮 44 → 16）。 */
+/* 卡片底的伪元素在 z 轴 0 层 → 行内内容抬到 1 层（按钮已改 flex 项，不再是绝对定位） */
 .session-row > .session-main,
 .session-row > .dot {
   position: relative;
   z-index: 1;
 }
-.session-row > .session-delete,
-.session-row > .session-rename {
+.session-actions {
+  position: relative;
   z-index: 2;
 }
 .session-row:hover::before {
@@ -5073,10 +5138,6 @@ body:not([data-engine="idle"]) .state-dot {
 .group-row {
   padding: 0 var(--sp-5) 0 var(--sp-4);
   color: var(--ink-2);
-}
-.session-delete {
-  background: var(--surface-2);
-  box-shadow: inset 0 1px 0 var(--card-edge);
 }
 
 /* ---- 3. 正文与输入框严格共宽（§1.8 唯一布局源） ---- */
@@ -5129,7 +5190,11 @@ body:not([data-engine="idle"]) .state-dot {
 }
 .entry-user .entry-head,
 .entry.is-user .entry-head {
-  flex-direction: row-reverse;
+  /* 顺序（自左向右）：14:02 · 1.0s → [我]
+     刻意用 row + justify-content:flex-end：row-reverse 会把 ::after 的圆形头像推到最左边，
+     头像就不再贴齐用户气泡右缘。 */
+  flex-direction: row;
+  justify-content: flex-end;
   align-self: flex-end;
   gap: var(--sp-2);
   margin-bottom: var(--sp-2);
@@ -5190,8 +5255,29 @@ body:not([data-engine="idle"]) .state-dot {
   align-items: flex-end;
 }
 .msg-user .msg-label {
-  flex-direction: row-reverse;
+  /* 与 .entry-user .entry-head 同构：用户消息右对齐（身份 + 时间 + 耗时整体贴齐气泡右缘） */
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-2);
   align-self: flex-end;
+}
+.msg-assistant .msg-label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--sp-2);
+}
+.msg-label .sep {
+  color: var(--line-strong);
+  font-weight: 400;
+}
+.msg-label .turn-dur {
+  font-size: var(--fs-micro);
+  font-weight: 400;
+  color: var(--ink-3);
 }
 .msg-user .msg-body {
   max-width: 78%;
@@ -5517,11 +5603,23 @@ body:not([data-engine="idle"]) .state-dot {
   .msg-user .msg-body {
     max-width: 86%;
   }
+  /* 正文时间戳（≤768px）：不换行、不溢出、不与头像重叠 */
+  .entry-head,
+  .msg-label {
+    flex-wrap: nowrap;
+    min-width: 0;
+    gap: var(--sp-2);
+  }
+  .entry-time {
+    flex: none;
+    font-size: 10px;
+  }
   .composer {
     position: sticky;
     bottom: 0;
     z-index: 10;
     padding: 8px calc(var(--content-pad-x) + var(--sb-w)) max(12px, env(safe-area-inset-bottom)) var(--content-pad-x);
+    background: linear-gradient(180deg, transparent 0%, var(--canvas) 38%);
   }
   .composer-card {
     max-width: 100%;
@@ -5549,6 +5647,14 @@ body:not([data-engine="idle"]) .state-dot {
     min-width: 44px;
     gap: var(--sp-2);
     padding: 0 var(--sp-3);
+  }
+  /* 移动端主按钮 44px 命中区（特异性需高于桌面 .composer .btn-primary，且在其后出现） */
+  .composer .btn-primary,
+  .composer .btn-danger {
+    height: 44px;
+    min-height: 44px;
+    padding: 0 var(--sp-5);
+    font-size: var(--fs-sm);
   }
   .palette-inline {
     max-width: 100%;
@@ -5602,16 +5708,10 @@ body:not([data-engine="idle"]) .state-dot {
   }
 
   /* ---- 触控热区 ≥ 44px ---- */
+  .session-rename,
   .session-delete {
-    top: 4px;
-    right: var(--sp-2);
     width: 44px;
     height: 44px;
-    opacity: 1;
-  }
-  .session-rename {
-    width: 30px;
-    height: 30px;
     opacity: 1;
   }
   .group-row {

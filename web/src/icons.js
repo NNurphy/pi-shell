@@ -7,7 +7,7 @@
 const NS = "http://www.w3.org/2000/svg";
 
 /**
- * 清册（39 个符号）。值是 `d` 数组；`fill: true` 表示用实心（纯几何例外）。
+ * 清册（40 个符号）。值是 `d` 数组；`fill: true` 表示用实心（纯几何例外）。
  * x 复用 close、移动端 more 复用顶栏 more。
  */
 const ICONS = {
@@ -20,6 +20,8 @@ const ICONS = {
   "chevron-right": { d: ["M6.5 4.5L10 8l-3.5 3.5"] },
   refresh: { d: ["M12.6 7.2a4.7 4.7 0 1 1-1.5-3", "M12.8 2.4v3.1h-3.1"] },
   columns: { d: ["M2.5 3.5h4.2v9H2.5z", "M9.3 3.5h4.2v9H9.3z"] },
+  // 单列 = 一个整栏矩形（与双栏「左右两格」一眼可区分，不能复用 columns）
+  "column-single": { d: ["M2.5 3.5h11v9h-11z"] },
   tree: { d: ["M4 2.5v11", "M4 5.5h3.6", "M4 11h3.6", "M7.6 4.2h4", "M7.6 9.7h4"] },
   file: { d: ["M4 2.5h5l3 3v8H4z", "M9 2.5v3h3"] },
   diff: { d: ["M3.5 5.5h9", "M3.5 10.5h9", "M5.5 3.5v4", "M10.5 8.5v4"] },

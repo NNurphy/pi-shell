@@ -1,7 +1,7 @@
 # ARCHITECTURE · 架构与代码地图
 
-> 适用范围：**pi-shell 1.4.0**（bridge + 原生 ESM 前端，运行于本机官方 pi 1.5.0）
-> 最后更新：2026-12-03（会话自定义标题 sidecar、双轨目录选择、面板按列隔离、会话树三档、单槽文件预览、现代工作台视觉与移动端，§8 / §13.9–§13.10）
+> 适用范围：**pi-shell 1.4.1**（bridge + 原生 ESM 前端，运行于本机官方 pi 1.5.0）
+> 最后更新：2026-12-03（活跃度静默超时与迟到回执对账、正文消息时间戳、双列上限，§13.11）
 > 维护者：开发 Agent（下一任）
 >
 > **维护约定**：每次小版本发版（`x.Y.0`）必须更新本文的版本号与新增机制小节（见 `docs/RUNBOOK.md` §3）。
@@ -20,8 +20,8 @@
 | 引擎池 | 一到多个 `pi --mode rpc` 子进程，按列归属 | `bridge/src/engines.mjs` | 上限 4、**60s 空闲回收（流式中 pin，2h 兜底）**、同会话不得双开（无人看管的孤儿引擎可接管） |
 | 引擎 | 官方 pi 1.5.0，用同一份 `~/.pi/agent` | `bridge/src/rpc.mjs` | JSONL over stdio，stdout 只放协议数据 |
 
-当前并发口径：**并发 = 列**（1–3 列 / 页），**引擎 = 列 + 引导引擎**（上限 4，`PI_SHELL_MAX_ENGINES` 可改）。
-一个标签页默认 1 列（「每个浏览器标签页一个引擎」的用法自然成立）；同一标签页里开 3 列就等于 3 个引擎。
+当前并发口径：**并发 = 列**（单列 / 双列，最多 2 列 / 页），**引擎 = 列 + 引导引擎**（上限 4，`PI_SHELL_MAX_ENGINES` 可改）。
+一个标签页默认 1 列（「每个浏览器标签页一个引擎」的用法自然成立）；同一标签页里开 2 列就等于 2 个引擎。
 
 ---
 
@@ -199,12 +199,12 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 
 | 模块 | 职责 | 关键导出 / 入口 |
 |---|---|---|
-| `index.mjs` | HTTP 路由、静态、SSE 广播与尾巴回放、会话打开两段式编排（含孤儿接管）、会话视图、新会话选目录、引擎重启、本轮改动接线、绑定启动、日志、**面板上下文路由（`resolvePanelContext(req)` 按 `X-Pi-Shell-Client` 定位活动列）**、**自定义标题端点** | `main()`、`broadcast(engine, payload)`、`resolvePanelContext()`、`resolveOpEngine()`、`handleEngineRestart()`、`handleSessionView()`、`handleNewSession()`、`handleSessionTitle()`、`handleFsDirs()`、`handleFsPickDir()`、`restartEngineForCwd()`、`adoptOrphanEngine()`、`resetSseTail()` |
+| `index.mjs` | HTTP 路由、静态、SSE 广播与尾巴回放、会话打开两段式编排（含孤儿接管）、会话视图、新会话选目录、引擎重启、本轮改动接线、绑定启动、日志、**面板上下文路由（`resolvePanelContext(req)` 按 `X-Pi-Shell-Client` 定位活动列）**、**自定义标题端点**、**超时窗口 env 单入口解析 + 迟到回执对账广播** | `main()`、`broadcast(engine, payload)`、`resolvePanelContext()`、`resolveOpEngine()`、`handleEngineRestart()`、`handleSessionView()`、`handleNewSession()`、`handleSessionTitle()`、`handleFsDirs()`、`handleFsPickDir()`、`restartEngineForCwd()`、`adoptOrphanEngine()`、`resetSseTail()`、`onLateResponse()` |
 | `titles.mjs` | **会话自定义标题 sidecar**（1.4.0）：`<agentDir>/sessions-titles.json` 原子写、损坏降级空表、空串=删除记录（恢复默认摘要）、120 字上限 | `TITLES_FILE_NAME`、`TITLE_MAX_CHARS`、`readTitles()` / `setTitle()` / `deleteTitle()`（键口径与 `origins.mjs` / `sessions.mjs` 的 sidecar 一致） |
 | `dir-browser.mjs` | **双轨目录选择**（1.4.0）：内置浏览器只列子目录 + 盘符 / 主目录快捷位；原生文件夹弹窗仅 loopback、Windows、并发 409、120s 硬超时 | `listDirs()` / `pickNativeDir()`、`NATIVE_PICK_TIMEOUT_MS=120000`、`HIDDEN_DIR_NAMES`、`pickNativeDirImpl`（单测注入，绝不弹真窗） |
 | `log.mjs` | 日志按大小轮转：写前检查、启动整理其它日志、手动脚本共用同一套实现 | `rotateIfNeeded()` / `rotateIfNeededAsync()` / `appendWithRotation()` / `resolveLogLimits()` / `DEFAULT_ROTATE_FILES` |
 | `engines.mjs` | 引擎池与生命周期（pin / busy / 接管） | `EnginePool`（`getOrCreate/own/release/sweep/sessionOwner/adoptable/adopt/liveCount`）、`Engine.noteStreaming/noteSettled/beginBusy/endBusy`（`busy` 期间 `isAlive` 为真、不参与 `sweep`）、`MAX_PIN_MS`、`DEFAULT_ADOPT_GRACE_MS`、`resolveMaxEngines()`、`DEFAULT_MAX_ENGINES=4`、`DEFAULT_IDLE_MS=60000` |
-| `rpc.mjs` | spawn + JSONL 请求配对 + 握手 + 崩溃退避重启 | `PiRpc`（`request()`、`args()`：`--mode rpc` / `--session-dir` / `--no-mcp`、`env()`：`PI_CODING_AGENT_DIR`） |
+| `rpc.mjs` | spawn + JSONL 请求配对 + 握手 + 崩溃退避重启；**请求超时 = 活跃度静默检测**（stdout / 解析后的记录 / 回执都算活动），交互式扩展对话框挂着时暂停计时，另有绝对上限安全网；已超时请求的迟到回执进对账表（有界 + TTL） | `PiRpc`（`request()`：`timeoutMs` / `maxTimeoutMs` / `fixedTimeout`）、`REQUEST_TIMEOUT_MS=30000`、`MAX_REQUEST_TIMEOUT_MS=3600000`、`HANDSHAKE_TIMEOUT_MS=15000`、`args()`：`--mode rpc` / `--session-dir` / `--no-mcp`、`env()`：`PI_CODING_AGENT_DIR` |
 | `framing.mjs` | 只按 `\n` 切分、半行缓冲、单行上限 32MiB 丢弃（`PI_SHELL_MAX_LINE_BYTES` 覆盖，非法值回退默认并记 warn） | `parseRecord()` / `FrameSplitter` / `parseMaxLineBytes()` |
 | `sse-tail.mjs` | SSE 尾巴缓冲：按 seq 保存未落盘帧，供断线/接管回放（不重复、不乱序） | `SseTail`（`push/reset/since`）、`DEFAULT_MAX_BYTES=2MB`、`DEFAULT_MAX_FRAME_BYTES=512KB` |
 | `session-view.mjs` | 会话视图纯解析（B1）：`cwd/sessionFile/model/thinkingLevel/mcp` + 按 client 选引擎 | `buildSessionView()` / `normalizeModel()` / `pickSessionEngine()` / `pickReadEngine()` |
@@ -225,13 +225,13 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 | 模块 | 职责 | 关键入口 |
 |---|---|---|
 | `index.html` | 结构：顶栏（含 `⋯` 菜单）、侧栏、`#columns`、Composer、设置/MCP/面板/模态/遮罩 | `#column-1`、`#overflow-menu`、`#mcp-panel`、`#panel` |
-| `src/main.js` | 外壳：建/关列、活动列、顶栏跟随、命令面板、设置、MCP 面板、重启桥、健康轮询（2s，兼作布局自愈时钟）、会话列表编排、全局快捷键；**1.4.0 新增**：会话重命名（铅笔 / 双击 / `F2`）、双轨目录选择弹窗、面板请求统一出口（显式带 `X-Pi-Shell-Client`）、树三档切换条、单槽文件预览（列表 / 预览独立滚动 + `×` + `Esc` 分层）、移动端底部抽屉 | `setColumnCount()`、`claimEngineFor()`、`pollHealth()`、`restartBridge()`、`openMcpPanel()`、`treeModeTabs()`、`panelFetch()` |
+| `src/main.js` | 外壳：建/关列（**上限 2 列：单列 / 双列**）、活动列、顶栏跟随、命令面板、设置、MCP 面板、重启桥、健康轮询（2s，兼作布局自愈时钟）、会话列表编排、全局快捷键；**1.4.0 新增**：会话重命名（铅笔 / 双击 / `F2`）、双轨目录选择弹窗、面板请求统一出口（显式带 `X-Pi-Shell-Client`）、树三档切换条、单槽文件预览（列表 / 预览独立滚动 + `×` + `Esc` 分层）、移动端底部抽屉 | `setColumnCount()`、`claimEngineFor()`、`pollHealth()`、`restartBridge()`、`openMcpPanel()`、`treeModeTabs()`、`panelFetch()` |
 | `src/icons.js` | **统一线性内联 SVG 图标体系**（1.4.0）：38 枚图标，零外部资源，静态 `data-icon` 占位替换为内联 SVG | `ICON_NAMES`、`xIcon(name, opts)`、`hydrateIcons(root)` |
-| `src/column.js` | 一列的全部状态与请求（会话流 / Composer / 滚动 / SSE / 打开会话 / 本轮改动 / 列头）；斜杠候选面板（行内锚定、选中只插入不发送）与计划渲染（`PLAN_READY` 标记 → 计划卡片、原地升版、计划模式条） | `createColumn({key, clientId})`、`connect()`、`postJson()`、`openCommandPanel()`、`mountPlanCard()`、`splitPlanMarker()`、`syncPlanMode()` |
+| `src/column.js` | 一列的全部状态与请求（会话流 / Composer / 滚动 / SSE / 打开会话 / 本轮改动 / 列头）；斜杠候选面板（行内锚定、选中只插入不发送）与计划渲染（`PLAN_READY` 标记 → 计划卡片、原地升版、计划模式条）；**直播态消息头时间位**（与历史态同源）与 `rpc_reconciled` 处理（撤掉过期超时提示） | `createColumn({key, clientId})`、`connect()`、`postJson()`、`openCommandPanel()`、`mountPlanCard()`、`splitPlanMarker()`、`syncPlanMode()` |
 | `src/list.js` | 会话列表：cwd 分组 + AGENT 独立板块 + 虚拟化（>200 项）+ 内存过滤 | 折叠键 `AGENT_SECTION` |
-| `src/render.js` | 条目 → DOM：折叠、工具耗时（`durationMs` 优先）、嵌套（`parentToolCallId`）、图片 | `renderEntries()`、`toolMeta` |
+| `src/render.js` | 条目 → DOM：折叠、工具耗时（`durationMs` 优先）、嵌套（`parentToolCallId`）、图片、**正文消息头时间戳**（历史渲染，`HH:mm` / `MM-DD HH:mm` / 跨年全写；hover 到秒） | `renderEntries()`、`toolMeta`、`fmtClockTime()`、`fmtFullTime()` |
 | `src/markdown.js` | 最小 GFM 子集 → DOM（全 `textContent`/DOM API） | — |
-| `src/stream.js` | 实时事件 → 文本状态（增量 + `*_end` 覆盖） | — |
+| `src/stream.js` | 实时事件 → 文本状态（增量 + `*_end` 覆盖）；消息条目带 `timestamp`（优先事件/消息自带，缺失用本地时钟），供直播态消息头渲染时间 | — |
 | `src/tokens.css` / `style.css` | 设计 token 单一来源（light / dark **四层明度阶梯** + 克制微渐变，1.4.0）/ 全部布局规则（`≤900px` 单列 + 切换器；`≤768px` 移动：顶栏 5 个直接子元素、`100dvh` + 安全区、44×44 触控热区） | `body[data-cols]`、`body[data-theme]` |
 
 ### 8.3 脚本（`scripts/`）
@@ -257,7 +257,8 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 3. pi 在 stdout 输出事件 → `framing` 切分 → `rpc` 解析 → 桥加 `seq` → **只广播给该引擎的 SSE 连接**。
 4. `stream.js` 消费 `assistantMessageEvent` 增量 → 文本气泡；`message_end` 由 `render.js` **就地富渲染**（替换同一气泡，不新增）。
 5. `agent_settled` → `idle`；页面刷新列表、`/api/stats`、`/api/turn-changes`（Changes 计数）。
-6. 断线：SSE 每 15s 重试（不再 3 次弃疗）→ 横幅；重连带 `?since=<本列 lastSeq>`，桥先回 `resume` 帧再回放未落盘尾巴；已经落盘的部分由 `entries?since=<最后 entryId>` 补齐（`resync` 帧 = 全量重载）。`agent_settled` 后做一次权威重载，把回放合成的 live 节点换成正式 entry 节点。
+6. **超时与迟到回执**：`rpc.request()` 的计时器只盯「活跃度」（默认 30s 无活动才算超时，§13.11）。请求报超时后 pi 又回了回执 → 桥按对账表识别为**迟到回执**：校准 `get_state` / `prompt` 的引擎状态，并广播一帧 `rpc_reconciled`（控制帧，不进尾巴回放）；页面据此撤掉已过期的 504 / 超时提示，再做一次轻量顶栏同步。
+7. 断线：SSE 每 15s 重试（不再 3 次弃疗）→ 横幅；重连带 `?since=<本列 lastSeq>`，桥先回 `resume` 帧再回放未落盘尾巴；已经落盘的部分由 `entries?since=<最后 entryId>` 补齐（`resync` 帧 = 全量重载）。`agent_settled` 后做一次权威重载，把回放合成的 live 节点换成正式 entry 节点。
 
 ---
 
@@ -266,7 +267,7 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 1. **同会话不得双开**：`sessionOwner()` 命中即 `409`——但 pi 本身不加锁，终端与网页同开**拦不住**（桥只能提示 + 备份）。
 2. **默认不带 MCP**：新引擎一律 `--no-mcp`；要 MCP 必须显式勾选或命中 cwd 规则（名单在建引擎时决定，改名单 = 换子进程）。
 3. **一列 = 一个引擎 = 一条 SSE = 一个会话**：`clientId = <tabId>#cN`；引擎池按 clientId 归属，SSE 按引擎广播。
-4. **引擎上限 4 是硬约束**（`PI_SHELL_MAX_ENGINES`）；列上限 3 是 UI 约束；两者都靠 `liveCount()` 判，不数僵尸。
+4. **引擎上限 4 是硬约束**（`PI_SHELL_MAX_ENGINES`）；列上限 2 是 UI 约束；两者都靠 `liveCount()` 判，不数僵尸。
 5. **默认分组收起**：每次打开页面侧栏分组不自动展开；同 cwd 的 agent 分组与主组合并，不出现两个同名分组。
 6. **新会话不落盘**：发第一条消息前没有 `.jsonl`（列表里不会出现，`fork/clone` 也会被 pi 拒绝）。
 7. **"看"走读文件，"接管"才 `switch_session`**：读文件渲染零副作用；接管才碰引擎（默认无 MCP 时 ≈0.2s，勾了 MCP 回退到 1–3s）。
@@ -292,6 +293,7 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 
 | 版本 | 主题 | 说明 |
 |---|---|---|
+| v1.4.1 | 长任务不再误超时 | 请求超时改为**活跃度静默超时**（30s 无任何 pi 活动才算，`PI_SHELL_REQUEST_TIMEOUT_MS` 可调，1h 绝对上限），交互式扩展弹窗暂停计时；超时请求的迟到回执进对账表并广播 `rpc_reconciled`；正文消息头新增本地时间戳（历史 + 直播同源）；分栏上限收到 2 列；`bridge` 单测 278/278 |
 | v1.4.0 | 现代工作台 | 会话自定义标题（sidecar 元数据）、新会话双轨目录选择（内置浏览器 + 本机原生窗口）、面板按列严格隔离、会话树三档、单槽可关闭文件预览、四层明度阶梯视觉与移动端重做；`bridge` 单测 268/268 |
 | v1.3.1 | 接管连发合并 | 同一引擎同一时刻只派发一次 `switch_session`，被顶替请求立即返回 `superseded`；`bridge` 单测 242/242 |
 | v1.2.0 | 接管与会话体积解耦 | 接管/重连/恢复的初始 entries 改桥直读会话文件（`entriesVia=file`），`get_entries` 只留给 `?since=` 增量与权威重载；接管/恢复期间引擎标记 `busy` 不被空闲回收；`bridge` 单测 226/226 |
@@ -300,7 +302,7 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 
 口径必读（v1.0.0 的几条约定）：
 
-1. **「并发 = 列」**：一个标签页开 3 列 = 3 个引擎；「复制标签页」会共享 `clientId`（刻意取舍，避免悄悄多占进程）。
+1. **「并发 = 列」**：一个标签页开 2 列 = 2 个引擎（单列 / 双列，上限 2）；「复制标签页」会共享 `clientId`（刻意取舍，避免悄悄多占进程）。
 2. **Tailscale 默认开（脚本启动时）**：用 `scripts\start-pi-shell.cmd` 启动时，本机装了 Tailscale 且拿到 `100.x` 就自动加绑；`PI_SHELL_NO_TAILSCALE=1` 关，直接 `node bridge\src\index.mjs` 不自动绑。
 3. **模型只认配置文件**（`auth.json` / `credentials.env`），环境变量里的假 key 不再被当真。
 4. **默认无 MCP**：codegraph / mcp-obsidian 不会自动在；需要时逐列勾选或写规则文件。
@@ -459,9 +461,35 @@ streaming 超过 MAX_PIN_MS（2h）→ 允许回收并记 warn engine_pin_expire
 - **单槽预览**（`web/src/main.js`）：文件列表与预览是**两个独立滚动容器**；选中文件 = 原位替换预览 DOM 并把预览滚动归零，列表自身滚动位置不动、只同步高亮行。预览头部有显式 `×`；`Esc` 分层——先关预览，再按一次才关整块面板；切目录时清空预览，避免残留上一个项目的文件内容。
 - **会话自定义标题**（`bridge/src/titles.mjs`）：`<agentDir>/sessions-titles.json` 是**独立 sidecar**，键口径与 `origins.mjs` 的会话键一致；原子写（临时文件 + rename）、损坏 JSON 降级为空表、空串表示删除记录（回落到自动摘要）、上限 120 字。**会话 `.jsonl` 一个字节不改**，删会话时同步清理记录；搜索同时匹配自定义标题与原始摘要。
 
-### 13.11 限制（照实写）
+### 13.11 活跃度静默超时与迟到回执对账（1.4.1）
+
+**问题**：旧实现的 `request()` 是「发出去就开一个固定 30s 定时器」，到点就 reject `TIMEOUT`。慢模型、大图片回传、长输出的真实回合经常超过 30s，于是「明明在干活」却被判死；反过来，超时之后 pi 真的把活干完了，回执因为 `_pending` 里已经没有这个 id，被当成「陌生响应」丢掉（只留一条 `pi_response_unmatched`）——页面就永远停在那条已经过期的超时提示上。
+
+**口径**：
+
+| 项 | 规则 |
+|---|---|
+| 默认窗口 | `REQUEST_TIMEOUT_MS = 30000`：**30s 无任何活动**才算超时（不是固定 30s 到点就炸） |
+| 活跃来源 | stdout 数据块（`_onStdoutData`）、任何解析后的 JSON-RPC 记录（`record:<type>`）、回执本身（`response:<command>`）——三者都刷 `lastActivityAt` 并按完整窗口重启静默计时 |
+| 交互豁免 | `select` / `confirm` / `input` / `editor` 四类扩展 UI 请求挂在 `_openUiRequests` 里期间暂停静默计时；`notify` / `setStatus` 等纯通知只算活跃、不暂停（否则真卡死会被通知掩盖） |
+| 恢复计时 | 弹窗回执（`sendUiResponse`）让挂起集合归零 → 在途请求**按完整窗口重新计时**（不按暂停前的剩余） |
+| 绝对上限 | `MAX_REQUEST_TIMEOUT_MS = 3600000`（1h）安全网，只防永久死锁；日志 `reason=max_timeout` |
+| 握手固定超时 | `fixedTimeout: true`（`HANDSHAKE_TIMEOUT_MS = 15000`）：子进程刚起就假死不能被 stdout 噪声掩盖，也不参与活跃度延期 |
+| env 单入口 | `PI_SHELL_REQUEST_TIMEOUT_MS`（正整数毫秒）只在 `index.mjs` 解析一次，经 `createRpc` 显式传入（`rpc.mjs` 自身不读 env，与单行上限同一口径）；非法值记 `warn pi_request_timeout_invalid` 并回退默认 |
+| 超时登记 | 超时请求进 `_timedOut` 对账表（上限 64 条、TTL 15min、按插入顺序淘汰最旧） |
+| 迟到对账 | 回执命中对账表 → `prompt` / `get_state` 成功后异步校准状态，并 emit `late_response`；`index.mjs` 再广播 `rpc_reconciled{id, command, ok, error}`（控制帧，不进尾巴回放） |
+| 前端 | `column.js` 收到 `rpc_reconciled` → 若提示条是 504 / 「超时」则撤掉，再做一次轻量统计与顶栏同步（不碰输入区、不动会话内容） |
+
+**不重发**：超时永远只报错，不自动重试（与旧口径一致）；对账只负责「状态校准 + 撤掉过期提示」，丢掉的那次命令要用户自己重发。
+
+**正文消息时间戳渲染链**（同一版）：`stream.js` 给直播条目带 `timestamp`（优先 `event.message.timestamp` / `event.timestamp`，缺失才用本地时钟；用户气泡被 `message_start` 认领时用真实时间覆写本地回显时间）→ `column.js` 的直播消息头按 `谁 / 时间 / · / 耗时` 分段渲染，`time.hidden` 与 `.sep.hidden` 按有无时间 / 耗时分算（不留孤立点号）→ 回合落定后由 `render.js` 的 `.entry-head` 同构渲染（`fmtClockTime` 当天 `HH:mm`、同年跨天 `MM-DD HH:mm`、跨年全写；`fmtFullTime` 作 `title`）。两侧共用同一组格式化函数，避免直播态与历史态时间样式不一致。
+
+**双列上限**：`MAX_COLUMNS = 2`，所有列数入口（顶栏 / `setColumnCount` / `addColumn` / 恢复）都经 `1..MAX_COLUMNS` 钳制；遗留的 3 会被静默钳回 2 并给明确上限提示。顶栏两枚分栏按钮图标必须互不相同（`column-single` 整栏矩形 / `columns` 左右两格）。
+
+### 13.12 限制（照实写）
 
 - **桥进程重启仍会丢回合**：优雅退出会 `releaseAll` 全部引擎（SIGKILL 时 pi 子进程可能变孤儿，老问题）。当前版本只解决「标签页关闭 / 断线 / 切走」。
+- **1h 绝对上限是安全网，不是探测器**：真死锁时最长可能等满 1h 才报（静默 30s 会先报）；超时不自动重发，迟到的回执只用来校准状态与撤提示。
 - 后台回合若恰好卡在扩展权限确认：无 SSE 10s 后自动 `cancelled:true`（`EXT_CANCEL_AFTER_MS`，未改）。
 - 回放补的是「未落盘的尾巴」；超过缓冲上限的极长输出只能看到 `truncated` 提示 + 已落盘部分。
 - 接管需要静默 ≥30s：关掉后**约 30 秒内**回来会仍拿 409（活跃标签的 409 语义不放宽）。

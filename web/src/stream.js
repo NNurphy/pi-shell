@@ -61,7 +61,7 @@ export function createTranscript() {
 
     /** 本地回显：发送时立刻出现用户气泡（message_start 到达时不会重复插入） */
     addUser(text) {
-      const item = add("user", text, { local: true });
+      const item = add("user", text, { local: true, timestamp: Date.now() });
       return item;
     },
 
@@ -78,8 +78,11 @@ export function createTranscript() {
         // 状态帧由 main.js 单独消费
       } else if (type === "message_start") {
         const role = event.message?.role;
+        // 正文时间戳：优先事件/消息带的真实时间，缺失才用「本地现在」（否则宁可显示也不空着）
+        const rawTs = event.message?.timestamp ?? event.timestamp;
+        const ts = rawTs ?? Date.now();
         if (role === "assistant") {
-          current = add("assistant", "", { startedAt: performance.now() });
+          current = add("assistant", "", { startedAt: performance.now(), timestamp: ts });
           blocks = new Map();
           thinkingItem = null;
         } else if (role === "user") {
@@ -87,8 +90,10 @@ export function createTranscript() {
           const last = items[items.length - 1];
           if (last && last.kind === "user" && last.local && last.text === text) {
             last.local = false; // 与本地回显同一条，不重复插入
+            // 本地回显的时间只是「我按发送的那一刻」；事件带真实时间就同步覆写（否则两处时间对不上）
+            if (rawTs != null) last.timestamp = rawTs;
           } else if (text) {
-            add("user", text);
+            add("user", text, { timestamp: ts });
           }
         }
       } else if (type === "message_update") {

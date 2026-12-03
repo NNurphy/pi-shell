@@ -11,7 +11,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { PiRpc, resolvePiInstall } from "./rpc.mjs";
+import { PiRpc, resolvePiInstall, REQUEST_TIMEOUT_MS } from "./rpc.mjs";
 import { DEFAULT_MAX_LINE_BYTES, parseMaxLineBytes } from "./framing.mjs";
 import { SessionIndex, readSessionEntries } from "./sessions.mjs";
 import { deleteSessionFile, isInside } from "./session-delete.mjs";
@@ -292,6 +292,18 @@ const MAX_LINE_BYTES = (() => {
 })();
 
 /**
+ * 请求静默超时窗口：默认 30s，PI_SHELL_REQUEST_TIMEOUT_MS（正整数 ms）可覆盖。
+ * 与 MAX_LINE_BYTES 一样：env 只在这里读，经 createRpc 显式传给每条 PiRpc（rpc.mjs 自身不读 env）。
+ */
+const REQUEST_TIMEOUT_OVERRIDE = (() => {
+  const raw = String(process.env.PI_SHELL_REQUEST_TIMEOUT_MS ?? "").trim();
+  if (!raw) return null;
+  if (/^\d+$/.test(raw) && Number(raw) > 0) return Number(raw);
+  log("warn", "pi_request_timeout_invalid", { raw, fallback: REQUEST_TIMEOUT_MS });
+  return null;
+})();
+
+/**
  * S1（bg-continue）：把 pi 的状态变化同步到引擎池的生命周期上。
  *   - streaming（agent_start / disposition / get_state）→ 记本轮起点，池里不再按空闲回收；
  *   - idle（含 agent_settled）→ 清 pin 起点 + touch：再 linger 一个 idleMs 才回收。
@@ -301,6 +313,48 @@ function noteEngineState(engine, to) {
   if (to === "streaming") return engine.noteStreaming();
   if (to === "idle") return engine.noteSettled();
   return engine;
+}
+
+/**
+ * 迟到回执对账：超时只是「我们这边等烦了」，pi 可能真的完成了。
+ * 这类命令成功后异步补一次 get_state 校准引擎状态；随后广播 rpc_reconciled 让前端撤掉假超时提示。
+ */
+const LATE_STATE_REFRESH = new Set([
+  "prompt",
+  "switch_session",
+  "new_session",
+  "fork",
+  "clone",
+  "set_model",
+  "set_thinking_level",
+]);
+
+function onLateResponse(engine, instance, ev) {
+  if (!ev) return null;
+  log("info", "pi_late_response", {
+    engine: engine.id,
+    id: ev.id,
+    type: ev.type,
+    command: ev.command,
+    success: ev.success === true,
+    lateMs: ev.lateMs,
+  });
+  if (ev.success === true && LATE_STATE_REFRESH.has(ev.type) && engine.rpc === instance) {
+    instance
+      .request("get_state")
+      .then((data) => instance.noteGetState(data))
+      .catch((err) => {
+        // 刷新失败只记日志（迟到回执已经让前端解锁，不能把桥弄崩）
+        log("warn", "pi_reconcile_state_failed", { engine: engine.id, id: ev.id, reason: err?.code || err?.message });
+      });
+  }
+  return broadcast(engine, {
+    type: "rpc_reconciled",
+    id: ev.id,
+    command: ev.command,
+    ok: ev.success === true,
+    error: ev.error ?? null,
+  });
 }
 
 /** 建一个 PiRpc 并接好事件（工作区切换会重建，所以必须是函数）；engine = 这条 pi 的归属 */
@@ -313,6 +367,8 @@ function createRpc(engine, cwd) {
     workspaceCwd: cwd,
     sessionsDir: SESSIONS_DIR,
     maxLineBytes: MAX_LINE_BYTES, // JSONL 单行上限（env 单入口解析后的值，见上方 MAX_LINE_BYTES）
+    // 静默超时窗口（env 单入口解析后的值；null = 用 rpc.mjs 默认 30s）
+    ...(REQUEST_TIMEOUT_OVERRIDE ? { requestTimeoutMs: REQUEST_TIMEOUT_OVERRIDE } : {}),
     extraArgs: process.env.PI_SHELL_EXTRA_ARGS || "",
     // 引擎级 MCP：空名单 → --no-mcp（全禁）；非空 → 用该引擎的临时 agentDir（只装选中的 server）
     noMcp: (engine.mcp ?? []).length === 0,
@@ -340,6 +396,8 @@ function createRpc(engine, cwd) {
     // baseSeq = 该帧 seq；之后的回放只覆盖「还没落盘的那部分」，已落盘内容由 entries 渲染。
     if (record?.type === "message_end" && frame) sseTailOf(engine).reset(frame.seq);
   });
+  // 迟到回执对账：假超时的请求事后真的完成了
+  instance.on("late_response", (ev) => onLateResponse(engine, instance, ev));
   return instance;
 }
 
@@ -788,6 +846,7 @@ const CONTROL_FRAME_TYPES = new Set([
   "resync", // 「请前端重载」控制帧
   "session_attached", // 接管回执（只对当时那次请求有意义）
   "session_attach_failed",
+  "rpc_reconciled", // 迟到回执对账结果：只对当时那次请求有意义，不入回放
 ]);
 
 /**

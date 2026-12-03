@@ -9,7 +9,7 @@
 // 本模块只放「列内状态与列内 DOM」；顶栏（模型/思考级别/Changes/引擎计数）、侧栏、面板、
 // 偏好、确认框、扩展对话框等全局 UI 由 main.js 通过 shell 回调提供。
 
-import { renderEntry, fmtDuration, seedToolMeta, noteToolMeta } from "./render.js";
+import { renderEntry, fmtDuration, fmtClockTime, fmtFullTime, seedToolMeta, noteToolMeta } from "./render.js";
 import { createTranscript } from "./stream.js";
 import { renderMarkdown } from "./markdown.js";
 import { xIcon } from "./icons.js";
@@ -561,6 +561,22 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     ref.before(node);
   }
 
+  /**
+   * 直播态正文消息头的时间位（与历史态 render.js 同源：fmtClockTime / fmtFullTime）。
+   * hasDuration 决定时间与耗时之间是否出「·」，任何一侧缺失都不留孤立点号。
+   */
+  function syncLiveClock(label, item, hasDuration) {
+    const time = label?.querySelector?.('[data-role="entry-time"]');
+    if (!time) return;
+    const clock = item?.timestamp != null ? fmtClockTime(item.timestamp) : "";
+    const title = clock ? fmtFullTime(item.timestamp) : "";
+    if (time.textContent !== clock) time.textContent = clock;
+    if ((time.title || "") !== title) time.title = title;
+    time.hidden = !clock;
+    const sep = label.querySelector(".sep");
+    if (sep) sep.hidden = !(clock && hasDuration);
+  }
+
   function paintLive(items, changed, forceScroll = false) {
     // 容器刚重建（刚重载过 entries / 首次直播）时 liveView 是空的：必须把整份 items 重画，
     // 只画 changed 会漏掉本轮已经存在的节点（思考/正文顺序就靠这份完整状态）。
@@ -591,7 +607,26 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         node.dataset.role = `live-${item.kind}`;
         const label = document.createElement("div");
         label.className = "msg-label";
-        label.textContent = { user: "我", assistant: "pi", thinking: "思考", tool: "工具", notice: "提示" }[item.kind] || "";
+        const hasClock = item.kind === "user" || item.kind === "assistant";
+        if (hasClock) {
+          // 正文消息头：谁 / 时间 /（耗时）分段成元素 —— 切到历史态时结构与 .entry-head 对齐
+          const who = document.createElement("span");
+          who.className = "msg-who";
+          who.textContent = { user: "我", assistant: "pi" }[item.kind] || "";
+          label.appendChild(who);
+          const time = document.createElement("span");
+          time.className = "entry-time";
+          time.dataset.role = "entry-time";
+          time.hidden = true;
+          label.appendChild(time);
+          const sep = document.createElement("span");
+          sep.className = "sep";
+          sep.textContent = "·";
+          sep.hidden = true;
+          label.appendChild(sep);
+        } else {
+          label.textContent = { thinking: "思考", tool: "工具", notice: "提示" }[item.kind] || "";
+        }
         const dur = document.createElement("span");
         dur.className = "turn-dur";
         dur.dataset.role = item.kind === "tool" ? "tool-duration" : "live-duration";
@@ -681,8 +716,11 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         : node.firstChild?.querySelector?.(".turn-dur");
       if (durEl) {
         const text = item.kind === "tool" || item.kind === "assistant" ? liveElapsed(item) : "";
-        durEl.textContent = bound ? text : text ? ` · ${text}` : "";
+        const segmented = !bound && (item.kind === "user" || item.kind === "assistant");
+        // 分段消息头（正文）：耗时位只写数值，「·」由独立 .sep 承担，避免 flex 下首尾空格粘连
+        durEl.textContent = bound ? text : text ? (segmented ? text : ` · ${text}`) : "";
         durEl.dataset.source = item.kind === "tool" ? (item.durationMs == null ? "live" : item.durationSource || "local") : "";
+        if (segmented) syncLiveClock(node.firstChild, item, Boolean(text));
       }
     }
     if (hasRunningTool) startDurationTicker();
@@ -1923,6 +1961,16 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       }
       if (frame.type === "extension_ui_request") {
         c.handleExtRequest(frame);
+        return;
+      }
+      if (frame.type === "rpc_reconciled") {
+        // 迟到回执对账：真实回执在假超时之后到达 → 撤掉 504/超时提示，
+        // 顺带做一次轻量状态与顶栏同步（不碰输入区、不动会话内容）
+        if (frame.ok === true) {
+          if (/504|超时/.test(String(el.notice?.textContent ?? ""))) c.showNotice("");
+          c.refreshStats?.();
+          shell.syncHeaderFromSession?.(c, { delay: 0 });
+        }
         return;
       }
       if (frame.type === "message_update" && frame.assistantMessageEvent?.type === "text_delta") {

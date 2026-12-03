@@ -1,4 +1,4 @@
-// pi-shell · Q4：同页多列（1–3 列并行），每列一个引擎 + 一个会话 + 独立滚动/输入
+// pi-shell · Q4：同页多列（1–2 列并行），每列一个引擎 + 一个会话 + 独立滚动/输入
 //   列内逻辑在 column.js；本文件是外壳：侧栏 / 顶栏 / 面板 / 偏好 / 引擎认领 / 列管理。
 // 硬约束：消息正文一律 DOM API / textContent，禁 innerHTML。
 
@@ -624,6 +624,8 @@ window.addEventListener("resize", () => {
   measureScrollbarGutter();
   syncMobileFiles();
   paintMobileHead();
+  // 行高随断点变（--row-session-h 在 ≤768px 更大）→ 重算行表，否则触控按钮会溢出卡片
+  list.relayout?.();
 });
 
 function applyThinkingToSelect(level) {
@@ -3986,13 +3988,15 @@ function renderDiff(box, data) {
 }
 
 els.openDiff.addEventListener("click", () => openDiff());
-// ============================ 列管理（Q4：同页 1–3 列，每列独立引擎） ============================
+// ============================ 列管理（Q4：同页 1–2 列，每列独立引擎） ============================
 //
 // 一列 = 一个引擎（clientId = base#cN）+ 一个会话。列不是标签页：多列同时在线、同时 streaming。
 // 列内状态（会话流/Composer/滚动/SSE）在 column.js；这里只管：建/关列、活动列、窄屏降级、
 // 顶栏与列头跟随活动列、键盘归属。
 
-const MAX_COLUMNS = 3; // 任务上限 1–3 列（第 4 列提示上限）
+// 上限 2 列（三列已取消）。所有列数入口（顶栏 / setColumnCount / addColumn / 恢复）
+// 都经 1..MAX_COLUMNS 钳制，遗留的「3」会被静默钳回 2 并给出明确上限提示。
+const MAX_COLUMNS = 2;
 const NARROW_MAX = 900; // ≤900px：只显示当前列 + 列切换器（后台列继续收事件）
 // 判「窄屏」用媒体查询而不是 innerWidth：resize 事件到达时 innerWidth 偶尔还是旧值，
 // 拿它算列数会留下「两列都显示、切换器不出现」的错布局（只发生一次，之后没有事件来纠正）。
@@ -4001,7 +4005,7 @@ const NARROW_QUERY = window.matchMedia(`(max-width: ${NARROW_MAX}px)`);
 const columns = [];
 let activeKey = null;
 let columnSeq = 0;
-let desiredCount = 1; // 用户点 1/2/3 的意图；窄屏降级只影响「显示」，不销毁列
+let desiredCount = 1; // 用户点 1/2 的意图（钳制在 1..MAX_COLUMNS）；窄屏降级只影响「显示」，不销毁列
 
 /** 会话滚动位置记忆（回归 #4：切走再切回，折叠状态与滚动位置保持） */
 const scrollMemory = new Map();
@@ -4342,7 +4346,7 @@ async function closeColumn(col, { confirm = true } = {}) {
   return true;
 }
 
-/** 分栏按钮：1/2/3（增列失败时回退显示，不谎报列数） */
+/** 分栏按钮：单列 / 双列（增列失败时回退显示，不谎报列数） */
 async function setColumnCount(n) {
   const want = Math.max(1, Math.min(MAX_COLUMNS, Number(n) || 1));
   while (columns.length < want) {

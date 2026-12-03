@@ -8,7 +8,7 @@ English · **[简体中文](README.md)**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node: ≥22.19](https://img.shields.io/badge/node-%E2%89%A522.19-green.svg)](https://nodejs.org)
-[![Tests: 268/268](https://img.shields.io/badge/tests-268%2F268-brightgreen.svg)](bridge/test)
+[![Tests: 278/278](https://img.shields.io/badge/tests-278%2F278-brightgreen.svg)](bridge/test)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-success.svg)](bridge/package.json)
 [![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-tested-informational.svg)](#faq)
 
@@ -28,7 +28,7 @@ Working with pi in a terminal, you know these moments:
 
 1. **You want to pick up the conversation from three days ago** — `pi --resume` finds it, but you scroll through a text list, enter one session at a time, and re-read context by scrolling back up. pi-shell: click the session in the sidebar; the whole conversation unfolds as a tree within 2 seconds; click "take over", and ~3 seconds later you're sending again.
 2. **You walk away, and the task dies** — close the terminal window or lose the network, and the running turn is gone. pi-shell: switch away or close the tab, and **the running turn keeps executing**; unwritten output is replayed when you come back.
-3. **You can only watch one thing at a time** — one terminal window, one task, everything else waits in line. pi-shell: up to 3 columns per page plus more tabs; every session gets its own engine, all running without blocking each other.
+3. **You can only watch one thing at a time** — one terminal window, one task, everything else waits in line. pi-shell: single or dual columns per page plus more tabs; every session gets its own engine, all running without blocking each other.
 4. **You're out, and you're blind** — you want to see how far the AI has gotten, but the computer isn't with you. pi-shell + Tailscale: your phone's browser connects straight to the machine at home (over the encrypted tailnet, never the public internet).
 5. **Big sessions become a wall of text** — a session with thousands of messages is impossible to navigate in a terminal. pi-shell: the tree view jumps straight to any branch; each turn's changes panel shows which files that turn touched.
 
@@ -37,8 +37,8 @@ Working with pi in a terminal, you know these moments:
 - **Clone and run** — the bridge is plain Node ESM (no `node_modules`, no framework, no build step); the frontend is a native-ESM web page (no bundler, no CDN, zero remote resources).
 - **Localhost by default** — listens on `127.0.0.1` only; binding `0.0.0.0` is refused outright. Phone access goes through Tailscale dual-stack (the same port listens on both `127.0.0.1` and `100.x`, traffic stays on the encrypted tailnet).
 - **Real parallel: columns + tabs**:
-  - **Columns** — up to 3 per page, each an independent session with its own engine, all generating at the same time without interrupting each other;
-  - **Tabs** — open more tabs, and **each page keeps its own layout, no interference**; 3 columns is a per-page limit, not a total;
+  - **Columns** — one or two per page (max 2), each an independent session with its own engine, all generating at the same time without interrupting each other;
+  - **Tabs** — open more tabs, and **each page keeps its own layout, no interference**; 2 columns is a per-page limit, not a total;
   - **One shared engine pool** — every column across all tabs shares one engine pool, 4 concurrent engines by default; on a stronger machine, raise it — set `PI_SHELL_MAX_ENGINES=8` before starting;
   - **Auto-yield** — an engine idle for 60 seconds is recycled to make room for new tasks; **an engine that is mid-output is never recycled**.
 - **Stream survives disconnects** — one SSE event stream per column, automatic retry with sequence-number replay of the unwritten tail; after a bridge restart it re-attaches to your last session (model and thinking level included), and if it can't, it says so and blocks sending.
@@ -143,8 +143,8 @@ Prerequisite: install [Tailscale](https://tailscale.com) on both the PC and the 
 
 ## Getting-started notes (know these, avoid the traps)
 
-- **Columns and background** — click `2` / `3` in the top bar (max 3 columns, 4 engines by default). **Switching windows or closing the tab never aborts** a running turn — come back anytime, unwritten output is replayed.
-- **Multiple tabs are a supported workflow** — 3 columns is a per-page limit; open (or duplicate) another tab and it gets its own independent layout, no interference. Need more concurrent engines? Set `PI_SHELL_MAX_ENGINES=<n>` before starting (default 4).
+- **Columns and background** — click “Dual” in the top bar (max 2 columns, 4 engines by default). **Switching windows or closing the tab never aborts** a running turn — come back anytime, unwritten output is replayed.
+- **Multiple tabs are a supported workflow** — 2 columns is a per-page limit; open (or duplicate) another tab and it gets its own independent layout, no interference. Need more concurrent engines? Set `PI_SHELL_MAX_ENGINES=<n>` before starting (default 4).
 - **Watching ≠ sending** — opening a session first renders it from disk (≤2s, zero side effects); you must "take over" before you can send (~3s, because pi restarts MCP on every session switch).
 - **Never open the same session in a terminal and pi-shell at once** — pi has no session locking and pi-shell cannot detect it; all it can do is warn and back up (see `docs/03-design.md` §9).
 - **If you start the bridge from a script, ignore its stdio** — logs mirror to stderr only on a TTY; piping stdio without consuming it will deadlock it (H-15).
@@ -213,9 +213,9 @@ Set the <code>PI_SHELL_PORT</code> environment variable to another port (e.g. 77
 </details>
 
 <details>
-<summary><b>3 columns per page, but 4 engines by default?</b></summary>
+<summary><b>2 columns per page, but 4 engines by default?</b></summary>
 
-They add up — 3 columns per page × multiple tabs → how many sessions can be active at once is decided by the engine-pool cap (default 4, adjustable via <code>PI_SHELL_MAX_ENGINES</code>).
+They add up — 2 columns per page × multiple tabs → how many sessions can be active at once is decided by the engine-pool cap (default 4, adjustable via <code>PI_SHELL_MAX_ENGINES</code>).
 
 </details>
 

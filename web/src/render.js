@@ -22,11 +22,43 @@ const toolMeta = new Map(); // `${sessionId}|${toolCallId}` → {durationMs|null
 
 const metaKey = (sessionId, toolCallId) => `${sessionId}|${toolCallId}`;
 
-function entryTime(entry) {
-  const raw = entry?.message?.timestamp ?? entry?.timestamp;
-  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+/** 时间戳归一：数字毫秒 / ISO 字符串 / 其他可被 Date.parse 的值 → 毫秒；无效 → null */
+function toMs(raw) {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
   const parsed = Date.parse(String(raw ?? ""));
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function entryTime(entry) {
+  return toMs(entry?.message?.timestamp ?? entry?.timestamp);
+}
+
+const pad2 = (n) => String(n).padStart(2, "0");
+
+/**
+ * 正文消息头的时间戳（本地时区，看的是「什么时候说的」）：
+ * - 与 now 同一天 → `HH:mm`（14:02）
+ * - 与 now 同年不同日 → `MM-DD HH:mm`（12-02 14:02）
+ * - 跨年 → `YYYY-MM-DD HH:mm`（2025-12-31 23:55）
+ * 无效值返回 ""（调用方据此决定不渲染时间位，不出现空占位）。
+ */
+export function fmtClockTime(rawTs, now = Date.now()) {
+  const ts = toMs(rawTs);
+  if (ts == null) return "";
+  const d = new Date(ts);
+  const n = new Date(toMs(now) ?? Date.now());
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  if (d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate()) return hm;
+  const md = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  return d.getFullYear() === n.getFullYear() ? `${md} ${hm}` : `${d.getFullYear()}-${md} ${hm}`;
+}
+
+/** 完整本地时间 `YYYY-MM-DD HH:mm:ss`（悬停 title 用，精确到秒） */
+export function fmtFullTime(rawTs) {
+  const ts = toMs(rawTs);
+  if (ts == null) return "";
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 /** 给整份会话做一次预扫描（打开会话时调用：assistant 在前、toolResult 在后） */
@@ -309,6 +341,8 @@ export function renderEntry(entry, sessionId) {
   if (msg.role === "system" && !messageHasText(msg)) return null;
   const ctx = { sessionId, entryId: entry.id };
   const duration = noteTimestamp(sessionId, msg.role, entry.timestamp);
+  const ts = entryTime(entry);
+  const clock = ts == null ? "" : fmtClockTime(ts);
 
   const root = document.createElement("article");
   root.className = `entry entry-${msg.role}`;
@@ -320,23 +354,35 @@ export function renderEntry(entry, sessionId) {
     return root;
   }
 
-  // 元数据行：谁 ·（耗时）。耗时只能从时间戳推算 → title 写明来源，避免被当成真实 duration。
+  // 元数据行：谁 · 时间 ·（耗时）。耗时只能从时间戳推算 → title 写明来源，避免被当成真实 duration。
   const head = document.createElement("div");
   head.className = "entry-head";
   const who = document.createElement("span");
   who.className = "who";
   who.textContent = ROLE_LABEL[msg.role] || msg.role;
   head.appendChild(who);
+  if (clock) {
+    const time = document.createElement("span");
+    time.className = "entry-time";
+    time.dataset.role = "entry-time";
+    time.textContent = clock;
+    time.title = fmtFullTime(ts);
+    head.appendChild(time);
+  }
   if (duration) {
-    const sep = document.createElement("span");
-    sep.className = "sep";
-    sep.textContent = "·";
+    if (clock) {
+      // 没有时间戳时不留孤立的前导「·」（耗时位自己一样可读）
+      const sep = document.createElement("span");
+      sep.className = "sep";
+      sep.textContent = "·";
+      head.appendChild(sep);
+    }
     const dur = document.createElement("span");
     dur.className = "turn-dur";
     dur.dataset.role = "turn-duration";
     dur.textContent = duration;
     dur.title = "本轮耗时（按条目时间戳推算）";
-    head.append(sep, dur);
+    head.appendChild(dur);
   }
   root.appendChild(head);
 

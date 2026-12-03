@@ -16,8 +16,15 @@ const RESTART_DELAYS_MS = [1000, 2000, 4000]; // 03 §3：1s/2s/4s
 const CRASH_WINDOW_MS = 5 * 60 * 1000; // 5 分钟内
 const MAX_CRASHES_IN_WINDOW = 3; // ≤3 次，超限转 failed，不做无限守护
 const KILL_GRACE_MS = 2000; // SIGTERM → 2s → SIGKILL
-export const HANDSHAKE_TIMEOUT_MS = 15000; // 握手 15s 无应答 → 按崩溃处理
-export const REQUEST_TIMEOUT_MS = 30000; // 03 §10：请求 30s 无响应 → 超时（不重发）
+export const HANDSHAKE_TIMEOUT_MS = 15000; // 握手 15s 无应答 → 按崩溃处理（固定超时，不随活跃度延长）
+export const REQUEST_TIMEOUT_MS = 30000; // 静默超时窗口：30s 无任何 pi 活动才算超时（不重发）
+export const MAX_REQUEST_TIMEOUT_MS = 3600000; // 绝对上限安全网（1h）：只防永久死锁，不当故障探测器
+
+// 交互等待类扩展 UI 方法：弹窗等待用户输入期间暂停静默计时（notify/setStatus 等纯通知不算）
+const INTERACTIVE_UI_METHODS = new Set(["select", "confirm", "input", "editor"]);
+// 迟到对账表：有界 + TTL，按插入顺序淘汰最旧项
+const TIMED_OUT_MAX = 64;
+const TIMED_OUT_TTL_MS = 15 * 60 * 1000;
 
 /** 带错误码的 Error（03 §5 的 code 语义由上层映射到 HTTP） */
 export function rpcError(code, message) {
@@ -70,7 +77,8 @@ export class PiRpc extends EventEmitter {
    * @param {string} [opts.model]         非空 → 追加 `--model <m>`（同上；不读写 settings.json）
    * @param {string} [opts.agentDirOverride] 非空 → 子进程 PI_CODING_AGENT_DIR 指向它（MCP shim 用）
    * @param {number} [opts.maxLineBytes]  单行上限（默认 32MiB，见 framing.mjs；桥层经 PI_SHELL_MAX_LINE_BYTES 覆盖后显式传入）
-   * @param {number} [opts.requestTimeoutMs] 请求超时（默认 30s）
+   * @param {number} [opts.requestTimeoutMs] 静默超时窗口（默认 30s：只有完全无 pi 活动才算超时）
+   * @param {number} [opts.maxRequestTimeoutMs] 绝对上限安全网（默认 1h）
    * @param {(level:string, event:string, fields?:object)=>void} opts.log
    */
   constructor(opts) {
@@ -87,9 +95,14 @@ export class PiRpc extends EventEmitter {
     this.spawnCount = 0;
     this.lastGetState = null; // 最近一次 get_state 的 data（T-05 起交给 SSE）
     this.requestTimeoutMs = opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+    this.maxRequestTimeoutMs = opts.maxRequestTimeoutMs ?? MAX_REQUEST_TIMEOUT_MS;
+    this.lastActivityAt = null; // 最近一次 pi 活动（stdout / 解析后的 JSON-RPC 记录）
+    this.lastActivitySource = null; // 活动来源（stdout / record:<type> / response:<command>）
 
     this._decoder = null;
-    this._pending = new Map(); // id → {resolve, reject, timer, type, at}
+    this._pending = new Map(); // id → {resolve, reject, type, at, timeoutMs, maxTimeoutMs, fixedTimeout, silentTimer, maxTimer}
+    this._openUiRequests = new Map(); // 交互式扩展对话框 id → method（非空 = 静默计时暂停）
+    this._timedOut = new Map(); // id → {id, type, at, timedOutAt}（迟到回执对账，有界 + TTL）
     this._reqSeq = 0;
     this._writeQueue = []; // 写队列（背压）
     this._writing = false;
@@ -185,7 +198,8 @@ export class PiRpc extends EventEmitter {
     this.log("info", "engine_spawn", { pid: this.childPid, ...this.modelOptions() });
 
     child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => this._decoder?.push(chunk));
+    // 任何 stdout 数据块都算 pi 活着（大图片回传 / 压缩进度 / 慢流式都靠这条保活）
+    child.stdout.on("data", (chunk) => this._onStdoutData(chunk));
     child.stdout.on("error", (err) => this.log("warn", "pi_stdout_error", { reason: err?.code || err?.message }));
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
@@ -210,6 +224,12 @@ export class PiRpc extends EventEmitter {
     child.on("close", (code, signal) => this._onClose(code, signal));
 
     this._handshake();
+  }
+
+  /** stdout 数据块：先算活跃度（重置在途静默计时），再交给 JSONL 解码器 */
+  _onStdoutData(chunk) {
+    this._touchActivity("stdout");
+    this._decoder?.push(chunk);
   }
 
   // ---------- 写入（背压） ----------
@@ -260,32 +280,140 @@ export class PiRpc extends EventEmitter {
    * 发送一条命令并等待同 id 的 response。
    * @param {string} type 命令名（如 "get_state"）
    * @param {object} [params] 附加字段
-   * @param {{timeoutMs?:number, id?:string}} [opts]
+   * @param {{timeoutMs?:number, maxTimeoutMs?:number, fixedTimeout?:boolean, id?:string}} [opts]
+   *   fixedTimeout=true → 固定超时（握手用：子进程刚起就假死不能被活跃度掩盖）
    * @returns {Promise<any>} 成功时 resolve(data)；失败 reject(Error{code})
    */
   request(type, params = {}, opts = {}) {
     if (!this.child?.stdin?.writable) return Promise.reject(rpcError("PI_NOT_READY", "pi 未就绪"));
     const id = opts.id || `req-${++this._reqSeq}`;
     const timeoutMs = opts.timeoutMs ?? this.requestTimeoutMs;
+    const fixedTimeout = opts.fixedTimeout === true;
+    const maxTimeoutMs = Math.max(opts.maxTimeoutMs ?? this.maxRequestTimeoutMs, timeoutMs);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this._pending.delete(id);
-        this.log("error", "pi_request_timeout", { id, type, timeoutMs }); // 只报错，不重发
-        reject(rpcError("TIMEOUT", `pi 请求超时：${type}`));
-      }, timeoutMs);
-      timer.unref?.();
-      this._pending.set(id, { resolve, reject, timer, type, at: Date.now() });
+      const entry = {
+        resolve,
+        reject,
+        type,
+        at: Date.now(),
+        timeoutMs,
+        maxTimeoutMs,
+        fixedTimeout,
+        silentTimer: null,
+        maxTimer: null,
+      };
+      this._pending.set(id, entry);
+      if (fixedTimeout) {
+        // 固定窗口：从发起时刻算，活跃度不能延长（握手）
+        entry.maxTimer = setTimeout(() => this._timeoutRequest(id, "fixed"), timeoutMs);
+        entry.maxTimer.unref?.();
+      } else {
+        this._startSilentTimer(id, entry);
+        entry.maxTimer = setTimeout(() => this._timeoutRequest(id, "max_timeout"), maxTimeoutMs);
+        entry.maxTimer.unref?.();
+      }
       if (!this._write({ id, type, ...params })) {
-        clearTimeout(timer);
         this._pending.delete(id);
+        this._clearTimers(entry);
         reject(rpcError("PI_NOT_READY", "pi 未就绪"));
       }
     });
   }
 
+  // ---------- 活跃度 / 静默超时 / 迟到对账 ----------
+
+  _clearTimers(entry) {
+    if (!entry) return;
+    clearTimeout(entry.silentTimer);
+    clearTimeout(entry.maxTimer);
+    entry.silentTimer = null;
+    entry.maxTimer = null;
+  }
+
+  /** 按完整窗口重启某请求的静默计时（固定超时的请求不参与） */
+  _startSilentTimer(id, entry) {
+    if (!entry || entry.fixedTimeout) return;
+    clearTimeout(entry.silentTimer);
+    entry.silentTimer = setTimeout(() => this._timeoutRequest(id, "inactivity"), entry.timeoutMs);
+    entry.silentTimer.unref?.();
+  }
+
+  /** 挂起用户交互 → 暂缓所有在途非固定请求的静默计时 */
+  _pauseSilentTimers() {
+    for (const entry of this._pending.values()) {
+      if (entry.fixedTimeout) continue;
+      clearTimeout(entry.silentTimer);
+      entry.silentTimer = null;
+    }
+  }
+
+  /** 交互结束 → 按完整 timeoutMs 重新计时（不按暂停前的剩余时间） */
+  _resumeSilentTimers() {
+    for (const [id, entry] of this._pending) this._startSilentTimer(id, entry);
+  }
+
+  /**
+   * pi 有活动（stdout 数据块 / 任何解析后的 JSON-RPC 记录）→ 重置在途请求的静默计时。
+   * 有交互式对话框挂着时只更新活跃时间戳，不重启计时（用户看弹窗不算 pi 死）。
+   */
+  _touchActivity(source) {
+    this.lastActivityAt = Date.now();
+    this.lastActivitySource = source;
+    if (this._openUiRequests.size > 0) return;
+    for (const [id, entry] of this._pending) this._startSilentTimer(id, entry);
+  }
+
+  /** 真实超时：清计时器 + 出表 + 结构化日志 + 登记迟到对账表 + reject TIMEOUT（不重发） */
+  _timeoutRequest(id, reason) {
+    const entry = this._pending.get(id);
+    if (!entry) return;
+    if (reason === "inactivity" && this._openUiRequests.size > 0) {
+      // 弹窗还在：不因用户思考而假超时，继续等交互结束
+      this._startSilentTimer(id, entry);
+      return;
+    }
+    this._pending.delete(id);
+    this._clearTimers(entry);
+    const now = Date.now();
+    this.log("error", "pi_request_timeout", {
+      id,
+      type: entry.type,
+      timeoutMs: entry.timeoutMs,
+      silentMs: now - (this.lastActivityAt ?? entry.at),
+      elapsedMs: now - entry.at,
+      reason,
+      lastActivitySource: this.lastActivitySource,
+    });
+    this._rememberTimedOut(id, entry, now);
+    entry.reject(rpcError("TIMEOUT", `pi 请求超时：${entry.type}`));
+  }
+
+  /** 登记迟到对账（有界 64 条 / TTL 15min / 按插入顺序淘汰最旧） */
+  _rememberTimedOut(id, entry, now) {
+    this._timedOut.delete(id);
+    this._timedOut.set(id, { id, type: entry.type, at: entry.at, timedOutAt: now });
+    while (this._timedOut.size > TIMED_OUT_MAX) {
+      const oldest = this._timedOut.keys().next();
+      if (oldest.done) break;
+      this._timedOut.delete(oldest.value);
+    }
+  }
+
+  /** 取一条未过期的迟到登记（顺带做过期清理）；没有则 null */
+  _takeTimedOut(id, now = Date.now()) {
+    for (const [key, value] of this._timedOut) {
+      if (now - value.timedOutAt > TIMED_OUT_TTL_MS) this._timedOut.delete(key);
+    }
+    const entry = this._timedOut.get(id);
+    if (!entry) return null;
+    this._timedOut.delete(id);
+    return entry;
+  }
+
   _handshake() {
     this.log("info", "pi_handshake_sent", { pid: this.childPid });
-    this.request("get_state", {}, { timeoutMs: HANDSHAKE_TIMEOUT_MS })
+    // 握手走固定超时：子进程刚启动就假死不能被 stdout 噪声无限延后
+    this.request("get_state", {}, { timeoutMs: HANDSHAKE_TIMEOUT_MS, fixedTimeout: true })
       .then((data) => {
         this.lastGetState = data ?? {};
         const isStreaming = this.lastGetState.isStreaming === true;
@@ -309,6 +437,8 @@ export class PiRpc extends EventEmitter {
   sendUiResponse(id, fields = {}) {
     const record = { type: "extension_ui_response", id, ...fields };
     const ok = this._write(record);
+    // 交互结束：该对话框出挂起集合；全部关完 → 在途请求按完整窗口重新计时
+    if (this._openUiRequests.delete(id) && this._openUiRequests.size === 0) this._resumeSilentTimers();
     this.log(ok ? "info" : "warn", "ext_ui_response", { id, sent: ok });
     return ok;
   }
@@ -347,20 +477,54 @@ export class PiRpc extends EventEmitter {
   _onRecord(record) {
     if (record?.type === "response") {
       const entry = this._pending.get(record.id);
-      if (!entry) {
-        this.log("warn", "pi_response_unmatched", { id: record.id, command: record.command });
+      if (entry) {
+        this._touchActivity(`response:${record.command || entry.type}`);
+        this._pending.delete(record.id);
+        this._clearTimers(entry);
+        if (record.success) entry.resolve(record.data ?? null);
+        else entry.reject(rpcError("PI_ERROR", record.error || "pi 命令失败"));
         return;
       }
-      this._pending.delete(record.id);
-      clearTimeout(entry.timer);
-      if (record.success) entry.resolve(record.data ?? null);
-      else entry.reject(rpcError("PI_ERROR", record.error || "pi 命令失败"));
+      // 迟到回执：该 id 已超时出表 → 对账（校准状态 + 通知前端），不再当陌生响应丢弃
+      const late = this._takeTimedOut(record.id);
+      if (late) {
+        const success = record.success === true;
+        const lateMs = Date.now() - late.timedOutAt;
+        this.log("info", "pi_response_late_reconciled", {
+          id: record.id,
+          type: late.type,
+          command: record.command,
+          success,
+          lateMs,
+        });
+        if (late.type === "get_state" && success) this.noteGetState(record.data);
+        if (late.type === "prompt" && success && record.data?.disposition) {
+          this.notePromptDisposition(record.data.disposition);
+        }
+        this.emit("late_response", {
+          id: record.id,
+          type: late.type,
+          command: record.command || late.type,
+          success,
+          data: record.data ?? null,
+          error: record.error ?? null,
+          lateMs,
+        });
+        return;
+      }
+      this.log("warn", "pi_response_unmatched", { id: record.id, command: record.command });
       return;
     }
     // 事件：T-04 只透传 + 计数，SSE 广播在 T-05
+    this._touchActivity(`record:${record?.type ?? "unknown"}`);
     this.emit("record", record);
     if (record?.type === "extension_ui_request") {
       this.log("info", "pi_ext_ui_request", { method: record.method, id: record.id });
+      if (INTERACTIVE_UI_METHODS.has(record.method)) {
+        this._openUiRequests.set(record.id, record.method);
+        this._pauseSilentTimers();
+        this.log("info", "pi_ext_ui_pending", { id: record.id, method: record.method, open: this._openUiRequests.size });
+      }
     }
   }
 
@@ -369,7 +533,7 @@ export class PiRpc extends EventEmitter {
     if (this._pending.size === 0) return;
     const count = this._pending.size;
     for (const [id, entry] of this._pending) {
-      clearTimeout(entry.timer);
+      this._clearTimers(entry);
       entry.reject(rpcError("PI_NOT_READY", `pi 子进程已退出（${reason}）`));
       this._pending.delete(id);
     }
@@ -384,6 +548,8 @@ export class PiRpc extends EventEmitter {
     this._decoder = null;
     this._writeQueue.length = 0;
     this._writing = false;
+    this._openUiRequests.clear(); // 子进程没了，弹窗等待也不再成立
+    this._timedOut.clear();
     this._rejectPending(`close code=${code} signal=${signal}`);
     this.log("warn", "pi_close", { pid, code, signal });
 
