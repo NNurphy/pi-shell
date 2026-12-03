@@ -53,9 +53,11 @@ async function exists(p) {
  * @param {string} opts.backupRoot     备份根（<repo>/backups/deleted-sessions）
  * @param {string|null} [opts.attachedFile] 桥当前已附着的会话文件（get_state.sessionFile）
  * @param {Date} [opts.now]            备份时间戳（测试注入）
+ * @param {(info:{deleted:string,backup:string,bytes:number}) => (void|Promise<void>)} [opts.onDeleted]
+ *        删除成功后的回调（桥用它清掉孤立的标题 sidecar 记录）；回调失败不影响删除结果
  * @returns {Promise<{deleted:string, backup:string, bytes:number}>}
  */
-export async function deleteSessionFile({ rawPath, roots = [], backupRoot, attachedFile = null, now = new Date() }) {
+export async function deleteSessionFile({ rawPath, roots = [], backupRoot, attachedFile = null, now = new Date(), onDeleted = null }) {
   if (typeof rawPath !== "string" || !rawPath.trim()) throw fail(400, "BAD_REQUEST", "path 必填");
   if (!backupRoot) throw fail(500, "PI_ERROR", "备份根未配置");
 
@@ -150,6 +152,13 @@ export async function deleteSessionFile({ rawPath, roots = [], backupRoot, attac
     throw fail(502, "PI_ERROR", "备份文件不存在");
   }
   if (backupStat.size !== bytes) throw fail(502, "PI_ERROR", `备份字节数不一致（${backupStat.size} ≠ ${bytes}）`);
+
+  // 8) 删除已确认成功 → 通知调用方做附带清理（标题 sidecar）；回调出错不回滚删除（文件已经安全入备份）
+  if (typeof onDeleted === "function") {
+    try {
+      await onDeleted({ deleted: resolved, backup: backupPath, bytes });
+    } catch {}
+  }
 
   return { deleted: resolved, backup: backupPath, bytes };
 }

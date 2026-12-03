@@ -4,6 +4,7 @@
 
 import { createSessionList } from "./list.js";
 import { getCollapseState } from "./render.js";
+import { hydrateIcons, xIcon } from "./icons.js";
 import { renderMarkdown } from "./markdown.js";
 import { createColumn } from "./column.js";
 import { createTabIdentity } from "./tab-identity.js";
@@ -27,6 +28,37 @@ window.fetch = (input, init = {}) => {
   return nativeFetch(input, { ...init, headers });
 };
 
+/**
+ * 右上角面板请求统一出口 —— 显式携带「当前活动列」的 X-Pi-Shell-Client。
+ * 禁止面板代码裸 fetch（全局 fetch 虽然也会标注，但活动列可能在 await 期间切换）；
+ * 409 ENGINE_NOT_BOUND 由调用方渲染友好提示 + 重试。
+ */
+function panelFetch(url, init = {}) {
+  const headers = new Headers(init.headers || {});
+  headers.set("X-Pi-Shell-Client", currentClientId());
+  if (!headers.has("X-Pi-Shell-Tab")) headers.set("X-Pi-Shell-Tab", TAB_ID);
+  return nativeFetch(url, { ...init, headers });
+}
+
+/** 面板请求错误（保留桥返回的 code/status，面板可识别 ENGINE_NOT_BOUND） */
+async function panelJson(url, init = {}) {
+  const res = await panelFetch(url, { cache: "no-store", ...init });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data?.error?.message || data?.message || `HTTP ${res.status}`);
+    err.code = data?.error?.code || String(res.status);
+    err.status = res.status;
+    throw err;
+  }
+  if (data?.error) {
+    const err = new Error(data.error.message || data.error.code || "PI_ERROR");
+    err.code = data.error.code || "PI_ERROR";
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
 const $ = (id) => document.getElementById(id);
 const els = {
   list: $("sidebar-body"),
@@ -40,6 +72,12 @@ const els = {
   changesCount: $("changes-count"),
   changesLines: $("changes-lines"),
   wsPath: $("ws-path"),
+  wsSub: $("ws-sub"),
+  stateDot: $("state-dot"),
+  mbHead: $("mb-head"),
+  mbTitle: $("mb-title"),
+  mbSub: $("mb-sub"),
+  mbFiles: $("mb-files"),
   openMenu: $("open-menu"),
   menu: $("overflow-menu"),
   pid: $("pid"),
@@ -242,6 +280,9 @@ function setMenu(open) {
   if (!els.menu || !els.openMenu) return;
   els.menu.hidden = !open;
   els.openMenu.setAttribute("aria-expanded", open ? "true" : "false");
+  // 移动端：「更多」= 底部 Sheet；打开时锁住页面滚动（Sheet 自己内部滚动），关闭后焦点回触发按钮
+  document.body.dataset.menu = open ? "open" : "closed";
+  if (!open && isMobileLayout()) els.openMenu.focus?.({ preventScroll: true });
 }
 
 if (els.openMenu) {
@@ -249,8 +290,12 @@ if (els.openMenu) {
     ev.stopPropagation();
     setMenu(!menuOpen());
   });
-  // 点菜单里的任何一项都关菜单（含被复用的复杂面板入口）
-  els.menu.addEventListener("click", (ev) => {
+  // Sheet 头部的 × / 点菜单外的遮罩：关闭（设计 §4.3 关闭四路之一）
+  els.menu?.addEventListener("click", (ev) => {
+    if (ev.target.closest("[data-menu-close]")) {
+      setMenu(false);
+      return;
+    }
     if (ev.target.closest("button")) setMenu(false);
   });
   // 点别处关菜单（用 pointerdown，避免和按钮自己的 click 抢顺序）
@@ -261,7 +306,7 @@ if (els.openMenu) {
   });
 }
 
-// ---------- Changes 计数（B8.1）：文件数 + 行数（N +X −Y） ----------
+// ---------- Changes 计数：文件数 + 行数（N +X −Y） ----------
 // 数据源仍是只读的 /api/git/diff：status 给文件数（含未跟踪），stat 汇总行给插入/删除行数。
 // stat 不可用（非 git / 只改了未跟踪文件 / 解析失败）→ 隐藏行数块，退回纯文件数，不编数字。
 
@@ -306,7 +351,7 @@ async function refreshChanges() {
   let turnFiles = 0;
   try {
     const sid = currentSessionId();
-    const tRes = await fetch(`/api/turn-changes${sid ? `?session=${encodeURIComponent(sid)}` : ""}`, { cache: "no-store" });
+    const tRes = await panelFetch(`/api/turn-changes${sid ? `?session=${encodeURIComponent(sid)}` : ""}`, { cache: "no-store" });
     if (tRes.ok) {
       const tData = await tRes.json();
       turnFiles = Array.isArray(tData?.files) ? tData.files.length : 0;
@@ -326,7 +371,7 @@ async function refreshChanges() {
     return;
   }
   try {
-    const res = await fetch(`/api/git/diff${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`, { cache: "no-store" });
+    const res = await panelFetch(`/api/git/diff${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`, { cache: "no-store" });
     const data = await res.json();
     if (token !== changesToken) return; // 老请求不覆盖新状态
     if (!res.ok || data?.available === false) {
@@ -431,6 +476,23 @@ const list = createSessionList({
   onOpen: (session) => activeColumn()?.requestOpen(session),
   // B-12：删除（移到 backups/deleted-sessions，可撤销）
   onDelete: (session) => requestDeleteSession(session),
+  // 自定义标题（桥侧 sidecar 持久化；title 为空 = 清空恢复默认首行摘要）
+  onRename: async (session, title) => {
+    try {
+      const data = await postJson("/api/sessions/title", { file: session.path, title });
+      for (let i = 0; i < columns.length; i++) {
+        const col = columns[i];
+        if (String(col.sessionId || "") === String(session.id)) {
+          col.title = data?.title || col.title;
+          col.paintHead(i);
+        }
+      }
+      return data;
+    } catch (err) {
+      showNotice(`重命名失败：${err?.code || "ERROR"} ${err?.message || err}`, true);
+      throw err;
+    }
+  },
 });
 
 /** 会话时间戳展示（删除确认框用；“更新于 …”要和列表一致可读） */
@@ -513,7 +575,56 @@ function paintWsPath(cwd) {
   if (!els.wsPath) return;
   els.wsPath.textContent = shortWorkspace(cwd) || "—";
   els.wsPath.title = cwd || "";
+  const pill = els.wsPath.closest(".ws-pill");
+  if (pill) pill.title = cwd ? `当前工作区：${cwd}` : "当前工作区";
+  paintMobileHead();
 }
+
+/**
+ * 移动端标题块：第 1 行 = 当前会话标题（沿用列头唯一真源），第 2 行 = 项目名 · 模型。
+ * 只在 ≤768px 显示（桌面 .mb-head display:none）；信息与列头/模型下拉逐条对得上，不产生移动专属概念。
+ */
+function paintMobileHead() {
+  if (!els.mbTitle || !els.mbSub) return;
+  const colEl = document.querySelector(".column.is-active") || document.querySelector(".column");
+  const title = (colEl?.querySelector("[data-role=col-title]")?.textContent || "").trim();
+  els.mbTitle.textContent = title || "新会话";
+  const proj = (els.wsPath?.textContent || "").trim() || "—";
+  const model = String(els.model?.selectedOptions?.[0]?.textContent || "").trim();
+  els.mbSub.textContent = model && model !== "—" ? `${proj} · ${model}` : proj;
+}
+
+/**
+ * 实测滚动条槽宽写入 --sb-w（设计 §1.8：只给输入区右侧补偿，不手写数字）。
+ * 用探针 div 测，不靠 .log 的 offsetWidth-clientWidth（会把边框算进去）。
+ */
+function measureScrollbarGutter() {
+  const probe = document.createElement("div");
+  probe.style.cssText = "position:absolute;top:-9999px;left:-9999px;width:100px;height:100px;overflow-y:scroll;";
+  document.body.appendChild(probe);
+  const w = probe.offsetWidth - probe.clientWidth;
+  probe.remove();
+  document.documentElement.style.setProperty("--sb-w", `${Math.max(0, w)}px`);
+  return w;
+}
+
+/**
+ * 移动端「文件」直达按钮：桌面必须带 hidden（顶栏可见入口计数只统计
+ * header.bar > button:not([hidden])，桌面保留它会把顶栏入口从 8 个顶到 9 个）。
+ */
+function syncMobileFiles() {
+  if (!els.mbFiles) return;
+  els.mbFiles.hidden = !isMobileLayout();
+}
+
+hydrateIcons();
+measureScrollbarGutter();
+syncMobileFiles();
+window.addEventListener("resize", () => {
+  measureScrollbarGutter();
+  syncMobileFiles();
+  paintMobileHead();
+});
 
 function applyThinkingToSelect(level) {
   if (!level) return false;
@@ -1001,14 +1112,36 @@ async function submitExt(id, payload, col = activeColumn()) {
   }
 }
 
-// ---------- A1：新会话 · 选项目目录（桌面居中卡片 / ≤768 底部抽屉） ----------
-// 列表来源：/api/sessions 各分组 cwd（去重，最近使用优先）+ localStorage 最近 5 个；
-// 「其他目录…」手输（C:\... 与 C:/... 都原样交给桥，桥自己 resolve）。
-// 弹层单例：开着时再点「新会话」不叠第二层（直接返回 false）。
+// ---------- 新会话 · 双轨目录选择（最近项目 ↔ 内置目录浏览器） ----------
+// 列表来源：/api/sessions 各分组 cwd（去重，最近使用优先）+ localStorage 最近 5 个。
+// 轨道 A：本机 Windows 原生文件夹窗口（仅 nativePickerAvailable 时显示）；
+// 轨道 B：/api/fs/dirs 内置浏览器（手机/远程可用，单击子目录直接进入）。
+// 硬约束：固定尺寸弹窗 + 两态视图替换（绝不上下堆叠）+ 面包屑与输入框严格互斥。
 
 const RECENT_DIRS_KEY = "pi-shell.recentDirs";
 const RECENT_DIRS_MAX = 5;
-let pickerState = null; // { resolve, col } —— 非 null 表示弹层开着
+let pickerState = null; // { resolve, col, view, candidates, selectedCwd, browse, ... }
+
+const pkEl = (id) => document.getElementById(id);
+
+const pkFolderSvg = () => {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.6");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(NS, "path");
+  path.setAttribute("d", "M2 4.5h4l1.2 1.5H14v6.5H2z");
+  svg.appendChild(path);
+  return svg;
+};
+
 
 /** 只用于去重/比较（尾部分隔符 + 分隔符方向 + 大小写）；回传给桥的是原串 */
 function normDir(p) {
@@ -1053,7 +1186,6 @@ function projectDirCandidates() {
     const at = (group.sessions ?? []).reduce((max, s) => Math.max(max, Date.parse(s.updatedAt) || 0), 0);
     touch(group.cwd, at);
   }
-  // Q3：origin=agent 的会话被上提到独立板块，分组里没有它们 → 单条也带 cwd
   for (const session of list.model.agentSessions ?? []) touch(session.cwd, Date.parse(session.updatedAt) || 0);
   const fromSessions = [...seen.values()].sort((a, b) => b.at - a.at).map((x) => x.cwd);
   const recents = readRecentDirs();
@@ -1062,76 +1194,273 @@ function projectDirCandidates() {
 }
 
 function setPickerError(text) {
-  if (!els.pickerError) return;
-  els.pickerError.textContent = text || "";
-  els.pickerError.hidden = !text;
+  const box = pkEl("pkErr");
+  if (!box) return;
+  box.textContent = text || "";
+  box.hidden = !text;
 }
 
-function selectDirRow(row) {
-  for (const r of els.pickerList.querySelectorAll('[data-role="picker-dir"]')) {
+function pickerFocusFooter() {
+  const state = pickerState;
+  if (!state) return;
+  const main = pkEl("pkConfirm");
+  const browse = state.view === "browse";
+  if (main) {
+    main.textContent = browse ? "在此目录新建" : "新建会话";
+    main.disabled = browse ? !state.browsePath : !state.selectedCwd;
+  }
+  const sys = pkEl("pkSystem");
+  if (sys) sys.hidden = !state.nativeAvailable;
+}
+
+function pickerShowView(view) {
+  const state = pickerState;
+  if (!state) return;
+  state.view = view;
+  pkEl("pkViewRecent").hidden = view !== "recent";
+  pkEl("pkViewBrowse").hidden = view !== "browse";
+  pickerFocusFooter();
+}
+
+function pickerSelectRow(row) {
+  const state = pickerState;
+  if (!state || !row) return;
+  state.selectedCwd = row.dataset.cwd || "";
+  for (const r of pkEl("pkRecent").querySelectorAll('[data-role="picker-dir"]')) {
     const on = r === row;
     r.classList.toggle("is-selected", on);
     r.setAttribute("aria-selected", on ? "true" : "false");
   }
-  if (row) setPickerError("");
+  if (state.selectedCwd) setPickerError("");
+  pickerFocusFooter();
+}
+
+function pickerRenderRecent(state) {
+  const box = pkEl("pkRecent");
+  box.replaceChildren();
+  const recent = new Set(readRecentDirs().map(normDir));
+  const current = String(state.col?.cwd || "");
+  for (const dir of state.candidates) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "pk-recent-row";
+    row.dataset.role = "picker-dir";
+    row.dataset.cwd = dir;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", "false");
+    row.title = dir;
+
+    const ico = document.createElement("span");
+    ico.className = "pk-ico";
+    ico.appendChild(pkFolderSvg());
+
+    const body = document.createElement("span");
+    body.className = "pk-row-body";
+    const name = document.createElement("span");
+    name.className = "pk-recent-name";
+    name.textContent = shortWorkspace(dir) || dir;
+    const sub = document.createElement("span");
+    sub.className = "pk-recent-path";
+    sub.textContent = dir;
+    body.append(name, sub);
+
+    const badge = document.createElement("span");
+    badge.className = "pk-tag";
+    if (current && normDir(current) === normDir(dir)) badge.textContent = "当前";
+    else if (recent.has(normDir(dir))) badge.textContent = "最近";
+
+    row.append(ico, body, badge);
+    row.addEventListener("click", () => pickerSelectRow(row));
+    row.addEventListener("dblclick", () => void submitPicker(dir));
+    box.appendChild(row);
+  }
+  if (!state.candidates.length) {
+    const empty = document.createElement("p");
+    empty.className = "pk-empty";
+    empty.textContent = "还没有用过任何项目目录，浏览其他目录即可开始。";
+    box.appendChild(empty);
+  }
+  const preferred = [...box.querySelectorAll('[data-role="picker-dir"]')].find(
+    (r) => normDir(r.dataset.cwd) === normDir(state.selectedCwd),
+  );
+  if (preferred) pickerSelectRow(preferred);
+  else pickerFocusFooter();
+}
+
+/** 内置浏览器渲染（地址栏为唯一路径真源：面包屑 XOR 输入框） */
+function pickerRenderBrowse(state) {
+  const data = state.browse;
+  if (!data) return;
+  state.browsePath = data.path || "";
+  state.nativeAvailable = !!data.nativePickerAvailable;
+
+  const crumbs = pkEl("pkCrumbs");
+  crumbs.replaceChildren();
+  for (const [index, crumb] of (data.crumbs || []).entries()) {
+    if (index) {
+      const sep = document.createElement("span");
+      sep.className = "crumb-sep";
+      sep.textContent = "›";
+      crumbs.appendChild(sep);
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "crumb";
+    btn.textContent = crumb.label;
+    btn.title = crumb.path;
+    btn.dataset.path = crumb.path;
+    btn.addEventListener("click", () => void pickerLoadDirs(crumb.path));
+    crumbs.appendChild(btn);
+  }
+  pkEl("pkPath").value = data.path || "";
+  pkEl("pkUp").disabled = !data.parent;
+
+  const locs = pkEl("pkLocs");
+  locs.replaceChildren();
+  for (const loc of data.locations || []) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pk-loc";
+    btn.dataset.role = "pk-loc";
+    btn.dataset.path = loc.path || "";
+    btn.textContent = loc.label;
+    btn.title = loc.path || "";
+    btn.classList.toggle("is-active", normDir(loc.path) === normDir(data.path));
+    btn.addEventListener("click", () => void pickerLoadDirs(loc.path));
+    locs.appendChild(btn);
+  }
+
+  const dirs = pkEl("pkDirs");
+  dirs.replaceChildren();
+  for (const dir of data.dirs || []) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "pk-dir";
+    row.dataset.role = "pk-dir";
+    row.dataset.path = dir.path;
+    row.setAttribute("role", "option");
+    row.disabled = dir.accessible === false;
+    row.classList.toggle("is-disabled", dir.accessible === false);
+    row.title = dir.path;
+
+    const ico = document.createElement("span");
+    ico.className = "pk-ico";
+    ico.appendChild(pkFolderSvg());
+    const name = document.createElement("span");
+    name.className = "pk-dir-name";
+    name.textContent = dir.name;
+    const tail = document.createElement("span");
+    tail.className = "pk-dir-tail";
+    tail.textContent = dir.accessible === false ? "无权限" : "›";
+    row.append(ico, name, tail);
+    row.addEventListener("click", () => void pickerLoadDirs(dir.path));
+    dirs.appendChild(row);
+  }
+  if (!(data.dirs || []).length) {
+    const empty = document.createElement("p");
+    empty.className = "pk-empty pk-empty-center";
+    empty.textContent = "无子文件夹";
+    dirs.appendChild(empty);
+  }
+  pickerShowView("browse");
+}
+
+async function pickerLoadDirs(dir) {
+  const state = pickerState;
+  if (!state) return false;
+  const seq = ++state.dirSeq;
+  try {
+    const res = await fetch(`/api/fs/dirs?path=${encodeURIComponent(dir || "")}`, { cache: "no-store" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(data?.error?.message || `HTTP ${res.status}`), { code: data?.error?.code || String(res.status) });
+    if (!pickerState || pickerState !== state || seq !== state.dirSeq) return false;
+    state.browse = data;
+    state.editing = false;
+    pkEl("pkPath").hidden = true;
+    pkEl("pkCrumbs").hidden = false;
+    setPickerError("");
+    pickerRenderBrowse(state);
+    return true;
+  } catch (err) {
+    if (!pickerState || pickerState !== state || seq !== state.dirSeq) return false;
+    setPickerError(`无法打开：${err.message}`);
+    return false;
+  }
+}
+
+function pickerEnterEdit() {
+  const state = pickerState;
+  if (!state || state.view !== "browse") return;
+  state.editing = true;
+  const crumbs = pkEl("pkCrumbs");
+  const input = pkEl("pkPath");
+  crumbs.hidden = true;
+  input.hidden = false;
+  input.value = state.browse?.path || "";
+  input.focus();
+  input.select();
+}
+
+function pickerExitEdit() {
+  const state = pickerState;
+  if (!state || !state.editing) return;
+  state.editing = false;
+  pkEl("pkPath").hidden = true;
+  pkEl("pkCrumbs").hidden = false;
+  setPickerError("");
+}
+
+async function pickerCommitEdit() {
+  const state = pickerState;
+  if (!state || !state.editing) return;
+  const value = pkEl("pkPath").value.trim().replace(/^"(.*)"$/, "$1");
+  if (!value) {
+    setPickerError("请填写目录路径");
+    pkEl("pkPath").focus();
+    return;
+  }
+  const ok = await pickerLoadDirs(value);
+  if (!ok && pickerState === state) pkEl("pkPath").focus();
 }
 
 /** 打开弹层；resolve(true) = 已在选定目录建好新会话，resolve(false) = 取消 */
 function pickProjectDir(col) {
   if (!els.picker || pickerState) return Promise.resolve(false);
 
-  const dirs = projectDirCandidates();
+  const candidates = projectDirCandidates();
   const current = String(col?.cwd || "").trim();
-  if (current && !dirs.some((d) => normDir(d) === normDir(current))) dirs.unshift(current);
-
-  els.pickerList.replaceChildren();
-  els.pickerPath.value = "";
-  els.pickerPath.hidden = true;
-  els.pickerOther.setAttribute("aria-expanded", "false");
-  els.pickerConfirm.disabled = false;
-  els.pickerCancel.disabled = false;
+  if (current && !candidates.some((d) => normDir(d) === normDir(current))) candidates.unshift(current);
+  const state = {
+    resolve: null,
+    col,
+    view: "recent",
+    candidates,
+    selectedCwd: current || candidates[0] || "",
+    browse: null,
+    browsePath: "",
+    editing: false,
+    nativeAvailable: false,
+    dirSeq: 0,
+  };
+  pickerState = state;
   setPickerError("");
-
-  const rows = [];
-  for (const dir of dirs) {
-    const row = document.createElement("button");
-    row.type = "button";
-    row.className = "picker-dir";
-    row.dataset.role = "picker-dir";
-    row.dataset.cwd = dir;
-    row.setAttribute("role", "option");
-    row.setAttribute("aria-selected", "false");
-    row.title = dir;
-    const name = document.createElement("span");
-    name.className = "picker-dir-name";
-    name.textContent = shortWorkspace(dir) || dir;
-    const full = document.createElement("span");
-    full.className = "picker-dir-path";
-    full.textContent = dir;
-    row.append(name, full);
-    row.addEventListener("click", () => {
-      els.pickerPath.hidden = true; // 点已有目录 = 退出「其他目录」手输模式
-      els.pickerOther.setAttribute("aria-expanded", "false");
-      selectDirRow(row);
-    });
-    els.pickerList.appendChild(row);
-    rows.push(row);
-  }
-  if (!rows.length) {
-    const empty = document.createElement("p");
-    empty.className = "picker-empty";
-    empty.textContent = "还没有用过任何项目目录：点「其他目录…」填一个路径。";
-    els.pickerList.appendChild(empty);
-  }
-
-  els.picker.hidden = false;
-  const promise = new Promise((resolve) => {
-    pickerState = { resolve, col };
-  });
-  // 默认选中当前列所在目录；没有当前目录（或不在列表里）时选第一个
-  const preferred = rows.find((r) => normDir(r.dataset.cwd) === normDir(current)) ?? rows[0];
-  if (preferred) selectDirRow(preferred);
+  pkEl("pkPath").hidden = true;
+  pkEl("pkCrumbs").hidden = false;
+  pickerRenderRecent(state);
+  pickerShowView("recent");
+  els.picker.hidden = false; // 先渲染再显示：打开瞬间行已在 DOM（自动化与读屏都不会看到空列表）
+  const preferred = pkEl("pkRecent").querySelector('[data-role="picker-dir"]');
   preferred?.focus();
+  // 轨道 A 是否可用以后端为准（手机/远程恒为 false）；探测渲染的浏览视图保持隐藏，
+  // 打开弹窗的默认视图仍是「最近项目」（两态视图不叠罗汉）。
+  void pickerLoadDirs(state.selectedCwd || "")
+    .then(() => {
+      if (pickerState === state && state.view === "browse" && !state.userOpenedBrowse) pickerShowView("recent");
+    })
+    .catch(() => {});
+  const promise = new Promise((resolve) => {
+    state.resolve = resolve;
+  });
   return promise;
 }
 
@@ -1140,65 +1469,144 @@ function closePicker(ok) {
   const { resolve, col } = pickerState;
   pickerState = null;
   els.picker.hidden = true;
-  els.pickerList.replaceChildren();
-  els.pickerPath.value = "";
-  els.pickerPath.hidden = true;
-  els.pickerOther.setAttribute("aria-expanded", "false");
-  els.pickerConfirm.disabled = false;
-  els.pickerCancel.disabled = false;
+  pkEl("pkRecent").replaceChildren();
+  pkEl("pkDirs").replaceChildren();
+  pkEl("pkLocs").replaceChildren();
+  pkEl("pkCrumbs").replaceChildren();
+  pkEl("pkPath").value = "";
+  pkEl("pkPath").hidden = true;
+  pkEl("pkCrumbs").hidden = false;
+  pkEl("pkSystem").hidden = true;
+  pkEl("pkConfirm").disabled = false;
   setPickerError("");
-  col?.focus?.(); // 回到该列输入框（桌面；移动端同理）
+  col?.focus?.();
   resolve(ok);
 }
 
-/** 确认：由列自己发 POST（clientId 决定是哪一列的引擎），失败停在弹层并就地显示原因 */
-async function submitPicker() {
-  if (!pickerState) return;
-  const { col } = pickerState;
-  if (!col) return closePicker(false);
-  const manual = els.pickerPath.hidden === false;
-  const cwd = manual
-    ? els.pickerPath.value.trim().replace(/^"(.*)"$/, "$1")
-    : els.pickerList.querySelector('.picker-dir.is-selected')?.dataset.cwd || "";
-  if (!cwd) {
-    setPickerError(manual ? "请填写目录路径" : "请选择项目目录");
+/** 分层 Esc：编辑态 → 回最近项目 → 关弹窗；返回 true = 已消费 */
+function handlePickerEscape() {
+  if (!pickerState) return false;
+  if (pickerState.view === "browse" && pickerState.editing) {
+    pickerExitEdit();
+    return true;
+  }
+  if (pickerState.view === "browse") {
+    pickerShowView("recent");
+    return true;
+  }
+  closePicker(false);
+  return true;
+}
+
+async function createInDir(cwd) {
+  const state = pickerState;
+  if (!state) return;
+  const clean = String(cwd || "").trim().replace(/^"(.*)"$/, "$1");
+  if (!clean) {
+    setPickerError(state.view === "browse" ? "请先选择目录" : "请选择项目目录");
     return;
   }
-  els.pickerConfirm.disabled = true;
-  els.pickerCancel.disabled = true;
+  const main = pkEl("pkConfirm");
+  if (main) main.disabled = true;
+  pkEl("pkSystem").disabled = true;
   try {
-    const data = await col.createSession(cwd);
-    rememberDir(data?.cwd || cwd);
+    const data = await state.col.createSession(clean);
+    rememberDir(data?.cwd || clean);
     closePicker(true);
   } catch (err) {
-    els.pickerConfirm.disabled = false;
-    els.pickerCancel.disabled = false;
+    if (main) main.disabled = false;
+    pkEl("pkSystem").disabled = false;
     if (err?.status === 400) setPickerError("目录不存在或不是目录");
     else if (err?.status === 409) setPickerError("正在运行中：请先中止再新建会话");
     else if (err?.status === 503) setPickerError("pi 未就绪（503）：正在重启或已停止。");
     else setPickerError(`新建失败：${err?.message || err}`);
+    pickerFocusFooter();
   }
 }
 
+/** 确认：视图 A 用选中目录，视图 B 用地址栏目录（正在编辑则用输入框） */
+async function submitPicker(overrideCwd) {
+  const state = pickerState;
+  if (!state) return;
+  if (overrideCwd) return createInDir(overrideCwd);
+  if (state.view === "browse") {
+    if (state.editing) {
+      const value = pkEl("pkPath").value.trim().replace(/^"(.*)"$/, "$1");
+      if (!value) {
+        setPickerError("请填写目录路径");
+        return;
+      }
+      return createInDir(value);
+    }
+    return createInDir(state.browsePath);
+  }
+  return createInDir(state.selectedCwd);
+}
+
+async function pickViaSystemDialog() {
+  const state = pickerState;
+  if (!state) return;
+  const initialDir = state.browsePath || state.selectedCwd || "";
+  const sys = pkEl("pkSystem");
+  if (sys) sys.disabled = true;
+  try {
+    const res = await fetch("/api/fs/pick-dir", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initialDir }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(data?.error?.message || `HTTP ${res.status}`), { code: data?.error?.code || String(res.status) });
+    if (data.cancelled) return; // 取消无打扰
+    rememberDir(data.path);
+    await createInDir(data.path);
+  } catch (err) {
+    setPickerError(`系统窗口失败：${err.message}`);
+  } finally {
+    if (sys) sys.disabled = false;
+  }
+}
+
+// 事件绑定（元素常驻 HTML；每次开弹窗只重绘内容）
 els.picker?.addEventListener("pointerdown", (ev) => {
   if (ev.target === els.picker) closePicker(false); // 点遮罩 = 取消
 });
-els.pickerCancel?.addEventListener("click", () => closePicker(false));
-els.pickerConfirm?.addEventListener("click", () => void submitPicker());
-els.pickerOther?.addEventListener("click", () => {
-  const revealed = els.pickerPath.hidden;
-  els.pickerPath.hidden = !revealed;
-  els.pickerOther.setAttribute("aria-expanded", revealed ? "true" : "false");
-  if (revealed) {
-    selectDirRow(null); // 手输模式 = 不选列表里的目录
-    els.pickerPath.focus();
+for (const btn of document.querySelectorAll("[data-pk-close]")) {
+  btn.addEventListener("click", () => closePicker(false));
+}
+pkEl("pkBrowse")?.addEventListener("click", () => {
+  const state = pickerState;
+  if (!state) return;
+  state.userOpenedBrowse = true;
+  pickerShowView("browse");
+  void pickerLoadDirs(state.selectedCwd || state.browsePath || "");
+});
+pkEl("pkBack")?.addEventListener("click", () => pickerShowView("recent"));
+pkEl("pkUp")?.addEventListener("click", () => {
+  const parent = pickerState?.browse?.parent;
+  if (parent) void pickerLoadDirs(parent);
+});
+pkEl("pkEdit")?.addEventListener("click", () => {
+  if (pickerState?.editing) pickerExitEdit();
+  else pickerEnterEdit();
+});
+pkEl("pkPath")?.addEventListener("keydown", (ev) => {
+  ev.stopPropagation();
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    void pickerCommitEdit();
+  } else if (ev.key === "Escape") {
+    ev.preventDefault();
+    pickerExitEdit();
   }
 });
-els.pickerPath?.addEventListener("keydown", (ev) => {
-  if (ev.key !== "Enter") return;
-  ev.preventDefault(); // 不要冒到 composer 的发送路径
-  void submitPicker();
+pkEl("pkPath")?.addEventListener("blur", () => {
+  // 失焦 = 放弃编辑，恢复面包屑（错误提示不残留）
+  if (pickerState?.editing) pickerExitEdit();
 });
+pkEl("pkCancel")?.addEventListener("click", () => closePicker(false));
+pkEl("pkConfirm")?.addEventListener("click", () => void submitPicker());
+pkEl("pkSystem")?.addEventListener("click", () => void pickViaSystemDialog());
 
 // ---------- 重启桥（第四批）：POST /api/restart → 桥 process.exit(75) → 启动脚本 1s 内拉起 ----------
 
@@ -1539,7 +1947,7 @@ async function toggleMcpServer(col, name, on) {
 
 // ---------- 会话树（T-16）----------
 
-function openPanel(title, { actionLabel, onAction } = {}) {
+function openPanel(title, { actionLabel, onAction, projectName } = {}) {
   // 其它面板接管时，「本轮改动」的刷新循环要停（避免往已卸载的节点里画）
   if (typeof changesPanel !== "undefined") {
     changesPanel.open = false;
@@ -1547,6 +1955,14 @@ function openPanel(title, { actionLabel, onAction } = {}) {
   }
   els.panel.hidden = false;
   els.panelTitle.textContent = title;
+  const proj = document.getElementById("panel-proj");
+  const name = projectName || activeColumn()?.cwd?.split(/[\\/]/).filter(Boolean).pop() || "";
+  if (proj) {
+    proj.textContent = name ? `· ${name}` : "";
+    proj.title = name ? `所属项目：${activeColumn()?.cwd || name}` : "";
+    proj.hidden = !name;
+  }
+  els.panelBody.classList.remove("is-files", "is-tree");
   els.panelAction.hidden = !actionLabel;
   els.panelAction.textContent = actionLabel || "";
   els.panelAction.onclick = onAction || null;
@@ -1556,17 +1972,62 @@ function openPanel(title, { actionLabel, onAction } = {}) {
 els.panelClose.addEventListener("click", () => {
   els.panel.hidden = true;
   els.panelBody.replaceChildren();
+  els.panelBody.classList.remove("is-files", "is-tree");
+  if (typeof openPanelKind !== "undefined") openPanelKind = null;
 });
 
+// ---------- 面板上下文跟随（防串台） ----------
+// 面板打开时记下「哪一列 + 哪个会话 + 哪个 cwd」，活动列/会话/cwd 一变就自动重取。
+let openPanelKind = null; // tree | files | diff | changes
+let panelSigAtOpen = "";
+let panelRefreshTimer = null;
+
+function panelSignature() {
+  const col = activeColumn();
+  return `${col?.clientId || ""}|${col?.sessionId || ""}|${col?.cwd || ""}|${col?.attachState || ""}`;
+}
+
+function markPanelOpen(kind) {
+  openPanelKind = kind;
+  panelSigAtOpen = panelSignature();
+}
+
+function refreshPanelForActiveColumn() {
+  if (els.panel.hidden || !openPanelKind) return;
+  panelSigAtOpen = panelSignature();
+  if (openPanelKind === "tree") openTree();
+  else if (openPanelKind === "files") openFiles("");
+  else if (openPanelKind === "diff") openDiff();
+  else if (openPanelKind === "changes") openChanges();
+}
+
+function maybeRefreshPanelForActiveColumn() {
+  if (els.panel.hidden || !openPanelKind) return;
+  const sig = panelSignature();
+  if (sig === panelSigAtOpen) return;
+  clearTimeout(panelRefreshTimer);
+  panelRefreshTimer = setTimeout(() => refreshPanelForActiveColumn(), 120);
+}
+
+const TREE_TYPE_LABELS = {
+  model_change: "模型切换",
+  thinking_level_change: "思考级别",
+  toolResult: "工具结果",
+  compaction: "系统压缩",
+  branch_summary: "分支摘要",
+  mode_change: "模式切换",
+  system: "系统",
+};
 function entryLabel(entry) {
-  if (entry?.type !== "message") return `(${entry?.type || "entry"})`;
+  if (entry?.type !== "message") return TREE_TYPE_LABELS[entry?.type] || "其他节点";
   const role = entry.message?.role || "?";
+  const roleLabel = role === "user" ? "我" : role === "assistant" ? "AI" : role === "system" ? "系统" : role === "tool" || role === "toolResult" ? "工具" : role;
   const content = entry.message?.content;
   let text = "";
   if (typeof content === "string") text = content;
   else if (Array.isArray(content)) text = content.filter((b) => b.type === "text").map((b) => b.text).join(" ");
   const short = text.replace(/\s+/g, " ").slice(0, 48);
-  return `${role}: ${short || "(无文本)"}`;
+  return `${roleLabel}: ${short || "(无文本)"}`;
 }
 
 // ---------- 会话树：主干优先视图（docs/design/TREE-DISPLAY.md 方案 A）----------
@@ -2338,12 +2799,13 @@ function renderTreeView(tree, leafId) {
   });
   btnSearchFocus.addEventListener("click", () => focusSearch());
 
-  // 行级事件：单击选中（不碰主对话）/ 双击定位；按钮上的点击不参与选中
+  // 行级事件：单击选中并定位主对话（闪一下）/ 双击同样定位；按钮上的点击不参与选中
   list.addEventListener("click", (ev) => {
     if (ev.target.closest?.("button, [data-role=tree-branch-summary], .tree-more, .tree-fold")) return;
     const row = ev.target.closest?.(".tree-node");
     if (!row || !list.contains(row)) return;
     setSelected(row.dataset.entryId, { focus: true });
+    locateInConversation(row.dataset.entryId);
   });
   list.addEventListener("dblclick", (ev) => {
     if (ev.target.closest?.("button, [data-role=tree-branch-summary], .tree-more, .tree-fold")) return;
@@ -2493,18 +2955,312 @@ function renderTreeView(tree, leafId) {
   }
 }
 
+// ---------- 树面板三档（默认「仅我的消息」；「全部原始节点」保留既有主干/折叠/分页） ----------
+
+let treePanelCache = null; // { data, mode }
+const TREE_MODES = [
+  ["user", "仅我的消息", "只看我发出的提问"],
+  ["chat", "完整对话", "我 + AI 对话节点"],
+  ["all", "全部原始节点", "含模型切换 / 思考级别 / 工具结果等技术节点"],
+];
+
+function treeModeTabs() {
+  const bar = document.createElement("div");
+  bar.className = "tree-modes";
+  bar.setAttribute("role", "tablist");
+  bar.dataset.role = "tree-modes";
+  for (const [key, label, title] of TREE_MODES) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tree-mode";
+    btn.dataset.treeMode = key;
+    btn.setAttribute("role", "tab");
+    btn.title = title;
+    btn.textContent = label;
+    btn.setAttribute("aria-selected", treePanelCache?.mode === key ? "true" : "false");
+    btn.addEventListener("click", () => {
+      if (!treePanelCache || treePanelCache.mode === key) return;
+      treePanelCache.mode = key;
+      renderTreePanel();
+    });
+    bar.appendChild(btn);
+  }
+  return bar;
+}
+
+function renderTreePanel() {
+  if (!treePanelCache) return;
+  const { data, mode } = treePanelCache;
+  els.panelBody.replaceChildren();
+  const proj = document.getElementById("panel-proj");
+  if (proj && data.projectName) {
+    proj.textContent = `· ${data.projectName}`;
+    proj.title = `所属项目：${data.cwd || data.projectName}`;
+    proj.hidden = false;
+  }
+  els.panelBody.appendChild(treeModeTabs());
+  if (mode === "all") {
+    renderTreeView(data.tree, data.leafId);
+    return;
+  }
+  renderFilteredTree(data.tree, data.leafId, mode);
+}
+
+/** 定位主对话中的条目并闪烁一下（树面板三档共用） */
+function flashTreeEntry(entryId) {
+  const log = activeColumn()?.root?.querySelector?.("[data-role=log]") || document.getElementById("log");
+  if (!log || !entryId) return false;
+  const node = log.querySelector(`[data-entry-id="${CSS.escape(entryId)}"]`);
+  if (!node) {
+    toast("该条目不在当前分支，可用「从此处继续」从它新建分支", "warning");
+    return false;
+  }
+  const logBox = log.getBoundingClientRect();
+  const box = node.getBoundingClientRect();
+  log.scrollTop = Math.max(0, log.scrollTop + (box.top - logBox.top) - Math.max(0, (log.clientHeight - box.height) / 2));
+  for (const old of log.querySelectorAll(".is-located")) old.classList.remove("is-located");
+  node.classList.add("is-located");
+  clearTimeout(flashTreeEntry._t);
+  flashTreeEntry._t = setTimeout(() => node.classList.remove("is-located"), 1200);
+  return true;
+}
+
+function treeCopyText(entry) {
+  const content = entry?.message?.content;
+  let text = "";
+  if (typeof content === "string") text = content;
+  else if (Array.isArray(content)) text = content.filter((b) => b.type === "text").map((b) => b.text).join(" ");
+  return text.trim() || entryLabel(entry);
+}
+
+/** 「仅我的消息」/「完整对话」：过滤技术噪音 + 轮次号 + 中文角色 + 元信息 + 分页 */
+function renderFilteredTree(tree, leafId, mode) {
+  const index = buildSessionTreeIndex(tree);
+  const total = index.order.length;
+  const records = index.order.map((id) => index.nodes.get(id));
+  const keepRole = (record) => {
+    const entry = record?.entry;
+    if (entry?.type !== "message") return false;
+    const role = entry.message?.role;
+    return mode === "user" ? role === "user" : role === "user" || role === "assistant";
+  };
+  const kept = records.filter(keepRole);
+
+  const wrap = document.createElement("div");
+  wrap.className = "tree tree-flat tree-filtered";
+  wrap.dataset.role = "tree";
+  wrap.dataset.treeMode = mode;
+  wrap.dataset.leafId = leafId || "";
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "tree-toolbar";
+  toolbar.dataset.role = "tree-toolbar";
+  const stats = document.createElement("span");
+  stats.className = "tree-stats";
+  stats.dataset.role = "tree-stats";
+  const label = mode === "user" ? "仅我的消息" : "完整对话";
+  stats.textContent = `${label} ${kept.length} / ${total} 节点`;
+  toolbar.appendChild(stats);
+  const expand = document.createElement("button");
+  expand.type = "button";
+  expand.className = "tree-tool";
+  expand.dataset.role = "tree-expand";
+  expand.textContent = "展开更多（分页）";
+  toolbar.appendChild(expand);
+  wrap.appendChild(toolbar);
+
+  const searchRow = document.createElement("div");
+  searchRow.className = "tree-search";
+  const search = document.createElement("input");
+  search.type = "search";
+  search.className = "tree-search-input";
+  search.placeholder = "搜索轮次 / 内容…";
+  search.dataset.role = "tree-search";
+  const count = document.createElement("span");
+  count.className = "tree-search-count";
+  count.dataset.role = "tree-search-count";
+  searchRow.append(search, count);
+  wrap.appendChild(searchRow);
+
+  const list = document.createElement("div");
+  list.className = "tree-filter-rows";
+  list.dataset.role = "tree-filter-rows";
+  wrap.appendChild(list);
+
+  // 轮次号 / 工具数 / 耗时：按时间顺序切段（user → 下一条 user）
+  const turnOf = new Map();
+  let turn = 0;
+  let current = null;
+  const turnInfo = new Map();
+  for (const record of records) {
+    const entry = record.entry;
+    const role = entry?.type === "message" ? entry.message?.role : null;
+    if (role === "user") {
+      turn += 1;
+      current = { tools: 0, lastAssistant: null };
+      turnInfo.set(record.id, current);
+      turnOf.set(record.id, turn);
+    } else if (current) {
+      if (role === "tool" || role === "toolResult") current.tools += 1;
+      else if (role === "assistant") current.lastAssistant = entry?.timestamp || current.lastAssistant;
+    }
+  }
+
+  const perPage = 100;
+  let shown = 0;
+  let matches = null;
+  let filtered = kept;
+
+  const makeRow = (record) => {
+    const row = document.createElement("div");
+    row.className = "tree-row tree-node t-row";
+    row.dataset.entryId = record.id;
+    row.dataset.depth = "0";
+    row.dataset.role = "tree-node";
+    const isUser = record.entry?.message?.role === "user";
+    row.dataset.roleKind = isUser ? "user" : "assistant";
+    row.classList.add(isUser ? "t-row-user" : "t-row-ai");
+    row.tabIndex = -1;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", "false");
+    row.setAttribute("aria-current", "false");
+
+    const rail = document.createElement("span");
+    rail.className = "t-rail";
+    rail.setAttribute("aria-hidden", "true");
+    const no = document.createElement("span");
+    no.className = "t-no mono";
+    const info = turnInfo.get(record.id);
+    const n = turnOf.get(record.id) || (isUser ? "" : "");
+    no.textContent = isUser && n ? `#${n}` : "";
+    const badge = document.createElement("span");
+    badge.className = "t-badge";
+    badge.textContent = isUser ? "我" : "AI";
+    const text = document.createElement("span");
+    text.className = "t-text";
+    const full = treeCopyText(record.entry).replace(/\s+/g, " ");
+    text.textContent = full.slice(0, 160);
+    text.title = full;
+    const time = document.createElement("span");
+    time.className = "t-time mono";
+    time.textContent = record.entry?.timestamp ? treeClock(record.entry.timestamp) : "";
+    const meta = document.createElement("span");
+    meta.className = "t-meta mono";
+    const bits = [];
+    if (info) {
+      if (info.tools) bits.push(`${info.tools} 工具`);
+      if (info.lastAssistant && record.entry?.timestamp) {
+        const ms = Date.parse(info.lastAssistant) - Date.parse(record.entry.timestamp);
+        if (Number.isFinite(ms) && ms > 0) bits.push(`${Math.max(1, Math.round(ms / 1000))}s`);
+      }
+    }
+    if (record.childIds.length > 1) bits.push("含分支");
+    meta.textContent = bits.join(" · ");
+    row.append(rail, no, badge, text, time, meta);
+
+    const acts = document.createElement("span");
+    acts.className = "t-acts";
+    if (isUser) {
+      const fork = document.createElement("button");
+      fork.type = "button";
+      fork.className = "tree-fork";
+      fork.dataset.forkEntry = record.id;
+      fork.textContent = "fork";
+      fork.title = "从此处分叉";
+      fork.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void forkAt(record.id);
+      });
+      acts.appendChild(fork);
+    }
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "t-act";
+    copy.dataset.role = "tree-copy-node";
+    copy.textContent = "复制";
+    copy.title = "复制节点文本";
+    copy.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      try {
+        await navigator.clipboard.writeText(treeCopyText(record.entry));
+        toast("已复制消息");
+      } catch {
+        toast("复制失败：浏览器拒绝了剪贴板访问", "warning");
+      }
+    });
+    acts.appendChild(copy);
+    row.appendChild(acts);
+
+    row.addEventListener("click", () => {
+      for (const old of list.querySelectorAll(".tree-row.is-selected")) {
+        old.classList.remove("is-selected");
+        old.setAttribute("aria-selected", "false");
+        old.setAttribute("aria-current", "false");
+      }
+      row.classList.add("is-selected");
+      row.setAttribute("aria-selected", "true");
+      row.setAttribute("aria-current", "true");
+      flashTreeEntry(record.id);
+    });
+    return row;
+  };
+
+  const renderRows = (reset = false) => {
+    if (reset) {
+      list.replaceChildren();
+      shown = 0;
+    }
+    const source = filtered;
+    const end = Math.min(source.length, shown + perPage);
+    const frag = document.createDocumentFragment();
+    for (let i = shown; i < end; i++) frag.appendChild(makeRow(source[i]));
+    list.appendChild(frag);
+    shown = end;
+    expand.hidden = shown >= source.length;
+    expand.textContent = `展开更多（剩余 ${Math.max(0, source.length - shown)}）`;
+    stats.textContent = `${label} ${source.length} / ${total} 节点 · 显示 ${shown}`;
+    if (!source.length) {
+      const empty = document.createElement("p");
+      empty.className = "panel-note tree-empty";
+      empty.textContent = mode === "user" ? "这个会话还没有提问" : "这个会话还没有对话";
+      list.appendChild(empty);
+    }
+  };
+
+  expand.addEventListener("click", () => renderRows(false));
+  search.addEventListener("input", () => {
+    const q = search.value.trim().toLowerCase();
+    if (!q) {
+      filtered = kept;
+      count.textContent = "";
+    } else {
+      filtered = kept.filter((record) => {
+        const n = turnOf.get(record.id);
+        return `${n ? `#${n}` : ""} ${record.text}`.toLowerCase().includes(q);
+      });
+      count.textContent = `${filtered.length} 命中`;
+    }
+    renderRows(true);
+  });
+
+  renderRows(true);
+  els.panelBody.appendChild(wrap);
+  const leaf = kept[kept.length - 1];
+  if (leaf) requestAnimationFrame(() => list.querySelector(`[data-entry-id="${CSS.escape(leaf.id)}"]`)?.scrollIntoView({ block: "center" }));
+}
+
 async function openTree() {
   openPanel("会话树", { actionLabel: "克隆当前会话", onAction: cloneSession });
+  // 树面板内容区改为「档位条常驻 + 树列表内部滚动」的 flex 列（其余面板移除该类）
+  els.panelBody.classList.add("is-tree");
+  markPanelOpen("tree");
   try {
-    const data = await (await fetch("/api/session/tree", { cache: "no-store" })).json();
-    // 桥出错时回 {error:{code,message}}（例如 RPC 502）：不校验就会 tree=undefined → 空白列表且无提示（D1）
-    if (data.error) throw new Error(`${data.error.code}: ${data.error.message}`);
-    renderTreeView(data.tree, data.leafId);
+    const data = await panelJson("/api/session/tree");
+    treePanelCache = { data, mode: treePanelCache?.mode || "user" };
+    renderTreePanel();
   } catch (err) {
-    const el = document.createElement("div");
-    el.className = "panel-error";
-    el.textContent = `读取会话树失败：${err.message}`;
-    els.panelBody.appendChild(el);
+    els.panelBody.classList.remove("is-tree");
+    els.panelBody.replaceChildren(panelErrorBox(err, "读取会话树失败", () => openTree()));
   }
 }
 
@@ -2554,20 +3310,82 @@ async function refreshAfterBranch(sessionFile) {
 // 本次只修「点左侧会话列表切会话」的确认，这里行为保持不变（仅注释说明）。
 els.openTree.addEventListener("click", () => openTree());
 
-// ---------- 文件面板（T-17）----------
+// ---------- 文件面板（T-17 / 列表与单槽预览各自独立滚动）----------
 
 let fileCwd = "";
+let filePanelState = null; // { wrap, listBox, previewBox, activePath }
+
+function fileFolderIcon() {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "14");
+  svg.setAttribute("height", "14");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.6");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(NS, "path");
+  path.setAttribute("d", "M2 4.5h4l1.2 1.5H14v6.5H2z");
+  svg.appendChild(path);
+  return svg;
+}
+
+/** 文件面板固定两段：列表（flex:1 独立滚） + 单槽预览（独立滚，可关闭） */
+function ensureFileLayout() {
+  if (filePanelState && filePanelState.wrap.parentNode === els.panelBody) return filePanelState;
+  const wrap = document.createElement("div");
+  wrap.className = "files-wrap";
+  wrap.dataset.role = "files-wrap";
+  const listBox = document.createElement("div");
+  listBox.className = "file-list";
+  listBox.dataset.role = "file-list";
+  const previewBox = document.createElement("section");
+  previewBox.className = "preview";
+  previewBox.dataset.role = "file-preview";
+  previewBox.hidden = true;
+  wrap.append(listBox, previewBox);
+  els.panelBody.replaceChildren(wrap);
+  els.panelBody.classList.add("is-files");
+  filePanelState = { wrap, listBox, previewBox, activePath: null };
+  return filePanelState;
+}
+
+function closeFilePreview() {
+  const state = filePanelState;
+  if (!state) return false;
+  state.previewBox.hidden = true;
+  state.previewBox.replaceChildren();
+  state.activePath = null;
+  for (const row of state.listBox.querySelectorAll('[data-role="file-item"]')) {
+    row.classList.remove("is-active");
+    row.setAttribute("aria-selected", "false");
+  }
+  return true;
+}
+
+function filePreviewVisible() {
+  return !!filePanelState && !filePanelState.previewBox.hidden;
+}
 
 async function openFiles(dirPath = "") {
-  openPanel(dirPath ? `文件 · /${dirPath}` : "工作区文件", {});
+  openPanel(dirPath ? `文件 · /${dirPath}` : "文件", {});
+  markPanelOpen("files");
+  const layout = ensureFileLayout();
+  layout.listBox.replaceChildren();
+  closeFilePreview();
   try {
-    const data = await (await fetch(`/api/files?path=${encodeURIComponent(dirPath)}`, { cache: "no-store" })).json();
-    if (data.error) throw new Error(`${data.error.code}: ${data.error.message}`);
+    const data = await panelJson(`/api/files?path=${encodeURIComponent(dirPath)}`);
     fileCwd = data.path || "";
-    const list = document.createElement("div");
-    list.className = "file-list";
-    list.dataset.role = "file-list";
-    list.dataset.path = fileCwd;
+    layout.listBox.dataset.path = fileCwd;
+    const proj = document.getElementById("panel-proj");
+    if (proj && data.projectName) {
+      proj.textContent = `· ${data.projectName}`;
+      proj.title = `所属项目：${data.cwd || data.projectName}`;
+      proj.hidden = false;
+    }
 
     if (fileCwd) {
       const up = document.createElement("button");
@@ -2576,7 +3394,7 @@ async function openFiles(dirPath = "") {
       up.dataset.role = "file-up";
       up.textContent = ".. （上一级）";
       up.addEventListener("click", () => openFiles(pathDirname(fileCwd)));
-      list.appendChild(up);
+      layout.listBox.appendChild(up);
     }
     for (const entry of data.entries ?? []) {
       const row = document.createElement("button");
@@ -2584,16 +3402,31 @@ async function openFiles(dirPath = "") {
       row.className = "file-row";
       row.dataset.role = entry.type === "dir" ? "file-dir" : "file-item";
       row.dataset.path = entry.path;
-      row.textContent = entry.type === "dir" ? `📁 ${entry.name}` : `📄 ${entry.name}${entry.size != null ? ` · ${fmtBytes(entry.size)}` : ""}`;
+      row.setAttribute("aria-selected", "false");
+      const ico = document.createElement("span");
+      ico.className = "file-ico";
+      ico.appendChild(fileFolderIcon());
+      const name = document.createElement("span");
+      name.className = "file-name";
+      name.textContent = entry.name;
+      const size = document.createElement("span");
+      size.className = "file-size mono";
+      if (entry.type !== "dir" && entry.size != null) size.textContent = fmtBytes(entry.size);
+      row.append(ico, name, size);
       row.addEventListener("click", () => (entry.type === "dir" ? openFiles(entry.path) : previewFile(entry.path)));
-      list.appendChild(row);
+      layout.listBox.appendChild(row);
     }
-    els.panelBody.appendChild(list);
+    if (!(data.entries ?? []).length && !fileCwd) {
+      const empty = document.createElement("p");
+      empty.className = "panel-note";
+      empty.textContent = "这个目录没有文件";
+      layout.listBox.appendChild(empty);
+    }
   } catch (err) {
     const e = document.createElement("div");
     e.className = "panel-error";
-    e.textContent = `读取目录失败：${err.message}`;
-    els.panelBody.appendChild(e);
+    e.textContent = panelErrorText(err, "读取目录失败");
+    layout.listBox.appendChild(e);
   }
 }
 
@@ -2606,18 +3439,71 @@ function fmtBytes(n) {
   return n < 1024 ? `${n}B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)}KB` : `${(n / 1024 / 1024).toFixed(1)}MB`;
 }
 
+/** 409 ENGINE_NOT_BOUND = 当前列还没绑定活动引擎（不是崩溃，也不是别的列的数据） */
+function panelErrorText(err, prefix) {
+  if (err?.status === 409 && (err?.code === "ENGINE_NOT_BOUND" || /ENGINE_NOT_BOUND/.test(String(err?.code || "")))) {
+    return "当前列正在连接或未绑定会话";
+  }
+  if (err?.status === 409 || err?.code === "ENGINE_NOT_BOUND") return "当前列正在连接或未绑定会话";
+  return `${prefix}：${err?.code ? `${err.code} ` : ""}${err?.message || err}`;
+}
+
+/** 打开面板级错误（带重试按钮；不借用其它列的数据） */
+function panelErrorBox(err, prefix, retry) {
+  const box = document.createElement("div");
+  box.className = "panel-error";
+  box.dataset.role = "panel-error";
+  const text = document.createElement("span");
+  text.textContent = panelErrorText(err, prefix);
+  box.appendChild(text);
+  if (retry) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "panel-retry";
+    btn.dataset.role = "panel-retry";
+    btn.textContent = "重试";
+    btn.addEventListener("click", () => void retry());
+    box.appendChild(btn);
+  }
+  return box;
+}
+
 async function previewFile(filePath) {
+  const layout = ensureFileLayout();
+  const box = layout.previewBox;
   try {
-    const res = await fetch(`/api/file?path=${encodeURIComponent(filePath)}`, { cache: "no-store" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(`${data?.error?.code || res.status}: ${data?.error?.message || ""}`);
-    const box = document.createElement("div");
-    box.className = "preview";
-    box.dataset.role = "preview";
+    const data = await panelJson(`/api/file?path=${encodeURIComponent(filePath)}`);
+    box.replaceChildren(); // 单槽：原位替换，绝不 append 第二块
     box.dataset.mime = data.mime;
-    const head = document.createElement("div");
+    box.dataset.path = filePath;
+    box.hidden = false;
+
+    const head = document.createElement("header");
     head.className = "preview-head";
-    head.textContent = `/${filePath} · ${fmtBytes(data.size)} · ${data.mime}`;
+    const ico = document.createElement("span");
+    ico.className = "file-ico";
+    ico.appendChild(fileFolderIcon());
+    const pathEl = document.createElement("span");
+    pathEl.className = "pv-path mono";
+    pathEl.dataset.role = "preview-path";
+    pathEl.textContent = filePath;
+    pathEl.title = filePath;
+    const dims = document.createElement("span");
+    dims.className = "pv-dims mono";
+    dims.dataset.role = "preview-dims";
+    dims.textContent = `${fmtBytes(data.size)} · ${data.mime}`;
+    const grow = document.createElement("span");
+    grow.className = "grow";
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "pv-close";
+    close.dataset.role = "preview-close";
+    close.dataset.action = "close-preview";
+    close.setAttribute("aria-label", "关闭预览");
+    close.title = "关闭预览（Esc）";
+    close.replaceChildren(xIcon("close", { size: 14 }));
+    close.addEventListener("click", () => closeFilePreview());
+    head.append(ico, pathEl, dims, grow, close);
     box.appendChild(head);
 
     if (String(data.mime).startsWith("image/")) {
@@ -2628,7 +3514,7 @@ async function previewFile(filePath) {
       box.appendChild(img);
     } else if (String(data.mime).startsWith("text/markdown")) {
       const md = document.createElement("div");
-      md.className = "text-block";
+      md.className = "text-block preview-markdown";
       md.appendChild(renderMarkdown(data.content));
       box.appendChild(md);
     } else if (String(data.mime).startsWith("text/") || String(data.mime).includes("json")) {
@@ -2640,13 +3526,36 @@ async function previewFile(filePath) {
     } else {
       const note = document.createElement("div");
       note.className = "panel-error";
-      note.textContent = `该类型（${data.mime}）暂不支持预览`;
+      note.textContent = `不支持预览（${data.mime} / 二进制或过大文件）`;
       box.appendChild(note);
     }
-    els.panelBody.appendChild(box);
+
+    layout.activePath = filePath;
+    for (const row of layout.listBox.querySelectorAll('[data-role="file-item"]')) {
+      const on = row.dataset.path === filePath;
+      row.classList.toggle("is-active", on);
+      row.setAttribute("aria-selected", on ? "true" : "false");
+    }
+    // 切文件时预览区回到顶部（原位替换，不保留上一份的滚动位置）
+    box.scrollTop = 0;
+    const code = box.querySelector(".preview-code");
+    if (code) code.scrollTop = 0;
     return true;
   } catch (err) {
-    showNotice(`预览失败：${err.message}`, true);
+    box.hidden = false;
+    box.replaceChildren();
+    const head = document.createElement("header");
+    head.className = "preview-head";
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "pv-close";
+    close.dataset.role = "preview-close";
+    close.dataset.action = "close-preview";
+    close.setAttribute("aria-label", "关闭预览");
+    close.textContent = "×";
+    close.addEventListener("click", () => closeFilePreview());
+    head.append(close);
+    box.append(head, panelErrorBox(err, "预览失败", () => previewFile(filePath)));
     return false;
   }
 }
@@ -2670,6 +3579,8 @@ async function openPlanSource(rel, abs) {
 }
 
 els.openFiles.addEventListener("click", () => openFiles(""));
+// 移动端顶栏「文件」直达（与 ⋯ → 文件同一条路径，不新建第二个入口语义）
+els.mbFiles?.addEventListener("click", () => openFiles(""));
 
 // ---------- Git diff 面板（F-12）· 只读，不走任何写操作 ----------
 
@@ -2691,6 +3602,7 @@ async function openDiff() {
   const requestCwd = activeColumn()?.cwd || ""; // 当前列有会话才带 ?cwd=；没有就让桥用自己的工作区根
   const shownCwd = requestCwd || workspaceRoot;
   openPanel(`Git diff · ${pathBase(shownCwd) || "工作区"}`, { actionLabel: "刷新", onAction: () => openDiff() });
+  markPanelOpen("diff");
 
   const box = document.createElement("div");
   box.dataset.role = "git-diff";
@@ -2708,17 +3620,13 @@ async function fillWorkspaceDiff(box, requestCwd) {
   box.replaceChildren(loading);
   try {
     const url = `/api/git/diff${requestCwd ? `?cwd=${encodeURIComponent(requestCwd)}` : ""}`;
-    const res = await fetch(url, { cache: "no-store" });
-    const data = await res.json();
-    if (!res.ok) throw Object.assign(new Error(data?.error?.message || `HTTP ${res.status}`), { code: data?.error?.code || String(res.status) });
+    const data = await panelJson(url);
     box.replaceChildren();
     renderDiff(box, data);
   } catch (err) {
     box.replaceChildren();
-    const e = document.createElement("div");
-    e.className = "panel-error";
+    const e = panelErrorBox(err, "读取 Git diff 失败", () => fillWorkspaceDiff(box, requestCwd));
     e.dataset.role = "git-diff-error";
-    e.textContent = `${err.code || "ERROR"}: ${err.message}`;
     box.appendChild(e);
   }
 }
@@ -2755,6 +3663,7 @@ async function openChanges() {
   changesPanel.sessionId = currentSessionId();
   changesPanel.signature = "";
   openPanel(`本轮改动${cwdBase ? ` · ${cwdBase}` : ""}`, { actionLabel: "刷新", onAction: () => reloadChangesPanel() });
+  markPanelOpen("changes");
   changesPanel.open = true;
 
   const wrap = document.createElement("div");
@@ -2820,10 +3729,7 @@ async function fetchTurnChanges() {
   if (sessionId) params.set("session", sessionId);
   if (Number.isInteger(turn) && turn > 0) params.set("turn", String(turn));
   const qs = params.toString();
-  const res = await fetch(`/api/turn-changes${qs ? `?${qs}` : ""}`, { cache: "no-store" });
-  const data = await res.json();
-  if (!res.ok) throw Object.assign(new Error(data?.error?.message || `HTTP ${res.status}`), { code: data?.error?.code || String(res.status) });
-  return data;
+  return panelJson(`/api/turn-changes${qs ? `?${qs}` : ""}`);
 }
 
 function diffSummaryText(file) {
@@ -2943,10 +3849,8 @@ async function renderTurnChanges(body) {
     data = await fetchTurnChanges();
   } catch (err) {
     summary.remove();
-    const e = document.createElement("div");
-    e.className = "panel-error";
+    const e = panelErrorBox(err, "读取本轮改动失败", () => setChangesMode("turn"));
     e.dataset.role = "changes-error";
-    e.textContent = `${err.code || "ERROR"}: ${err.message}`;
     body.appendChild(e);
     return;
   }
@@ -3164,6 +4068,7 @@ function setActive(col) {
   maybeApplyLayout(); // 活动列变了：窄屏下可见列要跟着换
   syncHeaderFromSession(col, { delay: 0 });
   columnUpdated(col);
+  maybeRefreshPanelForActiveColumn();
 }
 
 /** 顶栏 / 列头 / 切换器跟随「活动列」 */
@@ -3184,6 +4089,8 @@ function columnUpdated(c) {
   els.state.textContent = active.state === "streaming" ? `streaming ${fmtElapsed(active.streamStartedAt)}` : active.state;
   els.state.dataset.state = active.state;
   els.state.title = STATE_LABELS[active.state] ?? active.state;
+  // 顶栏按需状态（设计 §3.5）：idle 只留 6px 绿点，其余态浮语义胶囊；CSS 靠这个 data 属性切换
+  document.body.dataset.engine = active.state;
   const hardBlocked = ["not_started", "starting", "failed", "stopping"].includes(active.state);
   els.newSession.disabled = hardBlocked;
   els.newSession.setAttribute("aria-disabled", hardBlocked || active.state !== "idle" ? "true" : "false");
@@ -3198,6 +4105,7 @@ function columnUpdated(c) {
   els.extStatus.hidden = !ext;
 
   active.paintHead(columnIndex(active));
+  maybeRefreshPanelForActiveColumn();
   paintMcpBadges();
   syncHeaderFromSession(active, { delay: 150 }); // B1/T6：顶栏以该列的 session/view 为准
   if (c) scheduleChanges(); // Changes 计数属于当前列（防抖：一次状态变化只查一次 git）
@@ -3464,10 +4372,10 @@ window.__piShellNewSession = () => activeColumn()?.newSession();
 
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
-    // A1：选目录弹层开着时，Esc 只关弹层（不中止回答）
+    // 选目录弹层开着时，Esc 分层退出（编辑态 → 最近项目 → 关弹层），不中止回答
     if (pickerState) {
       ev.preventDefault();
-      closePicker(false);
+      handlePickerEscape();
       return;
     }
     if (!els.modal.hidden) {
@@ -3494,6 +4402,18 @@ document.addEventListener("keydown", (ev) => {
     if (colWithPanel) {
       ev.preventDefault();
       colWithPanel.closeCommandPanel();
+      return;
+    }
+    // 右侧面板 Esc 分层关闭（文件预览 → 面板本身），不误触中止
+    if (!els.panel.hidden) {
+      ev.preventDefault();
+      if (filePreviewVisible()) closeFilePreview();
+      else {
+        els.panel.hidden = true;
+        els.panelBody.replaceChildren();
+        els.panelBody.classList.remove("is-files", "is-tree");
+        filePanelState = null;
+      }
       return;
     }
     ev.preventDefault();
@@ -3573,6 +4493,7 @@ async function pollHealth() {
     els.state.textContent = "disconnected";
     els.state.dataset.state = "disconnected";
     els.state.title = "桥不可达（已断开）";
+    document.body.dataset.engine = "disconnected";
   }
 }
 
@@ -3586,6 +4507,9 @@ function tickStreamingClock() {
 function startUi() {
   if (started) return;
   started = true;
+  hydrateIcons();
+  measureScrollbarGutter();
+  paintMobileHead();
   pollHealth();
   setInterval(pollHealth, 2000);
   setInterval(tickStreamingClock, 1000);
@@ -3692,9 +4616,9 @@ window.__piShell = {
     return { sessionId: data?.sessionId ?? null, entries: data?.entries?.length ?? 0 };
   },
   collapseState: getCollapseState,
-  // v1.3.0：旧的居中模态入口名保留（验收脚本/扩展可能还在调），行为 = 活动列的行内面板 toggle
+  // v1.3.0：旧的居中模态入口名保留（外部脚本/扩展可能还在调），行为 = 活动列的行内面板 toggle
   togglePalette: () => activeColumn()?.toggleCommandPanel(),
-  // B1/T6：验收脚本强制重同步顶栏（与用户切列/开会话走的同一个入口）
+  // B1/T6：调试入口强制重同步顶栏（与用户切列/开会话走的同一个入口）
   syncHeader: (opts) => syncHeaderFromSession(activeColumn(), { delay: 0, force: true, ...(opts || {}) }),
   get sessionView() {
     const col = activeColumn();
@@ -3704,11 +4628,11 @@ window.__piShell = {
     return modelClientId;
   },
   ext: (frame) => activeColumn()?.handleExtRequest(frame),
-  // 验收脚本：把一帧 SSE 事件注入当前列（PIX-3 合成嵌套/失败工具行，避免依赖模型行为）
+  // 调试入口：把一帧 SSE 事件注入当前列（PIX-3 合成嵌套/失败工具行，避免依赖模型行为）
   applyFrame: (frame) => activeColumn()?.applyFrame?.(frame),
   reconnect: () => activeColumn()?.manualRetry(),
   /**
-   * P0 验收/排障：断开本列 SSE。autoRetry=false 时不排退避（用于让桥真的回收空闲引擎，
+   * 调试/排障：断开本列 SSE。autoRetry=false 时不排退避（用于让桥真的回收空闲引擎，
    * 然后由 reconnect() 走真实重连路径）。与 forceDisconnect 同一个用户语义，只多了「不自动重连」。
    */
   dropConnection: ({ autoRetry = true } = {}) => {
@@ -3718,7 +4642,7 @@ window.__piShell = {
     if (autoRetry) col.scheduleReconnect();
     return true;
   },
-  /** P0 验收/排障：本列的重连恢复状态（会话身份 / 记住的模型与思考级别 / notice） */
+  /** 调试/排障：本列的重连恢复状态（会话身份 / 记住的模型与思考级别 / notice） */
   get reconnectState() {
     return activeColumn()?.restoreDebug?.() ?? null;
   },
@@ -3791,7 +4715,7 @@ window.__piShell = {
   get searchHits() {
     return Number(els.search.dataset.hits ?? -1);
   },
-  // N1-b：验收脚本打开资源面板（与 ⋯ → 资源 同一入口）
+  // N1-b：调试入口打开资源面板（与 ⋯ → 资源 同一入口）
   openResources: () => resourcesPanel.open(),
   closeResources: () => resourcesPanel.close(),
 };

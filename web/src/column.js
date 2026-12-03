@@ -12,6 +12,7 @@
 import { renderEntry, fmtDuration, seedToolMeta, noteToolMeta } from "./render.js";
 import { createTranscript } from "./stream.js";
 import { renderMarkdown } from "./markdown.js";
+import { xIcon } from "./icons.js";
 
 const LAZY_CHUNK = 100; // 长会话先渲染末 100 条，向上滚动追加
 const NEAR_BOTTOM = 60;
@@ -1798,7 +1799,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   }
   c.applyWanted = applyWanted;
 
-  /** 验收/排障用：本列的重连恢复状态（只读） */
+  /** 调试/排障用：本列的重连恢复状态（只读） */
   c.restoreDebug = () => ({
     sessionPath: c.sessionPath,
     sessionId: c.sessionId,
@@ -1851,7 +1852,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       if (c.es !== es) return; // 已经被更新的连接取代：不碰它，也不排退避
       scheduleReconnect();
     };
-    // 帧处理抽成 applyFrame：SSE 用它，验收脚本也能用 __piShell.applyFrame 注入合成事件
+    // 帧处理抽成 applyFrame：SSE 用它，调试时也能用 __piShell.applyFrame 注入合成事件
     c.applyFrame = (frame) => {
       if (!frame || typeof frame !== "object") return;
       if (Number.isFinite(frame.seq)) c.lastSeq = frame.seq; // S4：重连游标（?since=）
@@ -2061,7 +2062,8 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         att.kind === "image" ? `图片 ${Math.round((att.data.length * 3) / 4 / 1024)}KB` : `${att.path} · ${Math.round(att.size / 1024)}KB`;
       const x = document.createElement("button");
       x.type = "button";
-      x.textContent = "×";
+      x.setAttribute("aria-label", "移除附件");
+      x.appendChild(xIcon("close", { size: 12 }));
       x.addEventListener("click", () => {
         c.attachments.splice(i, 1);
         paintAttachments();

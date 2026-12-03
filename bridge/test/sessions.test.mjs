@@ -165,7 +165,7 @@ test("缓存：第二次扫描命中缓存；文件变化后失效", async () =>
   assert.equal(third.groups[0].sessions[0].lastSnippet, "v2");
 });
 
-test("?q= 过滤：命中 title 或 lastSnippet，不命中则整组消失", async () => {
+test("?q= 过滤：命中 title / lastSnippet / 项目名，不命中则整组消失", async () => {
   const root = newRoot();
   const dir = await makeDir(root, "--C--Users-user-demo-project--");
   await writeSession(dir, "i.jsonl", sessionLines({ user: "帮我看招聘岗位", answer: "已筛出 12 条" }));
@@ -178,6 +178,11 @@ test("?q= 过滤：命中 title 或 lastSnippet，不命中则整组消失", asy
 
   const hitSnippet = await idx.list({ q: "12 条" });
   assert.equal(hitSnippet.groups[0].sessions.length, 1);
+
+  // 项目名 / 路径也参与搜索（改名后按项目找会话仍可用）
+  const hitCwd = await idx.list({ q: "demo-project" });
+  assert.equal(hitCwd.groups.length, 1);
+  assert.equal(hitCwd.groups[0].sessions.length, 2);
 
   assert.equal((await idx.list({ q: "不存在的关键词" })).groups.length, 0);
 });

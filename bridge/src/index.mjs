@@ -14,8 +14,16 @@ import { fileURLToPath } from "node:url";
 import { PiRpc, resolvePiInstall } from "./rpc.mjs";
 import { DEFAULT_MAX_LINE_BYTES, parseMaxLineBytes } from "./framing.mjs";
 import { SessionIndex, readSessionEntries } from "./sessions.mjs";
-import { deleteSessionFile } from "./session-delete.mjs";
+import { deleteSessionFile, isInside } from "./session-delete.mjs";
 import { OriginStore, ToolWindowTracker, classifyOrigin, ORIGINS_FILE_NAME } from "./origins.mjs";
+import { TitleStore, TITLES_FILE_NAME, TITLE_MAX_CHARS, sessionKeyFor } from "./titles.mjs";
+import {
+  DirPicker,
+  listDirs,
+  listLocations,
+  nativePickerAvailable,
+  NATIVE_PICK_TIMEOUT_MS,
+} from "./dir-browser.mjs";
 import { SessionMemoryStore, SESSION_MEMORY_MAX, resolveLastSessionsFile } from "./session-memory.mjs";
 import { WorkspaceFiles } from "./files.mjs";
 import { GitReadOnly } from "./git.mjs";
@@ -76,6 +84,11 @@ const AGENT_SESSIONS_DIR = process.env.PI_SHELL_AGENT_SESSIONS_DIR
 const ORIGINS_FILE = path.resolve(
   process.env.PI_SHELL_ORIGINS_FILE ||
     (SESSIONS_DIR ? path.join(path.dirname(SESSIONS_DIR), ORIGINS_FILE_NAME) : path.join(AGENT_DIR, ORIGINS_FILE_NAME)),
+);
+// 会话自定义标题 sidecar（与 origins 同隔离口径：PI_SHELL_SESSIONS_DIR 被覆盖时落在会话根旁边）
+const TITLES_FILE = path.resolve(
+  process.env.PI_SHELL_TITLES_FILE ||
+    (SESSIONS_DIR ? path.join(path.dirname(SESSIONS_DIR), TITLES_FILE_NAME) : path.join(AGENT_DIR, TITLES_FILE_NAME)),
 );
 
 // N-01 / C-01：默认仍只绑回环。PI_SHELL_BIND 可选 tailscale / 显式 IP（手机 Tailscale 访问）；
@@ -593,6 +606,36 @@ function primaryEngine() {
   return pool.get(DEFAULT_CLIENT) ?? pool.list()[0] ?? bootstrapEngine;
 }
 
+// ---------- 面板上下文（右上角面板：树 / 文件 / git diff / plan / turn-changes）----------
+// 事故背景：某一列（pi-shell 会话）点开「树 / 文件」却看到另一列（另一个项目）的内容。
+// 根因：这些端点写死 primaryCwd() / pool.list()[0] 单例，列与列之间根本没有隔离。
+// 铁律：**显式带了 X-Pi-Shell-Client / ?client= 时，只认该列自己的引擎；找不到就报错，
+// 绝不静默回落到其他项目的首个引擎**（静默回落 = 用户看到错项目还以为是自己的）。
+// 未带 client（curl / 单列脚本）→ 回落主引擎（向后兼容，行为与旧版一致）。
+
+function panelContextError(code, status, message) {
+  return Object.assign(new Error(message), { code, status });
+}
+
+/** @returns {{clientId:string|null, engine:object, cwd:string, projectName:string, explicit:boolean}} */
+function resolvePanelContext(req) {
+  const clientId = explicitClientIdOf(req);
+  if (clientId) {
+    const engine = pool.find(clientId);
+    if (!engine) throw panelContextError("ENGINE_NOT_BOUND", 409, "当前列未绑定活动引擎");
+    const cwd = path.resolve(engine.extra?.cwd || INITIAL_CWD);
+    return { clientId, engine, cwd, projectName: path.basename(cwd), explicit: true };
+  }
+  const engine = primaryEngine();
+  const cwd = path.resolve(primaryCwd());
+  return { clientId: null, engine, cwd, projectName: path.basename(cwd), explicit: false };
+}
+
+function sendPanelError(res, err, fallback = "面板上下文解析失败") {
+  const status = err?.status || HTTP_STATUS[err?.code] || 502;
+  sendError(res, status, err?.code || "PI_ERROR", err?.message || fallback);
+}
+
 // ---------- 会话索引（T-06 / 03 §7）----------
 
 // ---------- 来源分类（user / agent / test）----------
@@ -602,6 +645,18 @@ function primaryEngine() {
 // - header.timestamp 落在工具执行窗口 [start-2s, end+5s] → agent（PI AI 派生会话的机制指纹）
 // - 探针路径 / 临时 cwd → test；其余 → user
 const originStore = new OriginStore({ filePath: ORIGINS_FILE, log }).loadSync();
+// 自定义标题 sidecar（与 origins 同一套键口径，见 titles.mjs）
+const titleStore = new TitleStore({ filePath: TITLES_FILE, log }).loadSync();
+/** sidecar 键的根表（与 SessionIndex 的 fileRelPath 同构：<根目录名>/<相对路径>） */
+const SESSION_KEY_ROOTS = [
+  SCAN_DIR ? { root: SCAN_DIR, prefix: path.basename(SCAN_DIR) } : null,
+  AGENT_SESSIONS_DIR ? { root: AGENT_SESSIONS_DIR, prefix: path.basename(AGENT_SESSIONS_DIR) } : null,
+].filter(Boolean);
+
+/** 会话文件绝对路径 → 标题 sidecar 键 */
+function titleKeyOf(absPath) {
+  return sessionKeyFor(absPath, SESSION_KEY_ROOTS);
+}
 
 /** SessionIndex 的来源解析器：sidecar 优先 → classifyOrigin → 写回 sidecar */
 function originForSession({ fileRelPath, filePath, cwd, createdAt }) {
@@ -624,9 +679,21 @@ const sessionIndex = new SessionIndex({
   sessionsDir: SCAN_DIR,
   agentSessionsDir: AGENT_SESSIONS_DIR,
   originFor: originForSession,
+  titleFor: ({ fileRelPath }) => titleStore.get(fileRelPath),
   log,
 });
-const workspaceFiles = new WorkspaceFiles({ getRoot: () => primaryCwd() });
+// 面板只读端点（files / git diff …）**按列取 cwd**，不再共用写死 primaryCwd() 的单例。
+// 同一 cwd 复用同一实例（WorkspaceFiles 无状态，只是 root 解析器）。
+const workspaceFilesByCwd = new Map();
+function workspaceFilesFor(cwd) {
+  const key = process.platform === "win32" ? String(cwd).toLowerCase() : String(cwd);
+  let instance = workspaceFilesByCwd.get(key);
+  if (!instance) {
+    instance = new WorkspaceFiles({ getRoot: () => cwd });
+    workspaceFilesByCwd.set(key, instance);
+  }
+  return instance;
+}
 const gitReadOnly = new GitReadOnly({ getCwd: () => primaryCwd() });
 
 // ---------- 扩展 UI 待回执登记（T-12）----------
@@ -891,7 +958,7 @@ function sendText(res, status, text) {
 
 // ---------- /api/health（03 §5）----------
 // 向后兼容：pi.* 仍是「主引擎」的快照（带 client 标识时优先该标签页自己的引擎）；
-// 新增 engines/engineCount/maxEngines，供前端/验收脚本看并行现状。
+// 新增 engines/engineCount/maxEngines，供前端/调试脚本看并行现状。
 
 function healthBody(clientId) {
   const self = clientId ? pool.find(clientId) : null;
@@ -1103,6 +1170,68 @@ function openEventStream(req, res, engine) {
 
 // ---------- /api/sessions（T-06）----------
 
+// ---------- /api/sessions/title（会话自定义标题）----------
+// 不改 .jsonl（pi 拥有会话文件）；标题落在桥自己的 sidecar（titles.mjs）。
+// 校验口径与 session-delete 一致：file 必须在合法会话根内（403），否则 404；title >120 字 → 400。
+
+async function handleSessionTitle(req, res) {
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (err) {
+    return sendError(res, HTTP_STATUS[err?.code] || 400, err?.code || "BAD_REQUEST", err?.message || "请求体不合法");
+  }
+  const rawFile = typeof body?.file === "string" ? body.file.trim() : "";
+  if (!rawFile) return sendError(res, 400, "BAD_REQUEST", "file 必填");
+  if (typeof body?.title !== "string") return sendError(res, 400, "BAD_REQUEST", "title 必填（空串表示清空恢复默认）");
+  const trimmed = body.title.trim();
+  if (trimmed.length > TITLE_MAX_CHARS) {
+    return sendError(res, 400, "BAD_REQUEST", `标题超过 ${TITLE_MAX_CHARS} 字（${trimmed.length}）`);
+  }
+
+  const roots = [SCAN_DIR, AGENT_SESSIONS_DIR].filter(Boolean).map((root) => path.resolve(root));
+  const abs = path.isAbsolute(rawFile) ? path.resolve(rawFile) : path.resolve(SCAN_DIR || roots[0] || process.cwd(), rawFile);
+  const owner = roots.find((root) => isInside(abs, root));
+  if (!owner) return sendError(res, 403, "FORBIDDEN", "只能重命名会话目录内的文件");
+
+  let real;
+  try {
+    real = await fsp.realpath(abs);
+  } catch {
+    return sendError(res, 404, "NOT_FOUND", "会话文件不存在");
+  }
+  const ownerReal = await fsp.realpath(owner).catch(() => owner);
+  if (!isInside(real, ownerReal)) return sendError(res, 403, "FORBIDDEN", "会话文件不在会话根内（符号链接逃逸）");
+  let st = null;
+  try {
+    st = await fsp.stat(real);
+  } catch {
+    return sendError(res, 404, "NOT_FOUND", "会话文件不存在");
+  }
+  if (!st.isFile()) return sendError(res, 400, "BAD_REQUEST", "file 必须指向会话文件");
+
+  const key = titleKeyOf(real);
+  try {
+    if (trimmed) titleStore.set(key, trimmed);
+    else titleStore.delete(key);
+  } catch (err) {
+    return sendError(res, 400, "BAD_REQUEST", err?.message || "标题不合法");
+  }
+  await titleStore.flush();
+
+  // defaultTitle：自动摘要（接口返回给前端做「清空后显示什么」的真相，不靠前端猜）
+  let summary = null;
+  try {
+    summary = await sessionIndex.summaryOf(real, { dirName: path.basename(path.dirname(real)), relKey: key });
+  } catch (err) {
+    log("warn", "title_summary_failed", { file: real, reason: err?.code || err?.message });
+  }
+  const defaultTitle = typeof summary?.defaultTitle === "string" ? summary.defaultTitle : (summary?.title ?? "");
+  const customTitle = titleStore.get(key);
+  log("info", "session_title_set", { file: real, key, custom: customTitle, cleared: !trimmed });
+  sendJson(res, 200, { ok: true, file: real, customTitle, defaultTitle, title: customTitle || defaultTitle });
+}
+
 async function handleSessions(req, res, clientId) {
   let q = "";
   let include = new Set();
@@ -1194,12 +1323,14 @@ async function handleClone(engine, res) {
   }
 }
 
-async function handleTree(engine, res) {
+async function handleTree(ctx, res) {
+  const engine = ctx.engine;
   const rpc = engine.rpc;
   if (!rpc) return sendError(res, 503, "PI_NOT_READY", "pi 未就绪");
   try {
     const data = await rpc.request("get_tree");
-    sendJson(res, 200, { tree: data?.tree ?? [], leafId: data?.leafId ?? null }); // 直通
+    // 带上当前列的 cwd / 项目名（面板头部显式展示「你在看哪个项目」）；树节点字段不变
+    sendJson(res, 200, { tree: data?.tree ?? [], leafId: data?.leafId ?? null, cwd: ctx.cwd, projectName: ctx.projectName });
   } catch (err) {
     sendRpcError(res, err);
   }
@@ -1208,15 +1339,14 @@ async function handleTree(engine, res) {
 // ---------- /api/turn-changes（PIX-4）：本轮改动的文件快照 ----------
 
 /** GET /api/turn-changes?session=<id>&turn=<n>；turn 省略 = 当前/最近一轮 */
-async function handleTurnChanges(req, res, clientId) {
+async function handleTurnChanges(req, res, ctx) {
   const sessionId = queryParam(req, "session") || null;
   const turnRaw = queryParam(req, "turn");
   const turn = /^\d+$/.test(turnRaw) ? Number.parseInt(turnRaw, 10) : null;
   // 只读端点：不新建引擎（没有引擎就没有内存态，磁盘 meta 仍可读）
-  const engine = pool.find(clientId) ?? pool.get(DEFAULT_CLIENT) ?? pool.list()[0] ?? null;
   try {
-    const data = await turnChanges.read({ engine, sessionId, turn });
-    sendJson(res, 200, data);
+    const data = await turnChanges.read({ engine: ctx.engine, sessionId, turn });
+    sendJson(res, 200, { ...data, cwd: ctx.cwd, projectName: ctx.projectName });
   } catch (err) {
     log("warn", "turn_changes_read_failed", { reason: err?.message });
     sendError(res, 502, "PI_ERROR", err?.message || "读取本轮改动失败");
@@ -1225,11 +1355,11 @@ async function handleTurnChanges(req, res, clientId) {
 
 // ---------- /api/git/diff（T-18）· /api/stats（T-19）----------
 
-async function handleGitDiff(req, res) {
-  // F-12：只允许对「桥工作区根」或「当前已附着会话文件的 cwd」取 diff，其余一律 403
+async function handleGitDiff(req, res, ctx) {
+  // F-12：只允许对「当前列工作区根」或「当前已附着会话文件的 cwd」取 diff，其余一律 403
   let cwd;
   try {
-    cwd = await resolveDiffCwd(queryParam(req, "cwd"));
+    cwd = await resolveDiffCwd(queryParam(req, "cwd"), ctx);
   } catch (err) {
     const code = HTTP_STATUS[err?.code] ? err.code : "BAD_REQUEST";
     log("warn", "git_diff_denied", { code, reason: err?.message });
@@ -1238,7 +1368,8 @@ async function handleGitDiff(req, res) {
   }
   try {
     const result = await gitReadOnly.diff(cwd);
-    sendJson(res, 200, { ...result, cwd }); // 非 git 仓库 → {available:false}；cwd 为实际取 diff 的目录
+    // 非 git 仓库 → {available:false}；cwd 为实际取 diff 的目录（不再写死主引擎）
+    sendJson(res, 200, { ...result, cwd, projectName: path.basename(cwd) });
   } catch (err) {
     // 5s 超时 → TIMEOUT（504），其它 → PI_ERROR（502）
     const code = err?.code === "TIMEOUT" ? "TIMEOUT" : err?.code && HTTP_STATUS[err.code] ? err.code : "PI_ERROR";
@@ -1266,25 +1397,33 @@ async function attachedSessionCwds() {
   return out;
 }
 
-/** 白名单：主引擎工作区或任一已附着会话 cwd（path.resolve + 不区分大小写）；否则抛 FORBIDDEN */
-async function resolveDiffCwd(raw) {
+/**
+ * 白名单：当前列引擎 cwd / 任一引擎 cwd / 任一已附着会话 cwd（path.resolve + 不区分大小写）；
+ * 其余 → FORBIDDEN。未传 cwd → 当前列的引擎 cwd（不再写死 primaryCwd）。
+ */
+async function resolveDiffCwd(raw, ctx) {
+  const fallback = ctx?.cwd || primaryCwd();
   const requested = String(raw ?? "").trim();
-  if (!requested) return primaryCwd(); // 未指定 → 桥工作区根（与 T-18 原行为一致）
+  if (!requested) return fallback;
   const target = path.resolve(requested); // 相对路径也在这里归一，再参与白名单比较
   // 白名单两侧都要 path.resolve：会话 header 的 cwd 由 pi 原样写入（常见正斜杠 C:/a/b），
   // primaryCwd() 直接返回 engine.extra.cwd → 与 ?cwd= 归一后的 C:\a\b 字符串不等 →
   // 引擎重启窗口（sessionFile 尚未回填）会被误判 403。
-  const allowed = [primaryCwd(), ...(await attachedSessionCwds())].map((candidate) => path.resolve(candidate));
+  const engineCwds = pool.list().map((engine) => engine?.extra?.cwd).filter(Boolean);
+  const allowed = [fallback, primaryCwd(), ...engineCwds, ...(await attachedSessionCwds())].map((candidate) =>
+    path.resolve(candidate),
+  );
   if (allowed.some((candidate) => samePath(target, candidate))) return target;
   throw Object.assign(new Error(`不允许读取该目录的 git 差异：${target}`), { code: "FORBIDDEN" });
 }
 
-async function handleStats(engine, res) {
-  const rpc = engine.rpc;
+async function handleStats(ctx, res) {
+  const rpc = ctx.engine?.rpc;
   if (!rpc) return sendError(res, 503, "PI_NOT_READY", "pi 未就绪");
   try {
     const data = await rpc.request("get_session_stats");
-    sendJson(res, 200, data ?? {}); // 原样透传（F-14：不自造复算）
+    // 原样透传（F-14：不自造复算）；只附加当前列的 cwd / 项目名
+    sendJson(res, 200, { ...(data ?? {}), cwd: ctx.cwd, projectName: ctx.projectName });
   } catch (err) {
     sendRpcError(res, err);
   }
@@ -1300,20 +1439,74 @@ function queryParam(req, name) {
   }
 }
 
-async function handleFiles(req, res) {
+// ---------- /api/fs/dirs · /api/fs/pick-dir（双轨目录选择）----------
+// 轨 1：内置目录浏览器（纯 HTTP，手机/Tailscale 也能用，但 nativePickerAvailable=false）；
+// 轨 2：本机 Windows 原生弹窗（**只允许本机回环请求**，远程触发本机桌面弹窗 = 骚扰+钓鱼面）。
+// 测试钩子：PI_SHELL_PICK_DIR_FAKE=cancel|<path> 时用 stub 代替系统弹窗（单测绝不弹真窗口）。
+const PICK_DIR_FAKE = (process.env.PI_SHELL_PICK_DIR_FAKE || "").trim();
+const dirPicker = new DirPicker({
+  ...(PICK_DIR_FAKE
+    ? { impl: async () => ({ cancelled: PICK_DIR_FAKE === "cancel", path: PICK_DIR_FAKE === "cancel" ? null : PICK_DIR_FAKE }) }
+    : {}),
+  timeoutMs: NATIVE_PICK_TIMEOUT_MS,
+  log,
+});
+
+async function handleFsDirs(req, res) {
   try {
-    const result = await workspaceFiles.list(queryParam(req, "path"));
+    const remoteAddress = req.socket?.remoteAddress;
+    const result = await listDirs({
+      dir: queryParam(req, "path"),
+      homedir: os.homedir(),
+      pickerAvailable: nativePickerAvailable({ platform: process.platform, remoteAddress }),
+    });
     sendJson(res, 200, result);
+  } catch (err) {
+    const status = err?.status || HTTP_STATUS[err?.code] || 502;
+    sendError(res, status, err?.code || "PI_ERROR", err?.message || "目录读取失败");
+  }
+}
+
+async function handleFsPickDir(req, res) {
+  const remoteAddress = req.socket?.remoteAddress;
+  if (process.platform !== "win32") {
+    return sendError(res, 501, "NOT_SUPPORTED", "当前系统不支持原生文件夹选择");
+  }
+  if (!nativePickerAvailable({ platform: process.platform, remoteAddress })) {
+    log("warn", "dir_pick_remote_denied", { remote: remoteAddress ?? null });
+    return sendError(res, 403, "FORBIDDEN", "只允许本机操作：远程请求不能打开本机文件夹窗口");
+  }
+  let body = {};
+  try {
+    body = await readJsonBody(req);
+  } catch {
+    body = {}; // body 可选（只用 initialDir）；解析失败也走默认值，不当机
+  }
+  const initialDir = typeof body?.initialDir === "string" ? body.initialDir : "";
+  try {
+    const result = await dirPicker.pick({ initialDir });
+    sendJson(res, 200, { ok: true, cancelled: !!result.cancelled, path: result.path ?? null });
+  } catch (err) {
+    const status = err?.status || HTTP_STATUS[err?.code] || 502;
+    sendError(res, status, err?.code || "PI_ERROR", err?.message || "文件夹窗口失败");
+  }
+}
+
+async function handleFiles(req, res, ctx) {
+  try {
+    const result = await workspaceFilesFor(ctx.cwd).list(queryParam(req, "path"));
+    // 显式告诉前端 / 调用方「这是哪个项目的文件」（零破坏原有字段）
+    sendJson(res, 200, { ...result, cwd: ctx.cwd, projectName: ctx.projectName });
   } catch (err) {
     const code = HTTP_STATUS[err?.code] ? err.code : "PI_ERROR";
     sendError(res, HTTP_STATUS[code], code, err.message);
   }
 }
 
-async function handleFile(req, res) {
+async function handleFile(req, res, ctx) {
   try {
-    const result = await workspaceFiles.read(queryParam(req, "path"));
-    sendJson(res, 200, result);
+    const result = await workspaceFilesFor(ctx.cwd).read(queryParam(req, "path"));
+    sendJson(res, 200, { ...result, cwd: ctx.cwd, projectName: ctx.projectName });
   } catch (err) {
     const code = HTTP_STATUS[err?.code] ? err.code : "PI_ERROR";
     sendError(res, HTTP_STATUS[code], code, err.message);
@@ -1414,12 +1607,12 @@ async function readPlanFile({ cwd, rawPath }) {
   };
 }
 
-/** GET /api/plan?path=：cwd 取调用方那一列的引擎（与 /api/commands 同口径） */
-async function handlePlan(req, res) {
-  const engine = pickReadEngine({ client: explicitClientIdOf(req), find: (id) => pool.find(id), primary: primaryEngine() });
-  const cwd = engine?.extra?.cwd || primaryCwd();
+/** GET /api/plan?path=：cwd 取调用方那一列的引擎（显式 client 未绑定 → 409，不回落主引擎） */
+async function handlePlan(req, res, ctx) {
+  const cwd = ctx.cwd;
   try {
-    sendJson(res, 200, await readPlanFile({ cwd, rawPath: queryParam(req, "path") }));
+    const body = await readPlanFile({ cwd, rawPath: queryParam(req, "path") });
+    sendJson(res, 200, { ...body, cwd, projectName: ctx.projectName });
   } catch (err) {
     const code = err?.code;
     const status = code === "PLAN_TOO_LARGE" ? 413 : code === "PLAN_PATH_FORBIDDEN" ? 403 : HTTP_STATUS[code] || 400;
@@ -2415,11 +2608,20 @@ async function handleSessionDelete(req, res) {
     attachedFile = all.find((file) => samePath(path.resolve(file), target)) ?? null;
   }
   try {
+    // 删会话时同步清掉孤立的标题记录（键按删除前的绝对路径算，删后文件已不在了）
+    const titleKey = typeof raw === "string" && raw.trim() ? titleKeyOf(path.resolve(raw.trim())) : null;
     const result = await deleteSessionFile({
       rawPath: raw,
       roots: [SCAN_DIR, AGENT_SESSIONS_DIR].filter(Boolean),
       backupRoot: DELETED_BACKUP_ROOT,
       attachedFile,
+      onDeleted: async ({ deleted }) => {
+        const key = titleKey ?? titleKeyOf(deleted);
+        if (titleStore.delete(key)) {
+          await titleStore.flush();
+          log("info", "session_title_pruned", { key, file: deleted });
+        }
+      },
     });
     // 与 fork/clone 同一套失效口径：缓存不清，列表会继续显示已删会话（刷新也不消失）
     sessionIndex.invalidate();
@@ -3156,6 +3358,15 @@ const handleRequest = async (req, res) => {
       return;
     }
 
+    if (pathname === "/api/sessions/title") {
+      if (method !== "POST" && method !== "PATCH") {
+        sendError(res, 405, "BAD_REQUEST", "method not allowed");
+        return;
+      }
+      await handleSessionTitle(req, res);
+      return;
+    }
+
     if (pathname === "/api/sessions") {
       if (method !== "GET") {
         sendError(res, 405, "BAD_REQUEST", "method not allowed");
@@ -3258,25 +3469,41 @@ const handleRequest = async (req, res) => {
 
     if (pathname === "/api/session/fork") {
       if (method !== "POST") return sendError(res, 405, "BAD_REQUEST", "method not allowed");
-      const engine = needsEngine();
-      if (!engine) return;
-      await handleFork(engine, req, res);
+      // 显式 client 未绑定 → 409（不创建、不回落其他列的引擎）
+      let ctx;
+      try {
+        ctx = resolvePanelContext(req);
+      } catch (err) {
+        sendPanelError(res, err);
+        return;
+      }
+      await handleFork(ctx.engine, req, res);
       return;
     }
 
     if (pathname === "/api/session/clone") {
       if (method !== "POST") return sendError(res, 405, "BAD_REQUEST", "method not allowed");
-      const engine = needsEngine();
-      if (!engine) return;
-      await handleClone(engine, res);
+      let ctx;
+      try {
+        ctx = resolvePanelContext(req);
+      } catch (err) {
+        sendPanelError(res, err);
+        return;
+      }
+      await handleClone(ctx.engine, res);
       return;
     }
 
     if (pathname === "/api/session/tree") {
       if (method !== "GET") return sendError(res, 405, "BAD_REQUEST", "method not allowed");
-      const engine = needsEngine();
-      if (!engine) return;
-      await handleTree(engine, res);
+      let ctx;
+      try {
+        ctx = resolvePanelContext(req);
+      } catch (err) {
+        sendPanelError(res, err);
+        return;
+      }
+      await handleTree(ctx, res);
       return;
     }
 
@@ -3285,39 +3512,91 @@ const handleRequest = async (req, res) => {
         sendError(res, 405, "BAD_REQUEST", "method not allowed");
         return;
       }
-      await handleTurnChanges(req, res, clientId);
+      let ctx;
+      try {
+        ctx = resolvePanelContext(req);
+      } catch (err) {
+        sendPanelError(res, err);
+        return;
+      }
+      await handleTurnChanges(req, res, ctx);
       return;
     }
 
     if (pathname === "/api/git/diff") {
       if (method !== "GET") return sendError(res, 405, "BAD_REQUEST", "method not allowed");
-      await handleGitDiff(req, res);
+      let ctx;
+      try {
+        ctx = resolvePanelContext(req);
+      } catch (err) {
+        sendPanelError(res, err);
+        return;
+      }
+      await handleGitDiff(req, res, ctx);
       return;
     }
 
     if (pathname === "/api/stats") {
       if (method !== "GET") return sendError(res, 405, "BAD_REQUEST", "method not allowed");
-      const engine = needsEngine();
-      if (!engine) return;
-      await handleStats(engine, res);
+      let ctx;
+      try {
+        ctx = resolvePanelContext(req);
+      } catch (err) {
+        sendPanelError(res, err);
+        return;
+      }
+      await handleStats(ctx, res);
+      return;
+    }
+
+    if (pathname === "/api/fs/dirs") {
+      if (method !== "GET") return sendError(res, 405, "BAD_REQUEST", "method not allowed");
+      await handleFsDirs(req, res);
+      return;
+    }
+
+    if (pathname === "/api/fs/pick-dir") {
+      if (method !== "POST") return sendError(res, 405, "BAD_REQUEST", "method not allowed");
+      await handleFsPickDir(req, res);
       return;
     }
 
     if (pathname === "/api/files") {
       if (method !== "GET") return sendError(res, 405, "BAD_REQUEST", "method not allowed");
-      await handleFiles(req, res);
+      let ctx;
+      try {
+        ctx = resolvePanelContext(req);
+      } catch (err) {
+        sendPanelError(res, err);
+        return;
+      }
+      await handleFiles(req, res, ctx);
       return;
     }
 
     if (pathname === "/api/file") {
       if (method !== "GET") return sendError(res, 405, "BAD_REQUEST", "method not allowed");
-      await handleFile(req, res);
+      let ctx;
+      try {
+        ctx = resolvePanelContext(req);
+      } catch (err) {
+        sendPanelError(res, err);
+        return;
+      }
+      await handleFile(req, res, ctx);
       return;
     }
 
     if (pathname === "/api/plan") {
       if (method !== "GET") return sendError(res, 405, "BAD_REQUEST", "method not allowed");
-      await handlePlan(req, res);
+      let ctx;
+      try {
+        ctx = resolvePanelContext(req);
+      } catch (err) {
+        sendPanelError(res, err);
+        return;
+      }
+      await handlePlan(req, res, ctx);
       return;
     }
 

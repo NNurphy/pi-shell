@@ -4,6 +4,8 @@
 // 切换密度后由 main.js 调 relayout() 重算。
 // 可断言标记：data-role=session-row / group-row / list-spacer / warnings / empty / error。
 
+import { xIcon } from "./icons.js";
+
 const BUFFER = 6;
 const AGENT_SECTION = "__agent__"; // 「AGENT 会话」独立板块的折叠键（与真实 cwd 分组不冲突）
 
@@ -60,7 +62,7 @@ function fmtTime(iso) {
     : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function createSessionList({ root, onOpen, onDelete, fetchJson }) {
+export function createSessionList({ root, onOpen, onDelete, onRename, fetchJson }) {
   const warningsBar = el("div", "warnings");
   warningsBar.dataset.role = "warnings";
   warningsBar.hidden = true;
@@ -175,7 +177,111 @@ export function createSessionList({ root, onOpen, onDelete, fetchJson }) {
     const titleLine = el("div", "session-title-line");
     const title = el("div", "session-title", s.title || "(无标题)");
     title.dataset.field = "title";
+    title.dataset.role = "session-title";
+    title.tabIndex = 0;
+    title.title = s.customTitle ? `${s.customTitle}（自定义标题）` : s.title || "(无标题)";
     titleLine.appendChild(title);
+
+    // 行内重命名（铅笔按钮 / 双击标题 / F2）。编辑态原位替换标题，不弹窗、不改行高。
+    const titleInput = el("input", "s-title-input");
+    titleInput.type = "text";
+    titleInput.maxLength = 120;
+    titleInput.hidden = true;
+    titleInput.dataset.role = "session-title-input";
+    titleInput.setAttribute("aria-label", "会话标题");
+    titleInput.placeholder = "留空则恢复为第一条提问";
+    titleLine.appendChild(titleInput);
+
+    let editing = false;
+    let finished = false;
+    const cancelEdit = () => {
+      editing = false;
+      titleInput.hidden = true;
+      title.hidden = false;
+      titleInput.value = "";
+    };
+    const beginEdit = (ev) => {
+      if (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+      if (editing || !onRename) return;
+      editing = true;
+      finished = false;
+      titleInput.value = s.customTitle || s.title || "";
+      title.hidden = true;
+      titleInput.hidden = false;
+      titleInput.disabled = false;
+      titleInput.focus();
+      titleInput.select();
+    };
+    const commitEdit = async () => {
+      if (!editing || finished || !onRename) return;
+      finished = true;
+      const next = titleInput.value.trim().replace(/\s+/g, " ").slice(0, 120);
+      const current = String(s.customTitle || s.title || "").trim();
+      if (next === current) {
+        cancelEdit();
+        return;
+      }
+      titleInput.disabled = true;
+      try {
+        const data = await onRename(s, next);
+        s.customTitle = data?.customTitle ?? (next || null);
+        if (typeof data?.defaultTitle === "string") s.defaultTitle = data.defaultTitle;
+        s.title = data?.title ?? s.customTitle ?? s.defaultTitle ?? s.title;
+        cancelEdit();
+        renderWindow();
+      } catch {
+        titleInput.disabled = false;
+        cancelEdit();
+      }
+    };
+    title.addEventListener("dblclick", (ev) => beginEdit(ev));
+    title.addEventListener("keydown", (ev) => {
+      if (ev.key === "F2") beginEdit(ev);
+      else if (ev.key === "Enter") onOpen?.(s);
+    });
+    titleInput.addEventListener("click", (ev) => ev.stopPropagation());
+    titleInput.addEventListener("dblclick", (ev) => ev.stopPropagation());
+    titleInput.addEventListener("keydown", (ev) => {
+      ev.stopPropagation();
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void commitEdit();
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        finished = true;
+        cancelEdit();
+      }
+    });
+    titleInput.addEventListener("blur", () => {
+      // 延迟一帧：避免点击重命名按钮时的瞬时失焦把编辑态直接抹掉
+      setTimeout(() => {
+        if (editing && document.activeElement !== titleInput) void commitEdit();
+      }, 0);
+    });
+    titleLine.dataset.editing = "false";
+    titleInput.addEventListener("focus", () => {
+      titleLine.dataset.editing = "true";
+    });
+    titleInput.addEventListener("blur", () => {
+      titleLine.dataset.editing = "false";
+    });
+    if (onRename) {
+      const rename = el("button", "session-rename");
+      rename.type = "button";
+      rename.dataset.action = "rename";
+      rename.dataset.role = "session-rename";
+      rename.setAttribute("aria-label", "重命名会话");
+      rename.title = "重命名（F2）";
+      rename.textContent = "";
+      rename.appendChild(xIcon("pencil", { size: 14 }));
+      rename.addEventListener("pointerdown", (ev) => ev.preventDefault()); // 不让按钮抢焦点（否则 input 刚聚焦就失焦）
+      rename.addEventListener("mousedown", (ev) => ev.preventDefault());
+      rename.addEventListener("click",(ev) => beginEdit(ev));
+      titleLine.appendChild(rename);
+    }
     if (isAgent) {
       const badge = el("span", "origin-badge", "AGENT");
       badge.dataset.role = "origin-badge";
@@ -201,7 +307,9 @@ export function createSessionList({ root, onOpen, onDelete, fetchJson }) {
 
     // B-12：删除按钮。独立按钮（不叠在标题上）→ 点标题仍然是「打开会话」。
     // agent 会话同样可删（分类不影响删除，只影响归属展示）。
-    const del = el("button", "session-delete", "删");
+    const del = el("button", "session-delete");
+    del.setAttribute("aria-label", `删除会话：${s.title || "(无标题)"}`);
+    del.appendChild(xIcon("trash", { size: 14 }));
     del.type = "button";
     del.dataset.role = "session-delete";
     del.title = `删除「${s.title || "(无标题)"}」（移到 backups/deleted-sessions，可从磁盘恢复）`;
@@ -280,8 +388,9 @@ export function createSessionList({ root, onOpen, onDelete, fetchJson }) {
       : source
           .map((g) => ({
             ...g,
-            sessions: g.sessions.filter(
-              (s) => String(s.title || "").toLowerCase().includes(needle) || String(s.lastSnippet || "").toLowerCase().includes(needle),
+            sessions: g.sessions.filter((s) =>
+              [s.title, s.customTitle, s.defaultTitle, s.lastSnippet, s.cwd, g.cwd, s.path]
+                .some((v) => String(v || "").toLowerCase().includes(needle)),
             ),
           }))
           .filter((g) => g.sessions.length > 0);
@@ -344,6 +453,20 @@ export function createSessionList({ root, onOpen, onDelete, fetchJson }) {
     setCurrent(sessionId) {
       model.currentId = sessionId;
       renderWindow();
+    },
+    /** 外部同步标题（列头 / 重命名回调共用同一数据源） */
+    updateTitle(sessionId, { title, customTitle, defaultTitle } = {}) {
+      const pools = [model.agentSessions ?? [], ...(model.groups ?? []).map((g) => g.sessions ?? [])];
+      for (const pool of pools) {
+        const hit = pool.find((s) => String(s.id) === String(sessionId));
+        if (!hit) continue;
+        if (typeof customTitle !== "undefined") hit.customTitle = customTitle;
+        if (typeof defaultTitle === "string") hit.defaultTitle = defaultTitle;
+        if (typeof title === "string") hit.title = title;
+        renderWindow();
+        return hit;
+      }
+      return null;
     },
     /** 密度切换（CSS 变量变了）→ 重算行高与行表 */
     relayout() {

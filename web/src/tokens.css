@@ -1,49 +1,79 @@
 /* ============================================================================
-   pi-shell · B8 设计系统 token（单一来源）
-   来源：docs/DESIGN-SYSTEM.md §2（Token 表）
+   pi-shell · 1.4.0 设计系统 token（单一来源）
+   来源：docs/DESIGN-SYSTEM.md §2（Workbench 视觉层）
    规则：
    - 业务样式里**禁止**写十六进制色值，只允许引用这里定义的变量（零远程资源 N-05）。
    - 三套主题入口：默认（跟随系统）、[data-theme="light"]、[data-theme="dark"]。
      （data-theme="system" 由 main.js 写在 <html> 上，走 prefers-color-scheme 分支）
    - Dark 的语义块写两遍（媒体查询 + 属性选择器）—— CSS 没有「变量集合复用」语法，
      宁可重复也不能让「显式暗色」或「系统暗色」任一条路径失效。
+   - 四层明度阶梯（亮 L* 93.7/96.8/100.0 · 暗 5.5/3.0/8.3）：
+       L1 --surface（侧栏） L2 --canvas（主画布） L3 --surface-sunken（沉底块） L4 --surface-2（浮起卡）
    ========================================================================== */
 
 :root {
-  /* 色彩 · Light（纸） */
-  --canvas: #fbfaf7;
-  --surface: #f4f2ec;
-  --surface-hover: #efede6;
-  --surface-sunken: #efede6;
-  --line: #e0dbd1;
-  --line-strong: #c9c3b7;
-  --line-control: #88857d;
-  --ink: #1c1b19;
-  --ink-2: #57534b;
-  --ink-3: #6e695e;
+  /* ---- 四层表面（Light：柔雾冷灰，告别大白底） ---- */
+  --surface: #eaedf3; /* L1 侧栏 / 品牌槽 */
+  --canvas: #f4f6fa; /* L2 主画布 */
+  --surface-sunken: #eaeef5; /* L3 代码块 / 思考块 / 分段槽 */
+  --surface-2: #ffffff; /* L4 浮起卡：输入区 / 工具条 / Plan 卡 / 弹窗 / 抽屉 */
+  --surface-hover: #dde3ee;
+
+  /* ---- 线 ---- */
+  --line: #cfd6e2; /* 装饰分隔线（清晰可见） */
+  --line-strong: #b4bfd0; /* 分组分界 / 卡片外框 / hover 描边 */
+  --line-control: #79839a; /* 交互控件边框（≥3:1） */
+
+  /* ---- 文字 ---- */
+  --ink: #15171c; /* 16.57 / 15.29 / 17.93 */
+  --ink-2: #3d4450; /* 9.07 / 8.36 / 9.81 */
+  --ink-3: #59616e; /* 5.78 / 5.33 / 6.25 */
   --ink-inverse: #ffffff;
-  --accent: #a8461c;
-  --accent-ink: #96401a;
-  --accent-soft: #f7e9df;
-  --role-user-bg: #f1efe8;
-  --focus-ring: #a8461c;
-  --success: #2e6b3f;
-  --warning: #7e5a00;
-  --danger: #a3261b;
-  --danger-soft: #f9e7e4;
-  --scrim: rgba(28, 27, 25, 0.42);
-  --diff-add: #eaf3ea;
-  --diff-del: #f9e7e4;
-  /* 滚动条（B8.1）：thumb = 分隔线提亮一档，track 透明；hover 再深/亮一档。禁止彩色。 */
-  --scroll-thumb: #c9c3b7; /* = --line-strong */
-  --scroll-thumb-hover: #88857d; /* = --line-control */
 
-  /* 层级：内容区永远 e0（= 1px 规则线），阴影只给浮层 */
+  /* ---- 强调（只表「我在哪」） ---- */
+  --accent: #2f6cb3;
+  --accent-ink: #235a9b;
+  --accent-soft: #dfeafc;
+  --focus-ring: #2f6cb3;
+  --ring-accent: rgba(47, 108, 179, 0.2);
+
+  /* ---- 状态色 ---- */
+  --success: #1f6b3b;
+  --warning: #7a5200;
+  --danger: #b3261e;
+  --danger-soft: #fbebe9;
+  --scrim: rgba(16, 18, 22, 0.42);
+
+  /* ---- 用户消息 ---- */
+  --role-user-bg: #e6effc;
+  --grad-bubble: linear-gradient(180deg, #e9f1fd, #dbe8fb);
+  --bubble-line: #c0d4ef;
+
+  /* ---- 克制微渐变白名单（只这 7 处） ---- */
+  --grad-canvas: radial-gradient(120% 62% at 52% -12%, rgba(116, 158, 222, 0.16), transparent 72%);
+  --grad-sidebar: radial-gradient(110% 44% at 50% -12%, rgba(112, 152, 214, 0.14), rgba(112, 152, 214, 0) 66%);
+  --grad-accent: linear-gradient(180deg, #3572ba, #26599a);
+  --grad-row-active: linear-gradient(90deg, rgba(47, 108, 179, 0.17), rgba(47, 108, 179, 0.055));
+  --grad-plan-head: linear-gradient(180deg, #f7faff, #e9f0fb);
+  --grad-brand: linear-gradient(158deg, #ffffff, #e4ecf9);
+  --grad-pill: linear-gradient(180deg, #ffffff, #f1f5fb);
+  --card-edge: rgba(255, 255, 255, 0.9); /* 浮起卡 inset 高光 */
+  --ring-success: rgba(31, 107, 59, 0.16); /* 在线点 3px 光环 */
+
+  --diff-add: #e9f3ec;
+  --diff-del: #fbeceb;
+
+  /* 滚动条：thumb = 分隔线提亮一档，track 透明；hover 再深/亮一档。禁止彩色。 */
+  --scroll-thumb: #b4bfd0;
+  --scroll-thumb-hover: #79839a;
+
+  /* 层级：内容区永远 e0，阴影只给浮层 */
   --e0: none;
-  --e1: 0 1px 2px rgba(28, 27, 25, 0.06), 0 8px 24px rgba(28, 27, 25, 0.1);
-  --e2: 0 24px 64px rgba(28, 27, 25, 0.2);
+  --e1: 0 1px 2px rgba(16, 18, 22, 0.06), 0 8px 24px rgba(16, 18, 22, 0.1);
+  --e2: 0 24px 64px rgba(16, 18, 22, 0.24);
+  --e-card: 0 1px 2px rgba(16, 18, 22, 0.05), 0 2px 10px rgba(16, 18, 22, 0.045);
 
-  /* 字体：只用系统字（离线、零依赖），个性由字号阶梯 + 等宽元数据承担 */
+  /* 字体：只用系统字（离线、零依赖） */
   --font-ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, "JetBrains Mono", ui-monospace, monospace;
 
@@ -64,7 +94,6 @@
   --lh-label: 16px;
   --lh-micro: 14px;
   --lh-code: 20px;
-  --measure: 72ch; /* 正文行宽上限（68ch 可读区 + 余量） */
 
   /* 间距刻度（4 基准） */
   --sp-1: 2px;
@@ -79,11 +108,13 @@
   --sp-10: 40px;
   --sp-11: 56px;
 
-  /* 圆角（上限 8px；列表行 0 圆角） */
+  /* 圆角（6/8 为主，12 只给 Sheet/模态） */
   --r-xs: 3px;
   --r-sm: 6px;
   --r-md: 8px;
+  --r-lg: 12px;
   --r-full: 999px;
+  --sheet-radius: 12px;
 
   /* 动效 */
   --dur-1: 90ms;
@@ -94,90 +125,119 @@
   --ease-exit: cubic-bezier(0.3, 0, 0.8, 1);
   --blink: 1060ms;
 
-  /* 布局（LAYOUT §1） */
-  --h-header: 44px;
-  --sidebar-w: 320px; /* Q6：默认 288→320（288 下会话摘要被切太狠）；拖拽可 260–520 */
-  --panel-w: 420px;
+  /* 布局（LAYOUT §1 + 1.4.0 工作台布局）*/
+  --h-topbar: 48px;
+  --h-header: 48px; /* 兼容旧引用，语义 = --h-topbar */
+  --hit-min: 40px;
+  --sidebar-w: 320px; /* 拖拽可 260–520 */
+  --panel-w: 460px;
   --row-group-h: 32px;
-  --row-session-h: 68px; /* 三行密度：标题 / 元数据 / 摘要（Q6：58→68，行与行、标题与摘要各放宽一档，仍 ≤ +20%） */
-  --log-pad-x: 32px;
-  --turn-rail: 44px; /* 左轨总宽（序号列 + 间距） */
+  --row-session-h: 68px;
+  --sidebar-body-pad: 8px;
+  --content-max: 776px; /* 正文 / 输入卡片 / Plan 卡 / 代码块共同上限（唯一布局源） */
+  --content-pad-x: 24px; /* 桌面；≤768px 覆写 12px */
+  --sb-w: 0px; /* 滚动条槽实测宽（main.js 启动时写入，只用于输入区补偿） */
+  --log-pad-x: 24px; /* 与 --content-pad-x 同值（旧引用兼容） */
 
   /* 斑马纹不要、彩色 tag 不要——所有派生都从上面取 */
   color-scheme: light;
 }
 
-/* ---------- Dark（夜班）：显式暗色 ---------- */
+/* ---------- Dark（真深底 + 深海微光）：显式暗色 ---------- */
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --canvas: #181917;
-  /* B8.1：侧栏/内容亮度差拉开一档（surface #151614 → #111111，WCAG 对比 1.0291 → 1.0704）；
-     仍比 --surface-sunken(#101110) 亮一档，不破坏「sunken 更沉」的语义顺序 */
-  --surface: #111111;
-  --surface-hover: #222320;
-  --surface-sunken: #101110;
-  /* B8.1：暗色分隔线提亮一档（#2b2c28 → #313230），避免暗底下分隔线「消失」 */
-  --line: #313230;
-  --line-strong: #3b3c36;
-  --line-control: #6a6b63;
-  --ink: #e9e6df;
-  --ink-2: #aba69b;
-  --ink-3: #8a857c;
-  --ink-inverse: #17181a;
-  --accent: #e3995f;
-  --accent-ink: #efa872;
-  --accent-soft: #2a211b;
-  --role-user-bg: #24251f;
-  --focus-ring: #e3995f;
+  --surface: #0f1219;
+  --canvas: #090b10;
+  --surface-2: #141822;
+  --surface-hover: #1c2231;
+  --surface-sunken: #0b0e14;
+  --line: #1e2533;
+  --line-strong: #2d364a;
+  --line-control: #6f7a90;
+  --ink: #e8ecf3;
+  --ink-2: #a9b2c1;
+  --ink-3: #8791a3;
+  --ink-inverse: #0f1114;
+  --accent: #6ea8e6;
+  --accent-ink: #8ebdf0;
+  --accent-soft: #16233a;
+  --role-user-bg: #16202e;
+  --focus-ring: #6ea8e6;
+  --ring-accent: rgba(110, 168, 230, 0.2);
   --success: #6fbf84;
   --warning: #d8a65a;
   --danger: #f08b80;
   --danger-soft: #2c1b1a;
   --scrim: rgba(0, 0, 0, 0.55);
+  --grad-canvas: radial-gradient(105% 48% at 52% -18%, rgba(56, 86, 148, 0.065), rgba(56, 86, 148, 0) 64%);
+  --grad-sidebar: radial-gradient(110% 36% at 50% -12%, rgba(50, 78, 136, 0.045), rgba(50, 78, 136, 0) 65%);
+  --grad-accent: linear-gradient(180deg, #7db3ec, #4f8ed0);
+  --grad-row-active: linear-gradient(90deg, rgba(110, 168, 230, 0.2), rgba(110, 168, 230, 0.045));
+  --grad-bubble: linear-gradient(180deg, #1b2a3f, #152131);
+  --bubble-line: rgba(140, 180, 230, 0.28);
+  --grad-plan-head: linear-gradient(180deg, #18212e, #121822);
+  --grad-brand: linear-gradient(158deg, #1c2634, #101722);
+  --grad-pill: linear-gradient(180deg, #1a2231, #121926);
+  --card-edge: rgba(255, 255, 255, 0.09);
+  --ring-success: rgba(111, 191, 132, 0.18);
   --diff-add: #16241a;
   --diff-del: #2a1a18;
-  /* 滚动条：thumb 用新的 --line 再提亮一档；暗色下 hover 是「更亮」= 视觉上更重 */
-  --scroll-thumb: #46473f;
-  --scroll-thumb-hover: #5e5f56;
-  --e1: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px rgba(0, 0, 0, 0.45);
-  --e2: 0 24px 64px rgba(0, 0, 0, 0.6);
+  --scroll-thumb: #2d364a;
+  --scroll-thumb-hover: #6f7a90;
+  --e1: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.5);
+  --e2: 0 24px 64px rgba(0, 0, 0, 0.62);
+  --e-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 2px 10px rgba(0, 0, 0, 0.3);
 }
 
 /* ---------- Dark（夜班）：跟随系统 ---------- */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]):not([data-theme="dark"]) {
     color-scheme: dark;
-    --canvas: #181917;
-    --surface: #111111;
-    --surface-hover: #222320;
-    --surface-sunken: #101110;
-    --line: #313230;
-    --line-strong: #3b3c36;
-    --line-control: #6a6b63;
-    --ink: #e9e6df;
-    --ink-2: #aba69b;
-    --ink-3: #8a857c;
-    --ink-inverse: #17181a;
-    --accent: #e3995f;
-    --accent-ink: #efa872;
-    --accent-soft: #2a211b;
-    --role-user-bg: #24251f;
-    --focus-ring: #e3995f;
+    --surface: #0f1219;
+    --canvas: #090b10;
+    --surface-2: #141822;
+    --surface-hover: #1c2231;
+    --surface-sunken: #0b0e14;
+    --line: #1e2533;
+    --line-strong: #2d364a;
+    --line-control: #6f7a90;
+    --ink: #e8ecf3;
+    --ink-2: #a9b2c1;
+    --ink-3: #8791a3;
+    --ink-inverse: #0f1114;
+    --accent: #6ea8e6;
+    --accent-ink: #8ebdf0;
+    --accent-soft: #16233a;
+    --role-user-bg: #16202e;
+    --focus-ring: #6ea8e6;
+    --ring-accent: rgba(110, 168, 230, 0.2);
     --success: #6fbf84;
     --warning: #d8a65a;
     --danger: #f08b80;
     --danger-soft: #2c1b1a;
     --scrim: rgba(0, 0, 0, 0.55);
+    --grad-canvas: radial-gradient(105% 48% at 52% -18%, rgba(56, 86, 148, 0.065), rgba(56, 86, 148, 0) 64%);
+    --grad-sidebar: radial-gradient(110% 36% at 50% -12%, rgba(50, 78, 136, 0.045), rgba(50, 78, 136, 0) 65%);
+    --grad-accent: linear-gradient(180deg, #7db3ec, #4f8ed0);
+    --grad-row-active: linear-gradient(90deg, rgba(110, 168, 230, 0.2), rgba(110, 168, 230, 0.045));
+    --grad-bubble: linear-gradient(180deg, #1b2a3f, #152131);
+    --bubble-line: rgba(140, 180, 230, 0.28);
+    --grad-plan-head: linear-gradient(180deg, #18212e, #121822);
+    --grad-brand: linear-gradient(158deg, #1c2634, #101722);
+    --grad-pill: linear-gradient(180deg, #1a2231, #121926);
+    --card-edge: rgba(255, 255, 255, 0.09);
+    --ring-success: rgba(111, 191, 132, 0.18);
     --diff-add: #16241a;
     --diff-del: #2a1a18;
-    --scroll-thumb: #46473f;
-    --scroll-thumb-hover: #5e5f56;
-    --e1: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px rgba(0, 0, 0, 0.45);
-    --e2: 0 24px 64px rgba(0, 0, 0, 0.6);
+    --scroll-thumb: #2d364a;
+    --scroll-thumb-hover: #6f7a90;
+    --e1: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.5);
+    --e2: 0 24px 64px rgba(0, 0, 0, 0.62);
+    --e-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 2px 10px rgba(0, 0, 0, 0.3);
   }
 }
 
-/* ---------- 显式亮色（系统暗色时也要能强制回纸） ---------- */
+/* ---------- 显式亮色（系统暗色时也要能强制回亮） ---------- */
 :root[data-theme="light"] {
   color-scheme: light;
 }
@@ -207,9 +267,9 @@
 /* ---------- 密度两档（只换预定义组合，不在业务里临时改 padding） ---------- */
 :root[data-density="compact"] {
   --row-group-h: 28px;
-  --row-session-h: 40px; /* 摘要行隐藏 → 两行 */
-  --log-pad-x: 24px;
+  --row-session-h: 44px;
   --sidebar-w: 264px;
+  --sp-7: 16px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -219,4 +279,4 @@
     --dur-3: 0ms;
     --dur-4: 0ms;
   }
-}
+}

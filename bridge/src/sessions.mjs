@@ -93,12 +93,15 @@ export class SessionIndex {
    *        命中的会话 origin=agent（目录规则），用于前端「🤖 Agent 会话」独立板块
    * @param {(info:{fileRelPath:string,filePath:string,cwd:string,createdAt:number|null}) => Promise<{origin:string,reason:string}>|{origin:string,reason:string}} [opts.originFor]
    *        来源解析器（桥注入：sidecar 优先 + classifyOrigin + 持久化）
+   * @param {(info:{fileRelPath:string,filePath:string}) => string|null} [opts.titleFor]
+   *        自定义标题解析器（桥注入 titleStore.get）：命中 → title=customTitle，否则保持自动摘要
    * @param {(level:string, event:string, fields?:object)=>void} [opts.log]
    */
-  constructor({ sessionsDir, agentSessionsDir, originFor, log } = {}) {
+  constructor({ sessionsDir, agentSessionsDir, originFor, titleFor, log } = {}) {
     this.sessionsDir = sessionsDir || "";
     this.agentSessionsDir = agentSessionsDir || "";
     this.originFor = typeof originFor === "function" ? originFor : null;
+    this.titleFor = typeof titleFor === "function" ? titleFor : null;
     this.log = log || (() => {});
     this.cache = new Map(); // path → {mtimeMs, size, summary}
   }
@@ -106,6 +109,21 @@ export class SessionIndex {
   /** 失效缓存（fork/clone 会新建会话文件，需要立刻能看到） */
   invalidate() {
     this.cache.clear();
+  }
+
+  /**
+   * 单个会话文件的摘要（标题接口用）：与 list() 里的会话对象同形状。
+   * @param {string} filePath 会话文件绝对路径
+   * @param {{currentSessionId?:string, dirName?:string, relKey?:string}} [opts]
+   */
+  async summaryOf(filePath, { currentSessionId = null, dirName = "", relKey = "" } = {}) {
+    const abs = path.resolve(filePath);
+    const { value } = await this._summarizeSafe(abs, {
+      dirName,
+      currentSessionId,
+      relPath: relKey || path.basename(abs),
+    });
+    return value;
   }
 
   /**
@@ -278,7 +296,7 @@ export class SessionIndex {
     try {
       const summary = await this._summarize(filePath, { dirName, currentSessionId });
       return {
-        value: await this._withOrigin(summary.value, { filePath, relPath }),
+        value: this._withTitle(await this._withOrigin(summary.value, { filePath, relPath }), { filePath, relPath }),
         fromCache: summary.fromCache,
         warnings: summary.warning ? [summary.warning] : [],
       };
@@ -294,7 +312,10 @@ export class SessionIndex {
         status: "unknown",
       };
       return {
-        value: await this._withOrigin(fallback, { filePath, relPath }).catch(() => fallback),
+        value: this._withTitle(await this._withOrigin(fallback, { filePath, relPath }).catch(() => fallback), {
+          filePath,
+          relPath,
+        }),
         fromCache: false,
         warnings: [{ path: filePath, reason: `读取失败：${err?.code || err?.message}` }],
       };
@@ -305,6 +326,27 @@ export class SessionIndex {
    * 给会话摘要补 origin（来源分类）。
    * 分类是**每次列表都重算**的（工具窗口集合会变），但桥侧 sidecar 一旦记录就以记录为准。
    */
+  /**
+   * 给会话摘要补自定义标题。
+   * - `defaultTitle`：自动摘要（首条 user / sessionId 前 8 位）——原 `title` 字节不变
+   * - `customTitle`：用户自定义（未命名 → null）
+   * - `title`：`customTitle || defaultTitle`（无自定义时与原值 100% 一致，零破坏既有断言/前端）
+   * 缓存只存自动摘要，标题每次现查 sidecar → 改名立刻生效，不需要 invalidate。
+   */
+  _withTitle(value, { filePath, relPath }) {
+    const defaultTitle = typeof value?.title === "string" ? value.title : "";
+    let customTitle = null;
+    if (this.titleFor) {
+      try {
+        const resolved = this.titleFor({ fileRelPath: relPath || path.basename(filePath), filePath, defaultTitle });
+        if (typeof resolved === "string" && resolved) customTitle = resolved;
+      } catch (err) {
+        this.log("warn", "title_lookup_failed", { path: filePath, reason: err?.code || err?.message });
+      }
+    }
+    return { ...value, defaultTitle, customTitle, title: customTitle || defaultTitle };
+  }
+
   async _withOrigin(value, { filePath, relPath }) {
     if (!this.originFor) return value;
     let origin = "user";
@@ -418,10 +460,9 @@ function groupOrigin(sessions) {
 
 function matches(s, q) {
   const needle = q.toLowerCase();
-  return (
-    String(s.title || "").toLowerCase().includes(needle) ||
-    String(s.lastSnippet || "").toLowerCase().includes(needle)
-  );
+  // 自定义标题与默认摘要都参与搜索（改名后搜旧关键词仍应命中）；顺带匹配项目/文件名。
+  return [s.title, s.customTitle, s.defaultTitle, s.lastSnippet, s.cwd, s.path]
+    .some((value) => String(value || "").toLowerCase().includes(needle));
 }
 
 function snippetOf(entry) {
