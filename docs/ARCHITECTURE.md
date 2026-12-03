@@ -226,7 +226,7 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 |---|---|---|
 | `index.html` | 结构：顶栏（含 `⋯` 菜单）、侧栏、`#columns`、Composer、设置/MCP/面板/模态/遮罩 | `#column-1`、`#overflow-menu`、`#mcp-panel`、`#panel` |
 | `src/main.js` | 外壳：建/关列（**上限 2 列：单列 / 双列**）、活动列、顶栏跟随、命令面板、设置、MCP 面板、重启桥、健康轮询（2s，兼作布局自愈时钟）、会话列表编排、全局快捷键；**1.4.0 新增**：会话重命名（铅笔 / 双击 / `F2`）、双轨目录选择弹窗、面板请求统一出口（显式带 `X-Pi-Shell-Client`）、树三档切换条、单槽文件预览（列表 / 预览独立滚动 + `×` + `Esc` 分层）、移动端底部抽屉 | `setColumnCount()`、`claimEngineFor()`、`pollHealth()`、`restartBridge()`、`openMcpPanel()`、`treeModeTabs()`、`panelFetch()` |
-| `src/icons.js` | **统一线性内联 SVG 图标体系**（1.4.0）：38 枚图标，零外部资源，静态 `data-icon` 占位替换为内联 SVG | `ICON_NAMES`、`xIcon(name, opts)`、`hydrateIcons(root)` |
+| `src/icons.js` | **统一线性内联 SVG 图标体系**（1.4.0 起，1.4.1 新增单列图标）：39 枚图标，零外部资源，静态 `data-icon` 占位替换为内联 SVG | `ICON_NAMES`、`xIcon(name, opts)`、`hydrateIcons(root)` |
 | `src/column.js` | 一列的全部状态与请求（会话流 / Composer / 滚动 / SSE / 打开会话 / 本轮改动 / 列头）；斜杠候选面板（行内锚定、选中只插入不发送）与计划渲染（`PLAN_READY` 标记 → 计划卡片、原地升版、计划模式条）；**直播态消息头时间位**（与历史态同源）与 `rpc_reconciled` 处理（撤掉过期超时提示） | `createColumn({key, clientId})`、`connect()`、`postJson()`、`openCommandPanel()`、`mountPlanCard()`、`splitPlanMarker()`、`syncPlanMode()` |
 | `src/list.js` | 会话列表：cwd 分组 + AGENT 独立板块 + 虚拟化（>200 项）+ 内存过滤 | 折叠键 `AGENT_SECTION` |
 | `src/render.js` | 条目 → DOM：折叠、工具耗时（`durationMs` 优先）、嵌套（`parentToolCallId`）、图片、**正文消息头时间戳**（历史渲染，`HH:mm` / `MM-DD HH:mm` / 跨年全写；hover 到秒） | `renderEntries()`、`toolMeta`、`fmtClockTime()`、`fmtFullTime()` |

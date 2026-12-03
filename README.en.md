@@ -272,8 +272,8 @@ Developed and tested on Windows 11 + Node 24; other platforms are not systematic
 | **Verify it** (what, how long, criteria) | [`docs/06-traceability-and-test.md`](docs/06-traceability-and-test.md) |
 | **Troubleshoot / release / roll back** | [`docs/RUNBOOK.md`](docs/RUNBOOK.md) |
 | **See what's in this release** | [`CHANGELOG.md`](CHANGELOG.md), [`RELEASE-NOTES.md`](RELEASE-NOTES.md), [`docs/WHATS-NEW.md`](docs/WHATS-NEW.md) |
-| **See proof it really ran** | [`bridge/test/`](bridge/test) (unit tests, fixture sessions only — `cd bridge && npm test` should print **242/242**) |
-| **Bail out** | stop process → delete the clone → `git clone` again → `cd bridge && npm test` (expect 242/242) |
+| **See proof it really ran** | [`bridge/test/`](bridge/test) (unit tests, fixture sessions only — `cd bridge && npm test` should print **278/278**) |
+| **Bail out** | stop process → delete the clone → `git clone` again → `cd bridge && npm test` (expect 278/278) |
 
 More background (Chinese): contract & measured facts (`docs/03-design.md`, the single source of truth), requirements & acceptance (`docs/02-prd.md`), decision log (`docs/05-decisions-and-open-questions.md`), glossary (`docs/00-glossary.md`), product brief (`docs/PRODUCT-BRIEF.md`), visual system (`docs/DESIGN-SYSTEM.md`).
 
