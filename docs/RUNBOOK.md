@@ -117,7 +117,7 @@ Get-ChildItem logs | Sort-Object Length -Descending | Select-Object Name, Length
    - `docs/WHATS-NEW.md`：**顶部新增一节**（3–6 条用户语言的变化 + 一条升级注意），不写模块名/函数名；
    - `RELEASE-NOTES.md`：本次版本的能力 / 限制 / 升级注意（写在文件顶部，旧版本保留在下）；
    - `CHANGELOG.md`：顶部加 `## vX.Y.Z · 日期`。
-   - 截图引用只能指向 `docs/screenshots/` 或 `docs/evidence/` 下**已存在**的文件；新增截图先落盘再复制进来。
+   - 截图引用只能指向 `docs/screenshots/` 或 `docs/design/` 下**已存在**的文件；新增截图先落盘再复制进来。
 5. `git tag -a vX.Y.Z -m "<一句摘要>"`。
 
 > **5b. 发版后回头核对**：本文件与 `docs/06-traceability-and-test.md` 里的套件数 / 断言数 / 环境变量是否仍成立（发现过期计数即视为发版未完成）。
@@ -146,7 +146,7 @@ Get-ChildItem logs | Sort-Object Length -Descending | Select-Object Name, Length
 - [ ] **真人走一遍**：双击桌面快捷方式 → 浏览器自动打开 → 首屏无浮层 → 开/关设置 → Ctrl+K / Esc → 刷新仍正常
 - [ ] 卸载演练（bundle → zip → 删 → 验证 → 恢复 → npm test）
 - [ ] 文档同步（**x.Y.0 必做，缺一项不得 tag**）：01/02 变更记录 / 03 契约与限制 / 04 工时 / **ARCHITECTURE** / **USER-GUIDE** / **WHATS-NEW** / CHANGELOG / RELEASE-NOTES
-- [ ] 文档里的截图引用全部指向 `docs/evidence/` 下**已存在**的文件（新增图先落盘）
+- [ ] 文档里的截图引用全部指向 `docs/screenshots/` 或 `docs/design/` 下**已存在**的文件（新增图先落盘）
 - [ ] `git tag -a vX.Y.Z` 且 `git status` 干净
 
 ---
