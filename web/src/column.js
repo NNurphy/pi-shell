@@ -69,6 +69,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     attachBanner: q("[data-role=attach-banner]"),
     attachText: q("[data-role=attach-text]"),
     attachRetry: q(".attach-retry"),
+    attachRelocate: q("[data-role=attach-relocate]"),
     reconnect: q("[data-role=reconnect]"),
     reconnectText: q("[data-role=reconnect-text]"),
     reconnectBtn: q(".reconnect-btn"),
@@ -85,6 +86,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     cwdPending: false, // B1/T6：createSession 切目录期间为 true（refreshChanges 不得用旧 cwd 查 diff）
     title: "新会话",
     attachState: "idle", // idle | viewing | attached | failed
+    cwdMissing: false, // 接管失败是否因为「项目目录已移动或删除」（决定是否显示「重定位目录…」）
     attachSessionRef: null,
     lastEntryId: null,
     lastSessionState: null, // 最近一次 get_state / SSE session（模型/思考级别真相）
@@ -156,12 +158,16 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     el.notice.hidden = !text;
   };
 
-  c.setAttachState = (next, text = "") => {
+  c.setAttachState = (next, text = "", { cwdMissing = false } = {}) => {
     c.attachState = next;
+    // 目录缺失（项目目录改名/移动）只在真正接管失败时给「重定位目录…」出口；
+    // 其它失败（并台保护、引擎出错）不显示，避免用户把正常冲突当目录问题去迁。
+    c.cwdMissing = next === "failed" && (cwdMissing === true || /项目目录已移动或删除/.test(String(text || "")));
     el.attachBanner.hidden = next === "idle" || next === "attached";
     el.attachText.textContent =
       text || (next === "viewing" ? "读取中…" : next === "failed" ? "接管失败：当前为只读浏览" : "");
     el.attachRetry.hidden = next !== "failed";
+    if (el.attachRelocate) el.attachRelocate.hidden = !c.cwdMissing;
     applyComposerState();
     if (el.attachBanner) el.attachBanner.dataset.state = next;
     shell.columnUpdated(c);
@@ -279,7 +285,9 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       if (data.attach === "attached") {
         c.setAttachState("attached");
         c.refreshStats();
-      } else {
+      } else if (c.attachState !== "failed") {
+        // 接管失败的 SSE 可能先于这次 HTTP 响应到达（响应体更大，帧更小）——
+        // 已落到 failed 就不再被回退成 viewing，否则「重定位目录…」会被这一个 race 抹掉。
         c.setAttachState("viewing", "接管中…（内容已可读，可先向上滚动查看）");
       }
       // S4：孤儿接管成功 → 立刻把 SSE 挂到「被接管的那条引擎」上（回放 + 实时帧都要落在这条上）。
@@ -291,16 +299,24 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       if (err.status === 409) {
         // 同一文案覆盖两种 409：并台保护（另一个标签页/列已打开）/ cwd 丢失
         const taken = /已在另一个标签页打开/.test(err.message);
+        if (!taken) {
+          // 目录丢失时把失败目标记在本列上 —— 「重定位目录…」要拿它做 oldCwd / 待迁文件
+          c.sessionPath = session.path;
+          c.cwd = session.cwd || c.cwd;
+          c.title = session.title || c.title;
+        }
         c.setAttachState(
           "failed",
           taken ? "只读浏览：该会话已在另一个标签页打开" : "只读浏览：项目目录已移动或删除",
+          { cwdMissing: !taken },
         );
         c.showNotice(
           taken
             ? `打开失败：${err.message.replace(/^CONFLICT:\s*/, "")}（当前为只读）`
-            : `打开失败：项目目录已移动或删除（409 CONFLICT）—— ${err.message}`,
+            : `打开失败：项目目录已移动或删除（409 CONFLICT）—— ${err.message}。点上方「重定位目录…」把会话迁到改名后的目录`,
           true,
         );
+        if (!taken) void shell.list?.load?.(undefined, { silent: true }); // 侧栏徽标同步成「目录缺失」
         return;
       }
       c.showNotice(`打开失败：${err.message}`, true);
@@ -1944,9 +1960,25 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         return;
       }
       if (frame.type === "session_attach_failed") {
-        if (c.sessionPath && frame.sessionFile && !samePath(frame.sessionFile, c.sessionPath)) return;
-        c.setAttachState("failed", `接管失败（${frame.code}）：${frame.reason || ""} — 仍可只读浏览`);
-        c.showNotice(`接管失败：${frame.code} ${frame.reason || ""}（内容仍可浏览，点上方「重试接管」）`, true);
+        // 正在打开中的目标也算「本列当前会话」：首次 open 期间 c.sessionPath 还没回填，
+        // 只按 c.sessionPath 比会把这条失败帧当成别人的（或反过来）。
+        const targetFile = c.sessionPath || c.attachSessionRef?.path || null;
+        if (targetFile && frame.sessionFile && !samePath(frame.sessionFile, targetFile)) return;
+        const cwdMissing = /项目目录已移动或删除/.test(String(frame.reason || ""));
+        c.setAttachState(
+          "failed",
+          cwdMissing
+            ? `接管失败（${frame.code}）：项目目录已移动或删除 — 仍可只读浏览，点「重定位目录…」迁移会话`
+            : `接管失败（${frame.code}）：${frame.reason || ""} — 仍可只读浏览`,
+          { cwdMissing },
+        );
+        c.showNotice(
+          cwdMissing
+            ? `接管失败：项目目录已移动或删除（${frame.code}）—— 点上方「重定位目录…」把会话迁到改名后的目录`
+            : `接管失败：${frame.code} ${frame.reason || ""}（内容仍可浏览，点上方「重试接管」）`,
+          true,
+        );
+        if (cwdMissing) void shell.list?.load?.(undefined, { silent: true });
         return;
       }
       if (frame.type === "turn_changes") {
@@ -2624,6 +2656,17 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       return;
     }
     if (c.attachSessionRef) c.openSession(c.attachSessionRef);
+  });
+
+  // 目录缺失的会话没有再接管的意义 → 给一个「把会话迁到改名后的目录」的出口
+  // 原目录取「这次打开的那条会话」自己的 cwd（引擎空转时 c.cwd 会被引擎状态刷回工作区目录）
+  el.attachRelocate?.addEventListener("click", () => {
+    const target = c.attachSessionRef ?? null;
+    void shell.relocateCwd?.({
+      oldCwd: target?.cwd || c.cwd,
+      sessionPath: c.sessionPath || target?.path || null,
+      col: c,
+    });
   });
   el.reconnectBtn.addEventListener("click", () => c.manualRetry());
 

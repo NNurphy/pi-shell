@@ -258,6 +258,13 @@ export class OriginStore {
     return this.records.has(normalizeKey(relPath));
   }
 
+  /** 删一条判定（会话文件改名/搬迁后旧键作废）；返回是否真的删掉 */
+  delete(relPath) {
+    const hit = this.records.delete(normalizeKey(relPath));
+    if (hit) this.dirty = true;
+    return hit;
+  }
+
   /** 写入一条判定；内容未变化时返回 false（避免无意义落盘） */
   set(relPath, { origin, reason }, at = new Date()) {
     const key = normalizeKey(relPath);

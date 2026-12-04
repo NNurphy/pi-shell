@@ -493,6 +493,10 @@ const list = createSessionList({
       throw err;
     }
   },
+  // 目录缺失的旧分组 → 行内「重定位」（把该组会话迁到改名后的目录）
+  onRelocate: (group) => {
+    void requestRelocate({ oldCwd: group?.cwd || "", col: activeColumn() });
+  },
 });
 
 /** 会话时间戳展示（删除确认框用；“更新于 …”要和列表一致可读） */
@@ -525,6 +529,25 @@ async function requestDeleteSession(session) {
 }
 
 els.reload.addEventListener("click", () => list.load());
+
+// 切回页面 / 窗口重获焦点时静默刷新一次（项目目录改名/删除、外部新增会话都能自己出来）
+// 节流：距上次加载 < 5s 不刷；加载中不刷；行内重命名输入中不刷（list.load 自己会再拦一次）。
+const AUTO_REFRESH_MIN_MS = 5000;
+let autoRefreshAt = 0;
+function autoRefreshSessions() {
+  if (document.visibilityState === "hidden") return;
+  if (list.model.loading) return;
+  if (document.querySelector(".s-title-input:not([hidden])")) return;
+  const now = Date.now();
+  if (now - (list.model.lastLoadedAt || 0) < AUTO_REFRESH_MIN_MS) return;
+  if (now - autoRefreshAt < AUTO_REFRESH_MIN_MS) return;
+  autoRefreshAt = now;
+  void list.load(undefined, { silent: true });
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") autoRefreshSessions();
+});
+window.addEventListener("focus", () => autoRefreshSessions());
 // T-20：250ms 防抖（≥250ms 要求），清空按钮，命中数；只走索引缓存（?q=），不读文件正文
 let searchTimer = null;
 function updateSearchUi(count) {
@@ -1171,12 +1194,18 @@ function rememberDir(dir) {
   } catch {}
 }
 
-/** 候选目录：会话分组里的 cwd（按最近会话时间倒序）+ 最近用过的目录（去重） */
-function projectDirCandidates() {
+/**
+ * 候选目录：会话分组里的 cwd（按最近会话时间倒序）+ 最近用过的目录（去重）。
+ * `exclude` 里的目录（重定位时的原失效目录）与 `cwdMissing` 分组一律剔除 ——
+ * 迁到一个同样不存在的目录没有意义。
+ */
+function projectDirCandidates({ exclude = [] } = {}) {
+  const skip = new Set(exclude.filter((p) => typeof p === "string" && p.trim()).map(normDir));
   const seen = new Map(); // normDir → { cwd, at }
   const touch = (cwd, at) => {
     if (typeof cwd !== "string" || !cwd.trim()) return;
     const key = normDir(cwd);
+    if (skip.has(key)) return;
     const prev = seen.get(key);
     if (!prev) seen.set(key, { cwd, at: at || 0 });
     else if ((at || 0) > prev.at) {
@@ -1185,12 +1214,16 @@ function projectDirCandidates() {
     }
   };
   for (const group of list.model.groups ?? []) {
+    if (group.cwdMissing === true) continue; // 失效目录不进候选
     const at = (group.sessions ?? []).reduce((max, s) => Math.max(max, Date.parse(s.updatedAt) || 0), 0);
     touch(group.cwd, at);
   }
-  for (const session of list.model.agentSessions ?? []) touch(session.cwd, Date.parse(session.updatedAt) || 0);
+  for (const session of list.model.agentSessions ?? []) {
+    if (session.cwdMissing === true) continue;
+    touch(session.cwd, Date.parse(session.updatedAt) || 0);
+  }
   const fromSessions = [...seen.values()].sort((a, b) => b.at - a.at).map((x) => x.cwd);
-  const recents = readRecentDirs();
+  const recents = readRecentDirs().filter((cwd) => !skip.has(normDir(cwd)));
   const recentKeys = new Set(recents.map(normDir));
   return [...recents, ...fromSessions.filter((cwd) => !recentKeys.has(normDir(cwd)))];
 }
@@ -1208,7 +1241,8 @@ function pickerFocusFooter() {
   const main = pkEl("pkConfirm");
   const browse = state.view === "browse";
   if (main) {
-    main.textContent = browse ? "在此目录新建" : "新建会话";
+    // 重定位 = 把会话迁到选定目录，确认文案与「新建会话」区分开
+    main.textContent = state.mode === "relocate" ? "迁移到此目录" : browse ? "在此目录新建" : "新建会话";
     main.disabled = browse ? !state.browsePath : !state.selectedCwd;
   }
   const sys = pkEl("pkSystem");
@@ -1425,22 +1459,80 @@ async function pickerCommitEdit() {
   if (!ok && pickerState === state) pkEl("pkPath").focus();
 }
 
-/** 打开弹层；resolve(true) = 已在选定目录建好新会话，resolve(false) = 取消 */
-function pickProjectDir(col) {
-  if (!els.picker || pickerState) return Promise.resolve(false);
+/** 重定位弹窗的头部文案 / 提示行 / 视图标题（新建会话模式保持原样） */
+function applyPickerMode(state) {
+  const relocate = state.mode === "relocate";
+  const hint = pkEl("pkHint");
+  const recentTitle = pkEl("pkTitle");
+  const browseTitle = document.querySelector("#pkViewBrowse .pk-title");
+  if (recentTitle) recentTitle.textContent = relocate ? "重定位项目目录" : "新建会话";
+  if (browseTitle) browseTitle.textContent = relocate ? "重定位项目目录" : "选择目录";
+  if (hint) {
+    hint.hidden = !relocate;
+    hint.textContent = relocate ? `原目录已移动或删除：${state.oldCwd || "(未知)"}` : "";
+  }
+  els.picker?.classList.toggle("is-relocate", relocate);
+}
 
-  const candidates = projectDirCandidates();
-  const current = String(col?.cwd || "").trim();
+/** `C:\a\b` → `C:\a`；盘符根（`C:\`）与 POSIX 根返回空串（没有上一级） */
+function parentDir(dir) {
+  const clean = String(dir || "").trim().replace(/[/\\]+$/, "");
+  if (!clean) return "";
+  const idx = Math.max(clean.lastIndexOf("\\"), clean.lastIndexOf("/"));
+  if (idx < 0) return "";
+  const parent = clean.slice(0, idx);
+  if (!parent) return "";
+  return /^[A-Za-z]:$/.test(parent) ? `${parent}\\` : parent;
+}
+
+/**
+ * 重定位模式：自动向上找「最近的现存祖先目录」，直接把内置浏览器打开到那里
+ * （例：C:\projects\demo-v1 → 打开 C:\projects，改名后的目录就在列表里）。
+ * 逐级调 /api/fs/dirs?path=...，第一个能打开的目录即为落点；系统文件夹窗口按钮照旧可用。
+ */
+async function pickerLocateAncestor(state, fromDir) {
+  let dir = String(fromDir || "").trim();
+  for (let depth = 0; dir && depth < 32; depth += 1) {
+    if (!pickerState || pickerState !== state) return false;
+    const ok = await pickerLoadDirs(dir);
+    if (ok && pickerState === state) {
+      state.userOpenedBrowse = true;
+      pickerShowView("browse");
+      return true;
+    }
+    dir = parentDir(dir);
+  }
+  return false;
+}
+
+/**
+ * 打开弹层；resolve(true) = 已在选定目录建好新会话（或完成重定位），resolve(false) = 取消。
+ * @param {object} col 该列
+ * @param {{mode?:string, oldCwd?:string|null, sessionPath?:string|null}} [opts]
+ *        mode="relocate"：标题/提示/确认文案换成重定位口径，候选剔除失效目录，
+ *        默认打开到原目录最近现存祖先（原「新会话」行为一字不改）
+ */
+function pickProjectDir(col, opts = {}) {
+  if (!els.picker || pickerState) return Promise.resolve(false);
+  const relocate = opts.mode === "relocate";
+  const oldCwd = relocate ? String(opts.oldCwd || "").trim() : "";
+
+  const candidates = projectDirCandidates({ exclude: oldCwd ? [oldCwd] : [] });
+  const current = relocate ? "" : String(col?.cwd || "").trim();
   if (current && !candidates.some((d) => normDir(d) === normDir(current))) candidates.unshift(current);
   const state = {
     resolve: null,
     col,
+    mode: relocate ? "relocate" : "create",
+    oldCwd: oldCwd || null,
+    sessionPath: relocate && typeof opts.sessionPath === "string" && opts.sessionPath ? opts.sessionPath : null,
     view: "recent",
     candidates,
     selectedCwd: current || candidates[0] || "",
     browse: null,
     browsePath: "",
     editing: false,
+    userOpenedBrowse: false,
     nativeAvailable: false,
     dirSeq: 0,
   };
@@ -1448,18 +1540,25 @@ function pickProjectDir(col) {
   setPickerError("");
   pkEl("pkPath").hidden = true;
   pkEl("pkCrumbs").hidden = false;
+  applyPickerMode(state);
   pickerRenderRecent(state);
   pickerShowView("recent");
   els.picker.hidden = false; // 先渲染再显示：打开瞬间行已在 DOM（自动化与读屏都不会看到空列表）
   const preferred = pkEl("pkRecent").querySelector('[data-role="picker-dir"]');
   preferred?.focus();
-  // 轨道 A 是否可用以后端为准（手机/远程恒为 false）；探测渲染的浏览视图保持隐藏，
-  // 打开弹窗的默认视图仍是「最近项目」（两态视图不叠罗汉）。
-  void pickerLoadDirs(state.selectedCwd || "")
-    .then(() => {
-      if (pickerState === state && state.view === "browse" && !state.userOpenedBrowse) pickerShowView("recent");
-    })
-    .catch(() => {});
+  const probeDir = relocate ? oldCwd || state.browsePath : state.selectedCwd || "";
+  if (relocate && probeDir) {
+    // 重定位：默认直接到「要改名的目录」的上一级（用户单击一次即可选中改名后的目录）
+    void pickerLocateAncestor(state, probeDir).catch(() => {});
+  } else {
+    // 轨道 A 是否可用以后端为准（手机/远程恒为 false）；探测渲染的浏览视图保持隐藏，
+    // 打开弹窗的默认视图仍是「最近项目」（两态视图不叠罗汉）。
+    void pickerLoadDirs(state.selectedCwd || "")
+      .then(() => {
+        if (pickerState === state && state.view === "browse" && !state.userOpenedBrowse) pickerShowView("recent");
+      })
+      .catch(() => {});
+  }
   const promise = new Promise((resolve) => {
     state.resolve = resolve;
   });
@@ -1530,7 +1629,8 @@ async function createInDir(cwd) {
 async function submitPicker(overrideCwd) {
   const state = pickerState;
   if (!state) return;
-  if (overrideCwd) return createInDir(overrideCwd);
+  const run = state.mode === "relocate" ? relocateInto : createInDir;
+  if (overrideCwd) return run(overrideCwd);
   if (state.view === "browse") {
     if (state.editing) {
       const value = pkEl("pkPath").value.trim().replace(/^"(.*)"$/, "$1");
@@ -1538,11 +1638,71 @@ async function submitPicker(overrideCwd) {
         setPickerError("请填写目录路径");
         return;
       }
-      return createInDir(value);
+      return run(value);
     }
-    return createInDir(state.browsePath);
+    return run(state.browsePath);
   }
-  return createInDir(state.selectedCwd);
+  return run(state.selectedCwd);
+}
+
+/**
+ * 重定位确认：POST /api/sessions/relocate → 记最近目录 / 关弹窗 / 刷新列表并展开新分组 /
+ * 正在看被迁文件的列立刻重开（实时接管）/ toast 汇报。
+ */
+async function relocateInto(cwd) {
+  const state = pickerState;
+  if (!state) return;
+  const clean = String(cwd || "").trim().replace(/^"(.*)"$/, "$1");
+  if (!clean) {
+    setPickerError(state.view === "browse" ? "请先选择目录" : "请选择目标目录");
+    return;
+  }
+  const main = pkEl("pkConfirm");
+  if (main) main.disabled = true;
+  pkEl("pkSystem").disabled = true;
+  const body = state.oldCwd ? { oldCwd: state.oldCwd, newCwd: clean } : { files: [state.sessionPath], newCwd: clean };
+  try {
+    const data = await postJson("/api/sessions/relocate", body);
+    rememberDir(data?.newCwd || clean);
+    closePicker(true);
+    // 正在看被迁文件的列：换成新路径后立即重开（旧路径已不存在，再接管必然 409）
+    for (const moved of data?.relocated ?? []) {
+      for (const col of columns) {
+        if (!col.sessionPath || normDir(col.sessionPath) !== normDir(moved.from)) continue;
+        const title = col.title;
+        col.sessionPath = moved.to;
+        col.cwd = data.newCwd;
+        void col.openSession({ path: moved.to, cwd: data.newCwd, title });
+      }
+    }
+    await list.load();
+    // 迁移完把新目录分组直接展开（用户马上能看见结果，无需再点一次）
+    const group = (list.model.groups ?? []).find((g) => normDir(g.cwd) === normDir(data?.newCwd || clean));
+    if (group) {
+      list.model.expanded.add(group.dir);
+      list.relayout();
+    }
+    toast(`已迁移 ${data?.count ?? 0} 条会话到 ${data?.newCwd || clean}`);
+  } catch (err) {
+    if (main) main.disabled = false;
+    pkEl("pkSystem").disabled = false;
+    if (err?.status === 400) setPickerError(err?.message || "目标目录不存在或不是目录");
+    else if (err?.status === 409) setPickerError("会话正在使用：请先中止或切走再迁移");
+    else if (err?.status === 404) setPickerError("没有找到该目录下的会话（可能已被迁移或删除）");
+    else setPickerError(`迁移失败：${err?.message || err}`);
+    pickerFocusFooter();
+  }
+}
+
+/** 重定位入口（侧栏徽标 / 列内「重定位目录…」共用）：选目录 → 迁移 → 刷新 */
+async function requestRelocate({ oldCwd = null, sessionPath = null, col = null } = {}) {
+  const old = typeof oldCwd === "string" ? oldCwd.trim() : "";
+  const file = typeof sessionPath === "string" ? sessionPath.trim() : "";
+  if (!old && !file) {
+    showNotice("重定位失败：没有可迁移的会话", true);
+    return false;
+  }
+  return pickProjectDir(col ?? activeColumn(), { mode: "relocate", oldCwd: old || null, sessionPath: file || null });
 }
 
 async function pickViaSystemDialog() {
@@ -1561,7 +1721,8 @@ async function pickViaSystemDialog() {
     if (!res.ok) throw Object.assign(new Error(data?.error?.message || `HTTP ${res.status}`), { code: data?.error?.code || String(res.status) });
     if (data.cancelled) return; // 取消无打扰
     rememberDir(data.path);
-    await createInDir(data.path);
+    if (state.mode === "relocate") await relocateInto(data.path);
+    else await createInDir(data.path);
   } catch (err) {
     setPickerError(`系统窗口失败：${err.message}`);
   } finally {
@@ -4055,6 +4216,8 @@ const shell = {
   syncHeaderFromSession: (col, opts) => syncHeaderFromSession(col, opts),
   // A1：新会话前先选项目目录（弹层归外壳，POST 归列 → 只影响本列引擎）
   pickCwd: (col) => pickProjectDir(col),
+  // 目录缺失时的重定位入口（列内「重定位目录…」/ 侧栏徽标共用同一套弹层）
+  relocateCwd: (req) => requestRelocate(req),
   // v1.3.0 斜杠命令：命令数据一处取（每列面板共用），见 loadCommands()
   loadCommands,
   commandsCached: () => commandCache,

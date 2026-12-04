@@ -153,6 +153,51 @@ export class SessionMemoryStore {
     return true;
   }
 
+  /**
+   * 会话文件被迁移（项目目录改名/移动）→ 记忆里的路径/cwd 跟着换。
+   * 口径：`path === move.from` → 改成 `move.to`；`cwd === oldCwd` 或本记录路径被迁移 → 改成 `newCwd`。
+   * 命中任一条即标 dirty（去抖落盘）；返回更新条数。
+   * @param {Array<{from:string,to:string}>} moves
+   * @param {string|null} newCwd
+   * @param {string|null} [oldCwd] 失效目录（可选：只改 cwd、路径未迁移的记录也能同步）
+   */
+  relocatePaths(moves = [], newCwd = null, oldCwd = null) {
+    const win = process.platform === "win32";
+    const normPath = (value) => {
+      const raw = String(value ?? "");
+      return win ? raw.toLowerCase() : raw;
+    };
+    const map = new Map();
+    for (const move of Array.isArray(moves) ? moves : []) {
+      const from = typeof move?.from === "string" && move.from ? path.resolve(move.from) : "";
+      const to = typeof move?.to === "string" && move.to ? path.resolve(move.to) : "";
+      if (from && to) map.set(normPath(from), to);
+    }
+    const nextCwd = typeof newCwd === "string" && newCwd ? path.resolve(newCwd) : null;
+    const prevCwdKey = typeof oldCwd === "string" && oldCwd ? normPath(path.resolve(oldCwd)) : null;
+    if (!map.size && !nextCwd) return 0;
+
+    let changed = 0;
+    for (const [clientId, record] of this.records) {
+      const hit = map.get(normPath(record.path));
+      const cwdHit = Boolean(
+        nextCwd && record.cwd && (prevCwdKey ? normPath(record.cwd) === prevCwdKey : false),
+      );
+      if (!hit && !cwdHit) continue;
+      this.records.set(clientId, {
+        ...record,
+        path: hit ?? record.path,
+        cwd: nextCwd ?? record.cwd,
+      });
+      changed += 1;
+    }
+    if (changed) {
+      this.dirty = true;
+      this.scheduleFlush();
+    }
+    return changed;
+  }
+
   /** 超过上限 → 按 at 淘汰最旧（LRU） */
   _trim() {
     if (this.records.size <= this.max) return;

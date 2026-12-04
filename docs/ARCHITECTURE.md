@@ -1,7 +1,7 @@
 # ARCHITECTURE · 架构与代码地图
 
-> 适用范围：**pi-shell 1.4.1**（bridge + 原生 ESM 前端，运行于本机官方 pi 1.5.0）
-> 最后更新：2026-12-03（活跃度静默超时与迟到回执对账、正文消息时间戳、双列上限，§13.11）
+> 适用范围：**pi-shell 1.4.2**（bridge + 原生 ESM 前端，运行于本机官方 pi 1.5.0）
+> 最后更新：2026-12-04（项目目录改名 / 移动后的失效识别与一键重定位、切回窗口静默刷新、接管竞态，§13.13）
 > 维护者：开发 Agent（下一任）
 >
 > **维护约定**：每次小版本发版（`x.Y.0`）必须更新本文的版本号与新增机制小节（见 `docs/RUNBOOK.md` §3）。
@@ -16,7 +16,7 @@
 | 层 | 是什么 | 关键文件 | 不变量 |
 |---|---|---|---|
 | 浏览器 | 一套原生 ESM 网页，零构建、零远程资源 | `web/index.html`、`web/src/*.js` | 每列一个 `clientId = <tab>#cN`，一列 = 一个会话 = 一份 SSE |
-| 桥 | Node ESM，零第三方依赖，只绑回环（可选 Tailscale 双栈） | `bridge/src/*.mjs` | 不改会话文件；只读 git；日志不记正文 |
+| 桥 | Node ESM，零第三方依赖，只绑回环（可选 Tailscale 双栈） | `bridge/src/*.mjs` | 不改会话文件（**唯一显式例外**：用户主动「重定位」，仅改第 1 行头里的 `cwd`，正文逐字节不动，§13.13）；只读 git；日志不记正文 |
 | 引擎池 | 一到多个 `pi --mode rpc` 子进程，按列归属 | `bridge/src/engines.mjs` | 上限 4、**60s 空闲回收（流式中 pin，2h 兜底）**、同会话不得双开（无人看管的孤儿引擎可接管） |
 | 引擎 | 官方 pi 1.5.0，用同一份 `~/.pi/agent` | `bridge/src/rpc.mjs` | JSONL over stdio，stdout 只放协议数据 |
 
@@ -199,7 +199,7 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 
 | 模块 | 职责 | 关键导出 / 入口 |
 |---|---|---|
-| `index.mjs` | HTTP 路由、静态、SSE 广播与尾巴回放、会话打开两段式编排（含孤儿接管）、会话视图、新会话选目录、引擎重启、本轮改动接线、绑定启动、日志、**面板上下文路由（`resolvePanelContext(req)` 按 `X-Pi-Shell-Client` 定位活动列）**、**自定义标题端点**、**超时窗口 env 单入口解析 + 迟到回执对账广播** | `main()`、`broadcast(engine, payload)`、`resolvePanelContext()`、`resolveOpEngine()`、`handleEngineRestart()`、`handleSessionView()`、`handleNewSession()`、`handleSessionTitle()`、`handleFsDirs()`、`handleFsPickDir()`、`restartEngineForCwd()`、`adoptOrphanEngine()`、`resetSseTail()`、`onLateResponse()` |
+| `index.mjs` | HTTP 路由、静态、SSE 广播与尾巴回放、会话打开两段式编排（含孤儿接管）、会话视图、新会话选目录、引擎重启、本轮改动接线、绑定启动、日志、**面板上下文路由（`resolvePanelContext(req)` 按 `X-Pi-Shell-Client` 定位活动列）**、**自定义标题端点**、**超时窗口 env 单入口解析 + 迟到回执对账广播**、**会话重定位端点（`POST /api/sessions/relocate`）** | `main()`、`broadcast(engine, payload)`、`resolvePanelContext()`、`resolveOpEngine()`、`handleEngineRestart()`、`handleSessionView()`、`handleNewSession()`、`handleSessionTitle()`、`handleSessionsRelocate()`、`activeSessionFiles()`、`moveSidecarKeys()`、`handleFsDirs()`、`handleFsPickDir()`、`restartEngineForCwd()`、`adoptOrphanEngine()`、`resetSseTail()`、`onLateResponse()` |
 | `titles.mjs` | **会话自定义标题 sidecar**（1.4.0）：`<agentDir>/sessions-titles.json` 原子写、损坏降级空表、空串=删除记录（恢复默认摘要）、120 字上限 | `TITLES_FILE_NAME`、`TITLE_MAX_CHARS`、`readTitles()` / `setTitle()` / `deleteTitle()`（键口径与 `origins.mjs` / `sessions.mjs` 的 sidecar 一致） |
 | `dir-browser.mjs` | **双轨目录选择**（1.4.0）：内置浏览器只列子目录 + 盘符 / 主目录快捷位；原生文件夹弹窗仅 loopback、Windows、并发 409、120s 硬超时 | `listDirs()` / `pickNativeDir()`、`NATIVE_PICK_TIMEOUT_MS=120000`、`HIDDEN_DIR_NAMES`、`pickNativeDirImpl`（单测注入，绝不弹真窗） |
 | `log.mjs` | 日志按大小轮转：写前检查、启动整理其它日志、手动脚本共用同一套实现 | `rotateIfNeeded()` / `rotateIfNeededAsync()` / `appendWithRotation()` / `resolveLogLimits()` / `DEFAULT_ROTATE_FILES` |
@@ -210,12 +210,13 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 | `session-view.mjs` | 会话视图纯解析（B1）：`cwd/sessionFile/model/thinkingLevel/mcp` + 按 client 选引擎 | `buildSessionView()` / `normalizeModel()` / `pickSessionEngine()` / `pickReadEngine()` |
 | `project-dir.mjs` | 新会话目录校验与归一（A1） | `normalizeProjectDir()` / `resolveProjectDir()` / `sameProjectDir()` |
 | `mcp-config.mjs` | MCP 按需配置 + shim 构建 | `loadShellMcpConfig()` / `validateShellMcpConfig()` / `writeShellMcpConfig()` / `resolveMcpServers()` / `createMcpShim()` / `listAvailableServers()` |
-| `origins.mjs` | 会话来源分类 + 工具窗口 + 元数据文件 | `classifyOrigin()` / `ToolWindowTracker` / `OriginStore` |
-| `session-memory.mjs` | 「每个 client 最后打开的会话」持久化元数据文件（原子写 / 去抖 / LRU） | `SessionMemoryStore`（`loadSync/get/set/delete/flush/flushSync`）、`resolveLastSessionsFile()`、`SESSION_MEMORY_MAX=64` |
-| `sessions.mjs` | 会话扫描与摘要（只读）、读文件先渲染 | `SessionIndex`、`messageText()` |
+| `origins.mjs` | 会话来源分类 + 工具窗口 + 元数据文件 | `classifyOrigin()` / `ToolWindowTracker` / `OriginStore`（含 `delete()`，重定位后作废旧键） |
+| `session-memory.mjs` | 「每个 client 最后打开的会话」持久化元数据文件（原子写 / 去抖 / LRU）；重定位后按 `from → to` + 旧 cwd 对齐 | `SessionMemoryStore`（`loadSync/get/set/delete/flush/flushSync/relocatePaths`）、`resolveLastSessionsFile()`、`SESSION_MEMORY_MAX=64` |
+| `sessions.mjs` | 会话扫描与摘要（只读）、读文件先渲染；**分组 / 会话 `cwdMissing` 标记**（并行 `stat`、同一 cwd 每次加载只查一次） | `SessionIndex`（`list()` → `_markCwdMissing()`）、`messageText()` |
 | `turn-changes.mjs` | 本轮快照与 diff | `TurnChanges`、`TURN_LIMITS`、`isWriteTool()` |
 | `models-config.mjs` | 只列已配置模型（`auth.json` / `credentials.env`） | `getModelsConfig()` / `invalidateModelsConfig()` / `annotateModels()` |
 | `session-delete.mjs` | 真删除（先移到 `backups/deleted-sessions/<ts>/`） | `deleteSession()` |
+| `session-relocate.mjs` | **目录改名 / 移动后的会话迁移**（1.4.2）：编码目录名与 pi 同规则、整批校验（越界 / 在用 / 会话头非法全拒）、原字节备份 → 原子写 → 写完才删源；**只改第 1 行头里的 `cwd`** | `encodeSessionDirName()` / `relocateSessions({oldCwd,files,newCwd,roots,backupRoot,activeFiles})`、`backupStamp`（复用 `session-delete.mjs`）、`isInside` |
 | `files.mjs` | 工作区只读文件 | `listDir()` / `readFileSafe()` |
 | `git.mjs` | 只读 git（status / diff --stat / diff） | `gitStatus()` / `gitDiff()` |
 | `bind.mjs` | 绑定地址解析与横幅 | `resolveBind()` / `bindHosts()` / `bindBannerLines()` |
@@ -225,10 +226,10 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 | 模块 | 职责 | 关键入口 |
 |---|---|---|
 | `index.html` | 结构：顶栏（含 `⋯` 菜单）、侧栏、`#columns`、Composer、设置/MCP/面板/模态/遮罩 | `#column-1`、`#overflow-menu`、`#mcp-panel`、`#panel` |
-| `src/main.js` | 外壳：建/关列（**上限 2 列：单列 / 双列**）、活动列、顶栏跟随、命令面板、设置、MCP 面板、重启桥、健康轮询（2s，兼作布局自愈时钟）、会话列表编排、全局快捷键；**1.4.0 新增**：会话重命名（铅笔 / 双击 / `F2`）、双轨目录选择弹窗、面板请求统一出口（显式带 `X-Pi-Shell-Client`）、树三档切换条、单槽文件预览（列表 / 预览独立滚动 + `×` + `Esc` 分层）、移动端底部抽屉 | `setColumnCount()`、`claimEngineFor()`、`pollHealth()`、`restartBridge()`、`openMcpPanel()`、`treeModeTabs()`、`panelFetch()` |
+| `src/main.js` | 外壳：建/关列（**上限 2 列：单列 / 双列**）、活动列、顶栏跟随、命令面板、设置、MCP 面板、重启桥、健康轮询（2s，兼作布局自愈时钟）、会话列表编排、全局快捷键；**1.4.0 新增**：会话重命名（铅笔 / 双击 / `F2`）、双轨目录选择弹窗、面板请求统一出口（显式带 `X-Pi-Shell-Client`）、树三档切换条、单槽文件预览（列表 / 预览独立滚动 + `×` + `Esc` 分层）、移动端底部抽屉；**1.4.2**：目录选择器 `relocate` 模式（自动定位最近现存祖先）、重定位确认（迁后换路径立刻重开接管 + 展开新分组）、`visibilitychange` / `focus` 节流静默刷新 | `setColumnCount()`、`claimEngineFor()`、`pollHealth()`、`restartBridge()`、`openMcpPanel()`、`treeModeTabs()`、`panelFetch()`、`autoRefreshSessions()`、`requestRelocate()`、`relocateInto()`、`AUTO_REFRESH_MIN_MS=5000` |
 | `src/icons.js` | **统一线性内联 SVG 图标体系**（1.4.0 起，1.4.1 新增单列图标）：39 枚图标，零外部资源，静态 `data-icon` 占位替换为内联 SVG | `ICON_NAMES`、`xIcon(name, opts)`、`hydrateIcons(root)` |
-| `src/column.js` | 一列的全部状态与请求（会话流 / Composer / 滚动 / SSE / 打开会话 / 本轮改动 / 列头）；斜杠候选面板（行内锚定、选中只插入不发送）与计划渲染（`PLAN_READY` 标记 → 计划卡片、原地升版、计划模式条）；**直播态消息头时间位**（与历史态同源）与 `rpc_reconciled` 处理（撤掉过期超时提示） | `createColumn({key, clientId})`、`connect()`、`postJson()`、`openCommandPanel()`、`mountPlanCard()`、`splitPlanMarker()`、`syncPlanMode()` |
-| `src/list.js` | 会话列表：cwd 分组 + AGENT 独立板块 + 虚拟化（>200 项）+ 内存过滤 | 折叠键 `AGENT_SECTION` |
+| `src/column.js` | 一列的全部状态与请求（会话流 / Composer / 滚动 / SSE / 打开会话 / 本轮改动 / 列头）；斜杠候选面板（行内锚定、选中只插入不发送）与计划渲染（`PLAN_READY` 标记 → 计划卡片、原地升版、计划模式条）；**直播态消息头时间位**（与历史态同源）与 `rpc_reconciled` 处理（撤掉过期超时提示）；**1.4.2**：`session_attach_failed` 归属判定同时看 `c.sessionPath` 与首次 open 期间的 `attachSessionRef.path`（接管帧先于 HTTP 响应到达的竞态），目录失效时横幅改写为可操作文案 + 「重定位目录…」（`data-role=attach-relocate`） | `createColumn({key, clientId})`、`connect()`、`postJson()`、`openCommandPanel()`、`mountPlanCard()`、`splitPlanMarker()`、`syncPlanMode()` |
+| `src/list.js` | 会话列表：cwd 分组 + AGENT 独立板块 + 虚拟化（>200 项）+ 内存过滤；分组 `cwdMissing` → 「目录缺失」徽标 + 组内「重定位」按钮，`cwdMissing` 行状态写「目录缺失」（1.4.2） | 折叠键 `AGENT_SECTION`、`data-cwd-missing`、`data-role=group-relocate` |
 | `src/render.js` | 条目 → DOM：折叠、工具耗时（`durationMs` 优先）、嵌套（`parentToolCallId`）、图片、**正文消息头时间戳**（历史渲染，`HH:mm` / `MM-DD HH:mm` / 跨年全写；hover 到秒） | `renderEntries()`、`toolMeta`、`fmtClockTime()`、`fmtFullTime()` |
 | `src/markdown.js` | 最小 GFM 子集 → DOM（全 `textContent`/DOM API） | — |
 | `src/stream.js` | 实时事件 → 文本状态（增量 + `*_end` 覆盖）；消息条目带 `timestamp`（优先事件/消息自带，缺失用本地时钟），供直播态消息头渲染时间 | — |
@@ -293,6 +294,7 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 
 | 版本 | 主题 | 说明 |
 |---|---|---|
+| v1.4.2 | 目录改名 / 移动后可重定位 | 会话列表分组与会话新增 `cwdMissing`（并行存在性检测）；侧栏「目录缺失」徽标 + 组内「重定位」、只读失效横幅「重定位目录…」；新增 `POST /api/sessions/relocate` 与 `session-relocate.mjs`（整批校验 + 原字节备份 + 原子写 + sidecar / 记忆同步）；切回窗口静默刷新；接管竞态修复；`bridge` 单测 294/294 |
 | v1.4.1 | 长任务不再误超时 | 请求超时改为**活跃度静默超时**（30s 无任何 pi 活动才算，`PI_SHELL_REQUEST_TIMEOUT_MS` 可调，1h 绝对上限），交互式扩展弹窗暂停计时；超时请求的迟到回执进对账表并广播 `rpc_reconciled`；正文消息头新增本地时间戳（历史 + 直播同源）；分栏上限收到 2 列；`bridge` 单测 278/278 |
 | v1.4.0 | 现代工作台 | 会话自定义标题（sidecar 元数据）、新会话双轨目录选择（内置浏览器 + 本机原生窗口）、面板按列严格隔离、会话树三档、单槽可关闭文件预览、四层明度阶梯视觉与移动端重做；`bridge` 单测 268/268 |
 | v1.3.1 | 接管连发合并 | 同一引擎同一时刻只派发一次 `switch_session`，被顶替请求立即返回 `superseded`；`bridge` 单测 242/242 |
@@ -494,6 +496,59 @@ streaming 超过 MAX_PIN_MS（2h）→ 允许回收并记 warn engine_pin_expire
 - 回放补的是「未落盘的尾巴」；超过缓冲上限的极长输出只能看到 `truncated` 提示 + 已落盘部分。
 - 接管需要静默 ≥30s：关掉后**约 30 秒内**回来会仍拿 409（活跃标签的 409 语义不放宽）。
 - `adoptable` 不判断「旧页面是不是真的死了」：旧页 30s 后网络抖动回来会拿到 409（保持只读）。
+
+### 13.13 目录改名 / 移动后的会话识别与重定位（1.4.2）
+
+**一句话**：会话的「目录身份」写死在两处（文件所在的编码目录名 + 文件第 1 行头里的 `cwd`），项目文件夹改名后两者同时失效。1.4.2 把失效**标出来**（`cwdMissing`），并给用户一个**受控入口**把文件搬到新编码目录、把 `cwd` 改成新路径，其余字节一个不动。
+
+**为什么必须显式动作（不能“自动猜”）**
+
+- 文件路径 `<sessionsRoot>/--<编码 cwd>--/*.jsonl` 由 pi 的 `getDefaultSessionDirPath` 规则决定；头里的 `cwd` 是创建时快照。目录改名后二者同时指向不存在的路径，桥侧无法判断「这是改名」还是「目录被删了、用户在另一个位置重建了同名项目」——**自动搬会写坏真实会话**，因此只标记，不自动动。
+- 顺带修的可感知体验：`visibilitychange` / `focus` 时静默刷新列表，外部改名 / 新增会话切回窗口就能看到。
+
+**识别：`SessionIndex.list()` 的 `cwdMissing`**
+
+- `bridge/src/sessions.mjs` 的 `_markCwdMissing(groups)` 在 `list()` 返回前统一处理：收集分组 `cwd` 与会话 `cwd`（**只收绝对路径**，相对 / 空值无法判定一律 `false`），按平台规范化键（Windows 小写）去重后 `Promise.all` 并行 `stat`，同一 cwd 一次加载只查一次。
+- 输出：分组与每条会话都带 `cwdMissing: boolean`（目录不存在或不是目录 → `true`）。**分组与会话都标**是刻意的：AGENT 会话跨目录板块、扁平根（`--session-dir` 直落）也要各自准确。
+- 前端消费：`web/src/list.js` 分组 `cwdMissing` → 标题旁「目录缺失」徽标 + 组内「重定位」按钮（`data-role=group-relocate`）；行级 `cwdMissing` 且未 `attached` → 状态文字「目录缺失」（`data-cwd-missing="true"`）。
+
+**迁移：`bridge/src/session-relocate.mjs`**
+
+`relocateSessions({oldCwd, files, newCwd, roots, backupRoot, activeFiles, now})` 的顺序是硬约定：
+
+1. **入参**：`newCwd` 必填、`path.resolve` 后必须存在且是目录；与原目录相同 → 400。`files` 优先（逐条校验在根内），否则按 `oldCwd` 在 `roots` 里扫 `header.cwd === oldCwd` 的文件；找不到 → 404。
+2. **越界防护**：`isInside` + `realpath`（符号链接逃逸也拦）→ 403；非 `.jsonl` → 400。
+3. **占用保护**：任一目标在 `activeFiles` 里（引擎 `lastGetState.sessionFile`、streaming 中的 `sessionFile` / `extra.claim`）→ **整体 409，一个字节都不动**。
+4. **整批会话头校验**：每份文件第 1 行必须能解析为 `type === "session"`，否则整体中止（不建备份、不写任何目标）。同时预先算出目标路径与冲突后缀（同名已存在 → `-1` / `-2`，`taken` 集合连本次批次内部同名也去重，绝不覆盖）。
+5. **备份 → 原子写 → 删源**：原始字节逐份写到 `backups/relocated-sessions/<stamp>/<相对会话根路径>`（stamp 冲突自动 `-1`）；新内容 = `{...header, cwd: newCwd}` + 「从原始 `\n` 起的剩余字节」（**正文逐字节不变**）；先写 `.tmp-<pid>-<seq>` 再 `rename` 到位；写成功后才 `unlink` 源文件，并对源目录 `rmdir`（非空失败无所谓，只清空壳）。
+6. **扁平根特例**：`--session-dir` 直落的扁平文件不分目录，`flat` 计划**原地原子覆写**（文件名不变），不删不改路径，因此 `oldRelKey === newRelKey`。
+
+返回值：`{ oldCwd, newCwd, count, relocated: [{from, to, sessionId, oldRelKey, newRelKey, backup}] }`。
+
+**编码口径**：`encodeSessionDirName(cwd)` = `"--" + resolve(cwd)` 去前导分隔符、把 `/` `\` `:` 换成 `-` + `"--"`，与 pi 1.5.0 `getDefaultSessionDirPath` 完全一致（例：`C:\projects\demo` → `--C--projects-demo--`）。
+
+**端点与 sidecar 同步：`POST /api/sessions/relocate`**
+
+- body 两种形态：`{oldCwd, newCwd}`（整组）或 `{files: [...], newCwd}`（单条 / 若干条）；`roots` 固定 `[SCAN_DIR, AGENT_SESSIONS_DIR]`，`backupRoot` 为 `backups/relocated-sessions`，`activeFiles` 由 `activeSessionFiles()` 从引擎池实时收集。
+- 迁移成功后按 `relocated[].from → to` 做四件事（顺序固定）：`moveSidecarKeys()` 搬 `sessions-titles.json` / `sessions-origins.json` 的键（后者用新增的 `OriginStore.delete()` 作废旧键）；`lastSessionByClient.relocatePaths()` 同时按「文件路径命中」和「旧 cwd 命中」对齐 `pi-shell-last-sessions.json`；把打开失败留下的**只读占位** `engine.extra.claim` 跟着搬到新路径（不算占用）；`sessionIndex.invalidate()` + 三份 sidecar `flush()`。
+- 响应：`200 {ok:true, ...result}`；错误按 `err.status` 归一（400 / 403 / 404 / 409 / 502），并落 `sessions_relocated` / `sessions_relocate_failed` 日志（不记正文）。
+
+**前端：两处入口 + 静默刷新 + 接管竞态**
+
+- **入口**：侧栏组「重定位」→ `requestRelocate({oldCwd})`（整组）；列内横幅「重定位目录…」→ `requestRelocate({sessionPath})`（单条）。两者共用 `pickProjectDir(col, {mode:"relocate", oldCwd, sessionPath})`：标题「重定位项目目录」、提示原目录、确认按钮「迁移到此目录」，打开时 `probeDir` 取**原目录最近的现存祖先**（`/api/fs/dirs` 逐级向上），候选剔除失效目录。
+- **迁移后**：`relocateInto(cwd)` → `POST /api/sessions/relocate` → 记住最近目录 → 把正在看被迁文件的列换成新路径并 `openSession` 立即接管 → `list.load()` → 展开新分组 → toast「已迁移 N 条会话」。409 / 404 / 400 分别给「会话正在使用 / 没找到会话 / 目标目录不合法」的可读提示。
+- **静默刷新**：`autoRefreshSessions()`（`main.js`）挂在 `visibilitychange`（转可见）与 `window.focus` 上；节流口径是**两道 5s**（距上次加载 ≥5s、距上次自动刷新 ≥5s），加载中、行内重命名输入中不刷，且走 `list.load(undefined, {silent:true})`（不打断阅读、不闪空态）。
+- **接管竞态**：`session_attach_failed` 到达时，`column.js` 的归属判定同时看 `c.sessionPath` 与首次 open 期间的 `attachSessionRef.path`——接管帧**先于** HTTP 响应到达时 `c.sessionPath` 还没回填，只比它会把失败帧当别人的丢掉或错配；reason 命中「项目目录已移动或删除」时改写横幅为可操作文案并补一次静默列表刷新。
+
+**不变量与边界（照实写）**
+
+- **只改第 1 行头里的 `cwd`**：正文（第 2 行及后的所有字节，含尾部换行）逐字节保留；备份文件是**原始字节**。
+- **绝不覆盖**：目标同名自动后缀；备份目录 stamp 也自动后缀。
+- **绝不越界**：只动会话根内 `.jsonl`（`realpath` 校验）。
+- **在用一个都不动**：整批失败，不留半成品（校验 / 备份阶段失败时原文件未改动；写入阶段失败时原文件已备份且未删）。
+- 目录**被删除**而非改名时仍需人工选目标目录；工具不猜。
+- `backups/relocated-sessions/<stamp>/` **不自动清理**（回滚保险）。
+- 单测：`bridge/test/session-relocate.test.mjs`（编码口径 / `cwdMissing` 三种布局 / 400·403·404·409 / 备份与原子写 / 同名后缀 / `relocatePaths` / 端点级整组迁移与目标缺失）。
 
 ---
 

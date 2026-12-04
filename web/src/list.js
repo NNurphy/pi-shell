@@ -62,7 +62,7 @@ function fmtTime(iso) {
     : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function createSessionList({ root, onOpen, onDelete, onRename, fetchJson }) {
+export function createSessionList({ root, onOpen, onDelete, onRename, onRelocate, fetchJson }) {
   const warningsBar = el("div", "warnings");
   warningsBar.dataset.role = "warnings";
   warningsBar.hidden = true;
@@ -140,13 +140,35 @@ export function createSessionList({ root, onOpen, onDelete, onRename, fetchJson 
       node.appendChild(el("span", "group-count", String(row.group.sessions.length)));
     } else {
       node.appendChild(el("span", "group-cwd", row.group.cwd || row.group.dir));
-      node.appendChild(el("span", "group-count", String(row.group.sessions.length)));
     }
     if (row.group.flat) {
       const badge = el("span", "badge", "flat");
       badge.title = "--session-dir 扁平目录（按 header.cwd 分组）";
       node.appendChild(badge);
     }
+    // 项目目录改名/移动后 → 旧分组明确标「目录缺失」，并给一个行内重定位入口
+    if (row.group.cwdMissing === true) {
+      node.dataset.cwdMissing = "true";
+      node.classList.add("cwd-missing");
+      const badge = el("span", "badge cwd-missing-badge", "目录缺失");
+      badge.dataset.role = "cwd-missing-badge";
+      badge.title = `项目目录已移动或删除：${row.group.cwd || row.group.dir}（点「重定位」把这里的会话迁到改名后的目录）`;
+      node.appendChild(badge);
+      if (onRelocate) {
+        const relocate = el("button", "group-relocate", "重定位");
+        relocate.type = "button";
+        relocate.dataset.role = "group-relocate";
+        relocate.title = `重定位：${row.group.cwd || row.group.dir}`;
+        relocate.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation(); // 关键：不要顺带展开/收起分组
+          onRelocate(row.group);
+        });
+        node.appendChild(relocate);
+      }
+    }
+    // 计数永远是行尾那个数字（徽标/按钮插在它前面，不把计数挤到中间）
+    if (!row.group.agent) node.appendChild(el("span", "group-count", String(row.group.sessions.length)));
     node.addEventListener("click", () => {
       if (model.expanded.has(row.group.dir)) model.expanded.delete(row.group.dir);
       else model.expanded.add(row.group.dir);
@@ -314,7 +336,13 @@ export function createSessionList({ root, onOpen, onDelete, onRename, fetchJson 
     const time = el("span", "session-time", fmtTime(s.updatedAt));
     time.dataset.field = "updatedAt";
     metaRow.appendChild(time);
-    const phase = s.status === "attached" ? "本壳打开" : "未打开";
+    // 会话自己的 cwd 没了（AGENT 跨目录板块 / 扁平目录也能看到）—— 已附着的除外
+    const cwdMissing = s.cwdMissing === true && s.status !== "attached";
+    if (cwdMissing) {
+      node.dataset.cwdMissing = "true";
+      node.classList.add("cwd-missing");
+    }
+    const phase = s.status === "attached" ? "本壳打开" : cwdMissing ? "目录缺失" : "未打开";
     metaRow.appendChild(el("span", "sep", "·"));
     metaRow.appendChild(el("span", "session-phase", phase));
     main.appendChild(metaRow);
@@ -407,11 +435,22 @@ export function createSessionList({ root, onOpen, onDelete, onRename, fetchJson 
     return model.rows.filter((r) => r.kind === "session").length;
   }
 
-  async function load(nextQuery) {
+  /**
+   * 拉取会话列表。
+   * @param {string|undefined} nextQuery 搜索词（undefined = 保持现状）
+   * @param {{silent?:boolean}} [opts] silent = 后台静默刷新：不切 loading 占位、失败不拆列表、
+   *        行内重命名正在输入时直接跳过（不打断用户）
+   */
+  async function load(nextQuery, { silent = false } = {}) {
     if (nextQuery !== undefined) query = nextQuery;
-    model.loading = true;
-    model.error = null;
-    renderStates();
+    // 静默刷新只在「已有列表」时生效：首次加载/空列表仍走 loading，否则页面会一直空白
+    const quiet = silent === true && model.rows.length > 0;
+    if (quiet && root.querySelector(".s-title-input:not([hidden])")) return model; // 行内改名中：别刷
+    if (!quiet) {
+      model.loading = true;
+      model.error = null;
+      renderStates();
+    }
     try {
       const data = await fetchJson(`/api/sessions${query ? `?q=${encodeURIComponent(query)}` : ""}`);
       const parts = partitionGroups(data.groups ?? []);
@@ -429,6 +468,7 @@ export function createSessionList({ root, onOpen, onDelete, onRename, fetchJson 
       renderWindow();
     } catch (err) {
       model.loading = false;
+      if (quiet) return model; // 后台刷新失败：保留当前列表（用户没操作，不该突然变空白）
       model.error = err?.message || String(err);
       model.rows = [];
       model.totalHeight = 0;

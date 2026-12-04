@@ -15,6 +15,7 @@ import { PiRpc, resolvePiInstall, REQUEST_TIMEOUT_MS } from "./rpc.mjs";
 import { DEFAULT_MAX_LINE_BYTES, parseMaxLineBytes } from "./framing.mjs";
 import { SessionIndex, readSessionEntries } from "./sessions.mjs";
 import { deleteSessionFile, isInside } from "./session-delete.mjs";
+import { relocateSessions } from "./session-relocate.mjs";
 import { OriginStore, ToolWindowTracker, classifyOrigin, ORIGINS_FILE_NAME } from "./origins.mjs";
 import { TitleStore, TITLES_FILE_NAME, TITLE_MAX_CHARS, sessionKeyFor } from "./titles.mjs";
 import {
@@ -62,6 +63,8 @@ const WEB_ROOT = path.resolve(PROJECT_ROOT, "web");
 const LOG_DIR = path.resolve(process.env.PI_SHELL_LOG_DIR || path.join(PROJECT_ROOT, "logs"));
 // B-12：删除的会话先移到仓库内 backups/deleted-sessions/（可撤销），不直接 unlink
 const DELETED_BACKUP_ROOT = path.resolve(PROJECT_ROOT, "backups", "deleted-sessions");
+// 目录改名/移动后迁移会话 → 原始字节备份到 backups/relocated-sessions/<stamp>/<相对路径>
+const RELOCATED_BACKUP_ROOT = path.resolve(PROJECT_ROOT, "backups", "relocated-sessions");
 const LOG_FILE = process.env.PI_SHELL_LOG_FILE ? path.resolve(process.env.PI_SHELL_LOG_FILE) : path.join(LOG_DIR, "bridge.log");
 // N2：默认 5MB × 保留 5 份；PI_SHELL_LOG_MAX_MB / PI_SHELL_LOG_KEEP 覆盖（非法值回落默认）
 const LOG_LIMITS = resolveLogLimits(process.env);
@@ -2693,6 +2696,108 @@ async function handleSessionDelete(req, res) {
   }
 }
 
+// ---------- POST /api/sessions/relocate（项目目录改名/移动 → 迁移会话）----------
+
+/** 引擎正在「真用着」的会话文件（streaming 中 / 已附着）——这类文件不许迁移 */
+function activeSessionFiles() {
+  const out = [];
+  for (const engine of pool.list()) {
+    const stateFile = engine.rpc?.lastGetState?.sessionFile;
+    if (typeof stateFile === "string" && stateFile) out.push(stateFile);
+    if (engine.state === "streaming") {
+      if (typeof engine.sessionFile === "string" && engine.sessionFile) out.push(engine.sessionFile);
+      if (typeof engine.extra?.claim === "string" && engine.extra.claim) out.push(engine.extra.claim);
+    }
+  }
+  return [...new Set(out.map((file) => path.resolve(file)))];
+}
+
+/** 磁盘上的会话文件搬了家 → sidecar 键同步搬家（标题 / 来源各一份） */
+function moveSidecarKeys(titleMoves, originMoves) {
+  for (const [oldKey, newKey] of titleMoves) {
+    const title = titleStore.get(oldKey);
+    if (title == null || oldKey === newKey) continue;
+    titleStore.delete(oldKey);
+    try {
+      titleStore.set(newKey, title);
+    } catch (err) {
+      log("warn", "session_title_relocate_failed", { from: oldKey, to: newKey, reason: err?.message });
+    }
+  }
+  for (const [oldKey, newKey] of originMoves) {
+    const record = originStore.get(oldKey);
+    if (!record || oldKey === newKey) continue;
+    originStore.delete(oldKey);
+    originStore.set(newKey, { origin: record.origin, reason: record.reason }, new Date(record.classifiedAt));
+  }
+}
+
+/**
+ * 目录改名/移动后的会话迁移：
+ * body `{ oldCwd, newCwd }`（整组：扫 header.cwd 等于 oldCwd 的会话）或 `{ files: [...], newCwd }`。
+ * 迁移成功后同步 title / origin / last-session 记忆与只读占用（engine.extra.claim）。
+ */
+async function handleSessionsRelocate(req, res) {
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (err) {
+    return sendError(res, HTTP_STATUS[err?.code] || 400, err?.code || "BAD_REQUEST", err?.message || "请求体不合法");
+  }
+  try {
+    const result = await relocateSessions({
+      oldCwd: typeof body?.oldCwd === "string" ? body.oldCwd : null,
+      files: Array.isArray(body?.files) ? body.files : [],
+      newCwd: typeof body?.newCwd === "string" ? body.newCwd : "",
+      roots: [SCAN_DIR, AGENT_SESSIONS_DIR].filter(Boolean),
+      backupRoot: RELOCATED_BACKUP_ROOT,
+      activeFiles: activeSessionFiles(),
+    });
+
+    // sidecar + 记忆 + 只读占用：全部按 relocated[].from → to 对齐
+    const titleMoves = new Map();
+    const originMoves = new Map();
+    let claims = 0;
+    for (const moved of result.relocated) {
+      const fromKey = titleKeyOf(moved.from);
+      const toKey = titleKeyOf(moved.to);
+      titleMoves.set(fromKey, toKey);
+      originMoves.set(fromKey, toKey);
+      for (const engine of pool.list()) {
+        if (typeof engine.extra?.claim === "string" && samePath(engine.extra.claim, moved.from)) {
+          engine.extra.claim = moved.to; // 只是打开失败留下的只读占位：跟着搬家，不算占用
+          claims += 1;
+        }
+      }
+    }
+    moveSidecarKeys(titleMoves, originMoves);
+    const movedMemory = lastSessionByClient.relocatePaths(result.relocated, result.newCwd, result.oldCwd);
+    await titleStore.flush();
+    await originStore.flush();
+    await lastSessionByClient.flush();
+    sessionIndex.invalidate();
+
+    log("info", "sessions_relocated", {
+      oldCwd: result.oldCwd,
+      newCwd: result.newCwd,
+      count: result.count,
+      claims,
+      memory: movedMemory,
+      backup: RELOCATED_BACKUP_ROOT,
+    });
+    sendJson(res, 200, { ok: true, ...result });
+  } catch (err) {
+    const code = HTTP_STATUS[err?.code] ? err.code : "PI_ERROR";
+    log("warn", "sessions_relocate_failed", {
+      oldCwd: typeof body?.oldCwd === "string" ? body.oldCwd : null,
+      newCwd: typeof body?.newCwd === "string" ? body.newCwd : null,
+      code,
+      reason: err?.message,
+    });
+    sendError(res, HTTP_STATUS[code], code, err?.message || "迁移失败");
+  }
+}
+
 // ---------- /api/session/new（M1 · 03 §5 / A1 · T1）----------
 
 /**
@@ -3423,6 +3528,15 @@ const handleRequest = async (req, res) => {
         return;
       }
       await handleSessionTitle(req, res);
+      return;
+    }
+
+    if (pathname === "/api/sessions/relocate") {
+      if (method !== "POST") {
+        sendError(res, 405, "BAD_REQUEST", "method not allowed");
+        return;
+      }
+      await handleSessionsRelocate(req, res);
       return;
     }
 

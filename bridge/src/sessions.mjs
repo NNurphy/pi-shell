@@ -212,15 +212,56 @@ export class SessionIndex {
     // 缓存清理：只保留本次扫描到的文件
     for (const key of this.cache.keys()) if (!seen.has(key)) this.cache.delete(key);
 
+    // cwd 磁盘存在性（项目目录改名/移动后，旧分组必须能被识别为失效）
+    const marked = await this._markCwdMissing(groups);
+
     const filtered = q
-      ? groups
+      ? marked
           .map((g) => ({ ...g, ...groupOrigin(g.sessions.filter((s) => matches(s, q))), sessions: g.sessions.filter((s) => matches(s, q)) }))
           .filter((g) => g.sessions.length > 0)
-      : groups;
+      : marked;
 
     const stats = { dirs: groups.length, files, cacheHits, scanMs: Date.now() - startedAt };
     this.log("info", "sessions_listed", { dirs: stats.dirs, files, cacheHits, scanMs: stats.scanMs, q: q || null });
     return { groups: filtered, warnings, stats };
+  }
+
+  /**
+   * 给每个分组/会话标 `cwdMissing`（目录不存在或不是目录 → true）。
+   * 只对**绝对路径** cwd 判（相对/空值无法判定，一律 false）；单次 list() 内按平台规范化键缓存，
+   * 同一 cwd 只 stat 一次（并行）。分组与会话都标：`AGENT 会话` 跨目录板块、扁平目录也要准确。
+   */
+  async _markCwdMissing(groups) {
+    const cwdKey = (v) => (process.platform === "win32" ? String(v || "").toLowerCase() : String(v || ""));
+    const pending = new Map(); // 规范化键 → 原始 cwd（只收绝对路径）
+    const add = (value) => {
+      if (typeof value !== "string" || !value || !path.isAbsolute(value)) return;
+      const key = cwdKey(value);
+      if (!pending.has(key)) pending.set(key, value);
+    };
+    for (const group of groups) {
+      add(group.cwd);
+      for (const session of group.sessions ?? []) add(session.cwd);
+    }
+
+    const missing = new Map();
+    await Promise.all(
+      [...pending.entries()].map(async ([key, value]) => {
+        let gone = true;
+        try {
+          gone = !(await fsp.stat(value)).isDirectory();
+        } catch {
+          gone = true;
+        }
+        missing.set(key, gone);
+      }),
+    );
+
+    return groups.map((group) => ({
+      ...group,
+      cwdMissing: missing.get(cwdKey(group.cwd)) === true,
+      sessions: (group.sessions ?? []).map((session) => ({ ...session, cwdMissing: missing.get(cwdKey(session.cwd)) === true })),
+    }));
   }
 
   /**
