@@ -1685,7 +1685,7 @@ function parentDir(dir) {
 
 /**
  * 重定位模式：自动向上找「最近的现存祖先目录」，直接把内置浏览器打开到那里
- * （例：C:\PythonProject\stock-quant-fen-v3.0.3 → 打开 C:\PythonProject，改名后的目录就在列表里）。
+ * （例：C:\Projects\my-project-v3.0.3 → 打开 C:\Projects，改名后的目录就在列表里）。
  * 逐级调 /api/fs/dirs?path=...，第一个能打开的目录即为落点；系统文件夹窗口按钮照旧可用。
  */
 async function pickerLocateAncestor(state, fromDir) {

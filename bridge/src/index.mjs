@@ -120,12 +120,12 @@ const HOSTS = bindHosts(BIND);
 const PORT_RAW = process.env.PI_SHELL_PORT ?? "7788";
 const PORT = Number.parseInt(PORT_RAW, 10);
 
-// 03 §3：工作区默认 C:\Users\fxw，取 PI_SHELL_CWD 的解析值（不是 process.cwd()）
+// 03 §3：工作区默认取用户主目录，以 PI_SHELL_CWD 的解析值为准（不是 process.cwd()）
 // 第三批：工作区从「桥级全局变量」变成「引擎级状态」——每个标签页可以各自切工作区。
 const INITIAL_CWD = path.resolve(process.env.PI_SHELL_CWD || os.homedir());
 // 并行上限（PI_SHELL_MAX_ENGINES，默认 4）；超限 → 503 PI_NOT_READY
 const MAX_ENGINES = resolveMaxEngines(process.env.PI_SHELL_MAX_ENGINES);
-// 空闲回收策略（#80，2026-12-12 Murphy）：默认 never —— 不再自动回收，关哪个引擎由用户
+// 空闲回收策略（#80）：默认 never —— 不再自动回收，关哪个引擎由用户
 // 在「资源」面板自己决定。显式 PI_SHELL_IDLE_MS=<ms> 才恢复旧的定时回收（timed，仅供测试/低配机器）；
 // 既有证据脚本都显式传 PI_SHELL_IDLE_MS，语义不变。
 const { idlePolicy: IDLE_POLICY, idleMs: IDLE_MS_OPT_IN } = resolveIdlePolicy(process.env.PI_SHELL_IDLE_MS);
@@ -573,7 +573,7 @@ const lastSessionByClient = new SessionMemoryStore({ filePath: LAST_SESSIONS_FIL
 // 事故：在某个项目里勾好的 MCP 名单只是一次性重启参数 —— 新会话 / 刷新页面（新 clientId）/
 // 引擎被空闲回收后重建 / 桥重启后首次认领，名单又回到 default 或 cwd 规则，用户每列重勾一遍。
 // 口径与 lastSessionByClient 一致（原子写 / 去抖 / LRU / 启动同步加载）。
-// 决策 A（Murphy 2026-12-08）：资源面板的「关 MCP」只为省内存，**不写记忆**。
+// 决策 A（2026-12-08）：资源面板的「关 MCP」只为省内存，**不写记忆**。
 // 隔离口径：PI_SHELL_MCP_PROJECTS_FILE 显式指定 > PI_SHELL_SESSIONS_DIR 旁 > <agentDir>/pi-shell-mcp-projects.json。
 const MCP_PROJECTS_PATH = resolveMcpProjectsFile({ agentDir: AGENT_DIR, sessionsDir: SESSIONS_DIR });
 const mcpProjects = new McpProjectStore({ filePath: MCP_PROJECTS_PATH, max: MCP_PROJECTS_MAX, log }).loadSync();
@@ -1422,7 +1422,7 @@ async function handleSessions(req, res, clientId) {
     q = "";
   }
   try {
-    // attached 只认「调用方自己引擎」的当前会话（get_state.sessionId）；其余 unknown（Murphy 定值）
+    // attached 只认「调用方自己引擎」的当前会话（get_state.sessionId）；其余 unknown（约定值）
     const caller = clientId ? pool.find(clientId) : null;
     const single = pool.list().length === 1 ? pool.list()[0] : null;
     const currentSessionId = (caller ?? single)?.sessionId ?? null;
@@ -2690,7 +2690,7 @@ function applySessionCwd(engine, cwd, sessionFile) {
  * 接管/重连的 leafId：直读会话文件（与「只读浏览」同一个解析器 readSessionEntries）。
  *
  * 为什么（PLAN §2 #45）：`get_entries` 的 RPC 响应是「一行装下全部 entries」，受 JSONL 单行上限
- * 约束（framing.mjs：默认 32MiB，PI_SHELL_MAX_LINE_BYTES 可调小到 1MiB）。大会话（boss-assist 8.7MiB、
+ * 约束（framing.mjs：默认 32MiB，PI_SHELL_MAX_LINE_BYTES 可调小到 1MiB）。大会话（约 8.7MiB、
  * 87% 是 base64 图片，且会继续涨）超限就被整行丢弃 → 桥等 30s 后判 TIMEOUT → 接管失败；而
  * 「只读浏览」因为本来就直读文件，始终能看 —— 这正是「内容能看、接管失败」的根因。
  * 把接管落到同一条直读路径上，接管就与会话体积解耦；`get_entries` 只留给增量（?since=）/重放。

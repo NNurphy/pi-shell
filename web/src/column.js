@@ -789,7 +789,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         if (item.kind === "user") decorateUserActions(node, { text: item.text || "", entryId: null, attachments: 0 });
       }
       // 兜底不变量（回合没重载成功也成立）：同一轮里思考行永远排在正文行之前。
-      // 直播态思考**保持展开**（Murphy 坐在电脑前要看思考过程），折叠只在回合落定后由 entries 承担。
+      // 直播态思考**保持展开**（用户在看思考过程），折叠只在回合落定后由 entries 承担。
       if (item.kind === "thinking") ensureThinkingBeforeTurnText(node, item);
       const durEl = bound
         ? node.firstChild?.querySelector?.('[data-role="tool-duration"]')
@@ -1638,7 +1638,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   // ==================== #71/#86 传输层看门狗 ====================
   //
-  // #86（2026-12-12 Murphy 定）：**引擎死活只由桥判定，前端顶多做翻译，绝不自己加判断**。
+  // #86（2026-12-12）：**引擎死活只由桥判定，前端顶多做翻译，绝不自己加判断**。
   // 本列只做一件事：判断「这条 SSE 该不该重连」（传输层），文案全部转述桥的事实。
   // 事实从哪来：页面本来就有 2s /api/health 轮询（响应每列一行，含 state / lastActivityAt /
   // silentMs / pending）→ 零新增请求、零新增周期操作；「引擎卡住/已恢复/恢复失败」由桥在探活
@@ -2480,7 +2480,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       return;
     }
     if (method === "setStatus") {
-      // #69：按 statusKey 多灯并存（ARCHON 的 "archon" 与 HELIOS 的 "murphy" 不再互相顶掉）。
+      // #69：按 statusKey 多灯并存（不同扩展各自一个 statusKey，不再互相顶掉）。
       // 协议（pi 1.9.1 docs/rpc-extension-ui.md）：statusText 省略/undefined = 清除该 key。
       // 只接受字符串：非字符串当「没有文本」处理，不做 String() 强转（避免把对象/数字当灯显示）。
       const key = typeof req.statusKey === "string" && req.statusKey ? req.statusKey : "default";
