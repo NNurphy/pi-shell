@@ -1,0 +1,15 @@
+# Runtime logs
+logs/
+
+# Node (this project has zero third-party dependencies; just guard against stray installs)
+node_modules/
+package-lock.json
+
+# Temporary / backup files
+*.bak
+*.bak.*
+.bak-*
+*.tmp
+backups/
+.DS_Store
+Thumbs.db

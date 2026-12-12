@@ -1,0 +1,13 @@
+{
+  "name": "pi-shell-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "pi-shell bridge：本机 pi 1.9.1 的浏览器外壳（HTTP/SSE → pi RPC）",
+  "main": "src/index.mjs",
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "dependencies": {}
+}

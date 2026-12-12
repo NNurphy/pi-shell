@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>pi-shell</title>
+    <!-- B8.1：favicon（内联 SVG 文件，零远程资源）；没有再请求 /favicon.ico → 桥日志无 404 -->
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <!-- B8：token 单一来源（零远程资源：只引本地 css，无字体/CDN） -->
+    <link rel="stylesheet" href="/src/tokens.css" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <!-- 顶栏（48px，两段式 · v1.7 §3.5）：
+         ① 品牌槽 brand-slot（宽 = var(--sidebar-w)、底 = --surface + 顶部氛围渐变、右边框对齐侧栏分割线）
+         ② 工作区工具段：工作区胶囊（文件夹图标 + 项目名 + 按需状态点）| 新会话 / 模型 / 思考 / 分栏 / Changes / ⋯
+         品牌字标只出现 1 次（品牌槽），工作区胶囊不再拼 pi-shell | pi-shell。
+         ⚠ 顶栏可见入口数（ui-b8-shots E8）只统计 header.bar 的直接子按钮/select/state，
+           所以抽屉开关与品牌按钮都包在 span 里，工作区胶囊是 span 而不是按钮。 -->
+    <header class="bar">
+      <div class="brand-slot">
+        <!-- 移动端抽屉开关（≤768px 显示；桌面 display:none，不占位）。44×44 命中区。 -->
+        <span class="toggle-wrap">
+          <button
+            id="toggle-sidebar"
+            class="toggle-sidebar"
+            type="button"
+            aria-label="会话列表"
+            aria-controls="sidebar-body"
+            aria-expanded="false"
+            title="会话列表"
+          >
+            <span class="ico" data-icon="menu"></span>
+          </button>
+        </span>
+        <!-- 产品标：π 徽标容器（--grad-brand 高光底）+ 字标，点击回新会话 -->
+        <span class="brand-wrap">
+          <button id="brand-home" class="brand-btn" type="button" title="pi-shell · 点击新建会话">
+            <span class="brand-mark-box" aria-hidden="true"><span class="ico" data-icon="logo" data-icon-size="20"></span></span>
+            <span class="brand">pi-shell</span>
+          </button>
+        </span>
+      </div>
+
+      <!-- 移动端标题块（≤768px 唯一占位的「字」；桌面 display:none）：会话标题 + 项目 · 模型 -->
+      <div id="mb-head" class="mb-head" aria-hidden="false">
+        <span id="mb-title" class="mb-title">新会话</span>
+        <span id="mb-sub" class="mb-sub mono">pi-shell</span>
+      </div>
+
+      <!-- 工作区胶囊：folder + 项目名（#ws-path，标题 = 完整路径）+ 分支/次级信息 + 按需状态点 -->
+      <span class="ws-pill" title="当前工作区">
+        <span class="ico ws-ico" data-icon="folder"></span>
+        <span id="ws-path" class="ws-name">—</span>
+        <span id="ws-sub" class="ws-sub mono" hidden></span>
+        <span id="state-dot" class="state-dot" aria-hidden="true"></span>
+      </span>
+
+      <!-- 引擎状态：空闲态只有 6px 绿点（#state 文本视觉隐藏，仅给读屏/证据脚本），
+           非空闲态才浮现语义胶囊（运行中 / 启动中 / 异常 / 已断开）。 -->
+      <span id="state" class="state" data-state="not_started" title="引擎状态">not_started</span>
+      <span id="engines" class="engines" title="已认领的 pi 引擎" hidden></span>
+
+      <span class="grow"></span>
+
+      <button id="new-session" type="button" class="qbtn" title="新建会话（发消息后才落盘）">新会话</button>
+      <select id="model-select" class="pick" title="模型（只列已配置；GET /api/models）"></select>
+      <button id="reload-models" class="iconbtn" type="button" aria-label="重新检测模型" title="重新检测已配置的模型">
+        <span class="ico" data-icon="refresh"></span>
+      </button>
+      <select id="thinking-select" class="pick pick-narrow" title="思考级别（GET /api/thinking-levels）"></select>
+
+      <span id="ext-status" class="ext-status" hidden></span>
+      <!-- #65：引擎没就绪时 /api/models 仍给「上次模型表」——这一行轻提示说明它可能是旧的 -->
+      <span id="models-hint" class="models-hint" hidden></span>
+
+      <!-- 分栏：单列 / 双列（包在 span 里，不进顶栏入口计数）。
+           #56：三列已取消（上限 2 列）；两枚按钮图标必须互不相同（单栏矩形 / 双栏两格）。
+           Q4：每列 = 一个引擎（clientId = base#cN）+ 一个会话；多列同时 streaming。 -->
+      <span class="split-wrap" id="split-control" role="group" aria-label="分栏（单列 / 双列）" title="分栏">
+        <button type="button" class="split-btn" data-split="1" aria-pressed="true" aria-label="单列" title="单列"><span class="ico" data-icon="column-single"></span></button>
+        <button type="button" class="split-btn" data-split="2" aria-pressed="false" aria-label="两列" title="两列"><span class="ico" data-icon="columns"></span></button>
+      </span>
+
+      <button id="changes" class="changes" type="button" title="本次工作区的 git 改动" hidden>
+        Changes <b id="changes-count" class="num">0</b><span id="changes-lines" class="lines" hidden></span>
+      </button>
+
+      <!-- 移动端高频直达：文件面板（≤768px 显示；桌面已收进 ⋯ 菜单同 id 冲突 → 见 main.js 代理） -->
+      <button id="mb-files" class="iconbtn mb-only" type="button" aria-label="文件面板" title="文件" hidden>
+        <span class="ico" data-icon="file"></span>
+      </button>
+
+      <button
+        id="open-menu"
+        class="qbtn menu-btn"
+        type="button"
+        aria-haspopup="true"
+        aria-expanded="false"
+        aria-controls="overflow-menu"
+        aria-label="更多"
+        title="更多（树 / 文件 / Diff / 设置 / 重启 / 诊断）"
+      >
+        <span class="ico" data-icon="more"></span>
+      </button>
+
+      <!-- ⋯ 菜单：桌面为下拉浮层；≤768px 由 style.css 变成底部 Sheet（同一份 DOM，零第二套结构） -->
+      <div id="overflow-menu" class="menu" role="menu" hidden>
+        <div class="menu-head mb-only" aria-hidden="true">
+          <span class="ico" data-icon="grip" data-icon-size="40"></span>
+          <span class="menu-head-title">更多</span>
+          <button class="menu-close mb-only" type="button" data-menu-close aria-label="关闭更多">
+            <span class="ico" data-icon="close"></span>
+          </button>
+        </div>
+        <button id="open-tree" class="menu-item" type="button" role="menuitem" title="会话树（fork / clone）"><span class="ico" data-icon="tree"></span>树</button>
+        <button id="open-files" class="menu-item" type="button" role="menuitem" title="工作区文件（只读预览）"><span class="ico" data-icon="file"></span>文件</button>
+        <button id="open-diff" class="menu-item" type="button" role="menuitem" title="Git diff（只读）"><span class="ico" data-icon="diff"></span>Diff</button>
+        <button id="open-palette" class="menu-item" type="button" role="menuitem" title="命令面板 Ctrl+K"><span class="ico" data-icon="slash"></span>命令面板 <kbd>Ctrl+K</kbd></button>
+        <button id="open-mcp" class="menu-item" type="button" role="menuitem" title="本列的 MCP server（默认不带，按需勾选）">MCP <span id="open-mcp-badge" class="menu-badge" hidden></span></button>
+        <button id="open-resources" class="menu-item" type="button" role="menuitem" title="引擎资源：内存 / 空闲 / 释放 / 关 MCP">资源</button>
+        <button id="open-settings" class="menu-item" type="button" role="menuitem" title="偏好设置"><span class="ico" data-icon="plan"></span>设置</button>
+        <button id="restart-bridge" class="menu-item" type="button" role="menuitem" title="重启桥（走启动脚本的重启循环）"><span class="ico" data-icon="refresh"></span>重启桥</button>
+        <div class="menu-sep" aria-hidden="true"></div>
+        <div class="menu-meta">
+          <span>pid <b id="pid">—</b></span>
+          <span>pi <b id="version">—</b></span>
+          <span id="cwd" class="menu-cwd">—</span>
+        </div>
+      </div>
+    </header>
+
+    <div class="layout">
+      <!-- 移动端抽屉遮罩（点击关闭）；桌面永不显示（.sidebar-scrim 默认 display:none） -->
+      <div id="sidebar-scrim" class="sidebar-scrim" hidden></div>
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <span class="sb-title">会话</span>
+          <span class="search-field">
+            <span class="ico search-ico" data-icon="search"></span>
+            <input id="session-search" class="session-search" placeholder="过滤标题 / 摘要" aria-label="过滤会话" />
+            <button id="search-clear" class="search-clear iconbtn" type="button" aria-label="清空过滤" title="清空过滤" hidden>
+              <span class="ico" data-icon="close"></span>
+            </button>
+          </span>
+          <button id="reload-list" class="iconbtn" type="button" aria-label="刷新会话列表" title="重新扫描会话目录">
+            <span class="ico" data-icon="refresh"></span>
+          </button>
+        </div>
+        <div id="sidebar-body" class="sidebar-body"></div>
+      </aside>
+      <!-- 侧栏拖拽分割线（Q6）：4px 命中区，260–520px，双击恢复 320；触摸设备隐藏 -->
+      <div
+        id="sidebar-resizer"
+        class="sidebar-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖拽调整侧栏宽度（双击恢复默认）"
+        aria-valuemin="260"
+        aria-valuemax="520"
+        aria-valuenow="320"
+        tabindex="0"
+        title="拖拽调整侧栏宽度 · 双击恢复 320"
+      ></div>
+
+      <main class="main">
+        <!-- 窄屏（≤900px）列切换器：只显示当前列，用 01/02/03 切换（后台列继续收事件） -->
+        <div id="col-switcher" class="col-switcher" role="tablist" aria-label="列切换" hidden></div>
+        <!-- 多列容器：每列 = 一个引擎（clientId = base#cN）+ 一个会话 + 独立滚动/Composer -->
+        <div id="columns" class="columns">
+          <section class="column is-active" id="column-1" data-col-key="c1" aria-label="列 1">
+            <header class="col-head" id="col-head" hidden>
+              <span class="col-no" data-role="col-no">01</span>
+              <span class="col-title" data-role="col-title">新会话</span>
+              <span class="grow"></span>
+              <span class="col-mcp" data-role="col-mcp" hidden title=""></span>
+              <span class="col-model" data-role="col-model">—</span>
+              <button class="col-close" data-role="col-close" type="button" title="关闭该列" aria-label="关闭该列">×</button>
+            </header>
+            <div class="col-body">
+              <div id="session-bar" class="session-bar" data-role="session-bar" hidden>
+                <span id="session-meta" class="session-meta" data-role="session-meta"></span>
+                <span class="grow"></span>
+                <span id="stats" class="stats" data-role="stats" hidden></span>
+              </div>
+              <div id="widget" class="widget" data-role="widget" hidden></div>
+              <div class="log-wrap">
+                <div id="log" class="log" data-role="log" aria-live="polite">
+                  <div class="welcome">
+                    <p class="welcome-title">选一个会话，或直接输入开始</p>
+                    <p class="muted">空会话不落盘：发出第一条消息后才会出现在左侧列表。</p>
+                  </div>
+                </div>
+                <button id="jump-bottom" class="jump-bottom" data-role="jump-bottom" type="button" title="回到底部（跟随新消息）" hidden>↓ 回到底部</button>
+              </div>
+              <div id="attach-banner" class="attach-banner" data-role="attach-banner" hidden>
+                <span id="attach-text" data-role="attach-text">接管中…</span>
+                <button id="attach-retry" class="attach-retry" type="button" hidden>重试接管</button>
+                <button id="attach-relocate" class="attach-relocate" data-role="attach-relocate" type="button" hidden>重定位目录…</button>
+              </div>
+              <div id="reconnect" class="reconnect" data-role="reconnect" hidden>
+                <span id="reconnect-text" data-role="reconnect-text">事件流断开</span>
+                <button id="reconnect-btn" class="reconnect-btn" type="button">重试</button>
+              </div>
+              <p id="notice" class="notice" data-role="notice" hidden></p>
+              <div id="attach-bar" class="attach-bar" data-role="attach-bar" hidden></div>
+              <!-- #76a 扩展交互卡 v2：每列一份（列模板克隆），贴在 composer 上方；
+                   用 class + data-role 而不是 id（克隆模板会造出重复 id）。 -->
+              <div class="ext-stack" data-role="ext-stack"></div>
+              <!-- #78 编辑态提示条：编辑用户消息时贴在 composer 上方（占流内空间，不遮输入内容） -->
+              <div class="edit-bar" data-role="edit-bar" hidden>
+                <span class="edit-bar-text" data-role="edit-bar-text"></span>
+              </div>
+              <form id="composer" class="composer" data-role="composer" data-streaming="false">
+                <!-- v1.6 行内斜杠命令面板：贴 composer 上沿、占流内空间（不遮会话流、不改滚动位置）。
+                     每列各一份（列模板克隆），id 由 column.js 在运行时按列键补（避免三列 id 冲突）。 -->
+                <div class="palette-inline" data-role="cmd-panel" role="listbox" aria-label="斜杠命令" hidden>
+                  <div class="palette-head">
+                    <span class="palette-query" data-role="cmd-query">/</span>
+                    <span class="grow"></span>
+                    <span class="palette-count" data-role="cmd-count" aria-live="polite"></span>
+                    <button class="palette-close" data-role="cmd-close" type="button" aria-label="关闭命令面板" title="关闭（Esc）"><span class="ico" data-icon="close"></span></button>
+                  </div>
+                  <div class="palette-list" data-role="cmd-list" role="presentation"></div>
+                  <div class="palette-foot" aria-hidden="true">↑↓ 选择 · Enter/Tab 插入 · Esc 关闭</div>
+                </div>
+                <div class="composer-card">
+                  <div class="plan-mode" data-role="plan-mode" hidden>
+                    <span class="plan-mode-dot" aria-hidden="true"></span>
+                    <span class="plan-mode-text">计划模式 · 只做计划，不改文件</span>
+                    <button type="button" class="plan-mode-x" data-role="plan-mode-close" title="退出计划模式" aria-label="退出计划模式"><span class="ico" data-icon="close"></span></button>
+                  </div>
+                  <textarea id="input" data-role="composer-input" rows="3" role="combobox" aria-expanded="false" aria-controls="" aria-autocomplete="list" aria-activedescendant="" aria-label="消息输入，输入 / 打开命令面板" placeholder="输入消息（Enter 换行 · Ctrl+Enter 发送 · / 或 Ctrl+K 命令面板 · Ctrl+U 注入文件）"></textarea>
+                  <div class="composer-toolbar">
+                    <div id="attach-buttons" class="attach-buttons" data-role="attach-buttons">
+                      <label class="file-label" title="附加图片">
+                        <span class="ico" data-icon="image"></span><span class="file-label-text">图片</span>
+                        <input id="image-input" class="image-input" data-role="image-input" type="file" accept="image/*" multiple hidden />
+                      </label>
+                      <label class="file-label" title="注入文本文件（≤200KB）">
+                        <span class="ico" data-icon="paperclip"></span><span class="file-label-text">文件</span>
+                        <input id="file-input" class="file-input" data-role="file-input" type="file" accept="text/*,.md,.json,.jsonl,.txt,.js,.mjs,.ts,.py,.css,.html,.yml,.yaml" hidden />
+                      </label>
+                    </div>
+                    <select id="behavior" class="behavior" data-role="behavior" title="运行中的发送方式" hidden>
+                      <option value="steer">插入 steer</option>
+                      <option value="followUp">排队 followUp</option>
+                    </select>
+                    <span class="grow"></span>
+                    <button type="button" id="abort" class="btn-danger" data-role="abort" aria-label="中止" title="中止本轮（Esc）" disabled>
+                      <span class="ico" data-icon="stop"></span><span class="btn-text">中止</span>
+                    </button>
+                    <button type="submit" id="send" class="btn-primary" data-role="send" aria-label="发送" title="发送（Ctrl+Enter）">
+                      <span class="ico" data-icon="send"></span><span class="btn-text">发送</span>
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <div id="settings" class="settings" hidden>
+      <div class="settings-box">
+        <h2>偏好设置</h2>
+        <label>主题
+          <select id="pref-theme">
+            <option value="system">跟随系统</option>
+            <option value="light">亮色</option>
+            <option value="dark">暗色</option>
+          </select>
+        </label>
+        <label>密度
+          <select id="pref-density">
+            <option value="comfortable">舒适</option>
+            <option value="compact">紧凑</option>
+          </select>
+        </label>
+        <label>字号
+          <select id="pref-font">
+            <option value="small">小（13px）</option>
+            <option value="normal">标准（15px）</option>
+            <option value="large">大（17px）</option>
+          </select>
+        </label>
+        <label class="check">
+          <input id="pref-hints" type="checkbox" /> 显示快捷键提示
+        </label>
+        <p class="settings-note">偏好存于浏览器 localStorage；刷新保持。快捷键：Ctrl+K 命令面板 · Ctrl+U 注入文件 · Esc 中止。</p>
+        <div class="settings-actions">
+          <button id="settings-reset" type="button">恢复默认</button>
+          <button id="settings-close" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="mcp-panel" class="settings mcp-panel" hidden>
+      <div class="settings-box">
+        <h2>MCP（本列）</h2>
+        <p id="mcp-sub" class="mcp-sub">—</p>
+        <div id="mcp-list" class="mcp-list"></div>
+        <p class="settings-note">切换会重启本列引擎（约 1 秒），会话不变。</p>
+        <p id="mcp-status" class="mcp-status" hidden></p>
+        <div class="settings-actions">
+          <button id="mcp-close" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- N1-b：资源面板（⋯ → 资源）。RSS = pi + MCP 子进程整棵树，桥侧 5s 缓存 -->
+    <div id="resources-panel" class="settings resources-panel" hidden>
+      <div class="settings-box resources-box">
+        <h2>资源</h2>
+        <p id="resources-sub" class="mcp-sub">—</p>
+        <div class="resources-actions">
+          <button id="resources-keep-active" type="button" title="释放其它列的引擎，只保留当前列（会话文件保留）">只留当前列</button>
+          <button id="resources-refresh" type="button" title="重新读取 /api/engines/stats">全部刷新</button>
+        </div>
+        <div id="resources-list" class="resources-list"></div>
+        <p id="resources-summary" class="resources-summary">—</p>
+        <p id="resources-status" class="mcp-status" hidden></p>
+        <div class="settings-actions">
+          <button id="resources-close" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <aside id="panel" class="panel" hidden>
+      <header class="panel-head">
+        <span id="panel-title">面板</span>
+        <span id="panel-proj" class="ph-proj" data-role="panel-proj" title="所属项目" hidden></span>
+        <span class="grow"></span>
+        <button id="panel-action" type="button" hidden>克隆当前会话</button>
+        <button id="panel-close" type="button" aria-label="关闭面板" title="关闭面板">
+          <span class="ico" data-icon="close"></span>
+        </button>
+      </header>
+      <div id="panel-body" class="panel-body"></div>
+    </aside>
+
+    <div id="restart-overlay" class="restart-overlay" hidden>
+      <div class="restart-box">
+        <p id="restart-title" class="restart-title">桥正在重启…</p>
+        <p id="restart-note" class="restart-note"></p>
+        <button id="restart-close" type="button" hidden>关闭</button>
+      </div>
+    </div>
+
+    <!-- 通知浮层 v2（#75）：容器锚在 composer 之上（--composer-h 由 toast.js 写入）。
+         `pointer-events:none` 在容器上，条目自己开 `pointer-events:auto` —— 任何 toast 都不拦 composer 的点击。
+         `#toast` 保留为「最新一条」的兼容镜像（既有证据脚本读它的 hidden / textContent）。 -->
+    <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false" aria-label="通知"></div>
+    <div id="toast" class="toast" hidden></div>
+    <div id="modal" class="modal" hidden></div>
+
+    <!-- A1：新建会话前先选项目目录（桌面居中卡片 / ≤768 底部抽屉）。
+         列表 = /api/sessions 各分组 cwd（去重，最近使用优先）+ localStorage 最近 5 个；
+         「其他目录…」手输 C:\... 或 C:/...。确认后 POST /api/session/new {cwd}（只影响当前列）。 -->
+    <div id="project-picker" class="picker" hidden>
+      <div class="picker-box" role="dialog" aria-modal="true" aria-labelledby="pkTitle">
+        <section class="pk-view" id="pkViewRecent">
+          <header class="pk-head">
+            <h2 class="pk-title" id="pkTitle">新建会话</h2>
+            <span class="grow"></span>
+            <button class="pk-icon" type="button" data-pk-close aria-label="关闭">×</button>
+          </header>
+          <div class="pk-body">
+            <ul class="pk-recent" id="pkRecent" role="listbox" aria-label="最近项目"></ul>
+            <button class="pk-switch" id="pkBrowse" type="button">
+              <svg class="ico" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5h4l1.2 1.5H14v6.5H2z"/></svg>
+              <span>浏览其他目录…</span><span class="grow"></span><span aria-hidden="true">›</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="pk-view" id="pkViewBrowse" hidden>
+          <header class="pk-head">
+            <button class="pk-back" id="pkBack" type="button"><span class="ico" data-icon="chevron-right" data-icon-size="14"></span>返回</button>
+            <h2 class="pk-title">选择目录</h2>
+            <span class="grow"></span>
+            <button class="pk-icon" type="button" data-pk-close aria-label="关闭">×</button>
+          </header>
+          <div class="pk-addr">
+            <button class="pk-up" id="pkUp" type="button" aria-label="上级目录" title="上级目录">
+              <svg class="ico" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12V4M4.5 7.5L8 4l3.5 3.5"/></svg>
+            </button>
+            <div class="pk-slot">
+              <div class="pk-crumbs" id="pkCrumbs"></div>
+              <input class="pk-path" id="pkPath" type="text" spellcheck="false" autocomplete="off" hidden />
+            </div>
+            <button class="pk-icon" id="pkEdit" type="button" aria-label="编辑路径" title="编辑路径">
+              <svg class="ico" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 13l.6-2.6 6.9-6.9 2 2-6.9 6.9L3 13zM9.6 4.4l2 2"/></svg>
+            </button>
+          </div>
+          <div class="pk-browses">
+            <nav class="pk-locs" id="pkLocs" aria-label="位置"></nav>
+            <div class="pk-dirs" id="pkDirs" role="listbox" aria-label="子目录"></div>
+          </div>
+        </section>
+
+        <!-- #74：错误条在 `.picker-box` 直属层（footer 上方）。
+             以前放在 #pkViewBrowse 里 → 「最近项目」视图下是 hidden，400/409/503/断网全看不见，
+             用户只看到「点了没反应」。 -->
+        <div class="pk-err" id="pkErr" role="alert" hidden>
+          <p class="pk-err-text" id="pkErrText"></p>
+          <p class="pk-err-diag" id="pkErrDiag" hidden></p>
+          <div class="pk-err-actions">
+            <button type="button" id="pkErrRetry">重试</button>
+            <button type="button" id="pkErrCopy">复制诊断</button>
+          </div>
+        </div>
+
+        <p class="pk-hint" id="pkHint" hidden></p>
+        <footer class="pk-foot">
+          <button class="pk-sys" id="pkSystem" type="button" title="调用本机 Windows 文件夹选择窗口" hidden>
+            <svg class="ico" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="11" height="9" rx="1"/><path d="M2.5 6.5h11"/></svg>
+            系统窗口…
+          </button>
+          <span class="grow"></span>
+          <button type="button" data-role="pk-cancel" id="pkCancel">取消</button>
+          <button class="btn-primary" id="pkConfirm" type="button" data-role="pk-confirm">新建会话</button>
+        </footer>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
