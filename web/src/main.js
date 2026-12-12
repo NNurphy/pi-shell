@@ -1685,7 +1685,7 @@ function parentDir(dir) {
 
 /**
  * 重定位模式：自动向上找「最近的现存祖先目录」，直接把内置浏览器打开到那里
- * （例：C:\work\demo-project-fen-v3.0.3 → 打开 C:\work，改名后的目录就在列表里）。
+ * （例：C:\PythonProject\stock-quant-fen-v3.0.3 → 打开 C:\PythonProject，改名后的目录就在列表里）。
  * 逐级调 /api/fs/dirs?path=...，第一个能打开的目录即为落点；系统文件夹窗口按钮照旧可用。
  */
 async function pickerLocateAncestor(state, fromDir) {
@@ -5181,6 +5181,9 @@ async function pollHealth() {
     // 只在状态真的变了才重画：否则每 2s 会把顶栏/切换器/Changes 查询重跑一遍。
     for (const col of columns) {
       const engine = enginesSnapshot.find((e) => e.id === col.clientId);
+      // #86：把桥的事实原样喂给看门狗（同一份 2s 轮询，不额外发请求）——
+      // 它据此只判「这条 SSE 该不该重连」，引擎死活由桥的 engine_health 帧说
+      col.noteHealthRow?.(engine ?? null);
       if (!engine) continue;
       const mcpChanged = Array.isArray(engine.mcp) && engine.mcp.join(",") !== (col.mcp ?? []).join(",");
       if (mcpChanged) col.mcp = [...engine.mcp];
@@ -5194,6 +5197,8 @@ async function pollHealth() {
     // 后台/被节流的标签页也能在 2s 内把 data-cols 拉回真实视口宽度。
     maybeApplyLayout();
   } catch {
+    // #86：health 轮询失败 = 桥没响应（事实）→ 顶栏老实说「桥未响应，正在等待…」，不推断原因
+    for (const col of columns) col.noteBridgeDown?.();
     els.state.textContent = "disconnected";
     els.state.dataset.state = "disconnected";
     els.state.title = "桥不可达（已断开）";

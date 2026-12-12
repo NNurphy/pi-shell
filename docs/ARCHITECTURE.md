@@ -1,13 +1,12 @@
 # ARCHITECTURE · 架构与代码地图
 
-> 适用范围：**pi-shell v1.5.0**（bridge + 原生 ESM 前端，运行于本机官方 pi 1.9.1）
-> 最后更新：2026-12-12（1.5.0 生效；26 条内置命令接管 + 通知/扩展交互 v2 + 引擎默认不自动回收 + 模型表只读磁盘，§21）
+> 适用范围：**pi-shell v1.8.0**（对外 `1.5.0`；bridge + 原生 ESM 前端，运行于本机官方 pi 1.9.1）
+> 最后更新：2026-12-12（v1.8.0 生效；26 条内置命令接管 + 通知/扩展交互 v2 + 引擎默认不自动回收 + 模型表只读磁盘，§21）
 > 维护者：开发 Agent（下一任）
 >
 > **维护约定**：每次小版本发版（`x.Y.0`）必须更新本文的版本号与新增机制小节（见 `docs/RUNBOOK.md` §3）。
 >
 > 契约与实测事实以 `docs/03-design.md` 为准；本文只做"人读版"地图，不复制契约。
-> **公仓说明**：开发期的门禁 / 证据脚本（`scripts/evidence/`、`scripts/test-gate.mjs` 等）不随公仓发布，文中提到时只用于解释机制。
 > 两者冲突时：**代码 > 本文 > 设计文档**（`docs/03` 的版本号目前停在 v1.2.2，v1.3.0 新增的四个端点只在代码与本文件里有记录）。
 
 ---
@@ -189,7 +188,7 @@ pi 1.9.1 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 | 非法值 | 回落 `127.0.0.1` 并告警（不静默外露，也不静默崩溃） | `reason: invalid_bind` |
 | 认证 | **无**——tailnet 即边界（能连到端口的人就能操作 pi） | 设计取舍，写进 USER-GUIDE 与 RUNBOOK §6.5 |
 | 文件/Git | 只读；`resolve` + `realpath` 双重校验；文本 1MiB / 二进制 8MiB；`GIT_OPTIONAL_LOCKS=0` + 5s 超时 | `files.mjs` / `git.mjs` |
-| 日志 | 只记动作（方法/路径/状态/耗时/事件名），**不记消息正文**，`API-key` / `tvly-` 类密钥兜底脱敏；按大小轮转（`PI_SHELL_LOG_MAX_MB=5` × `PI_SHELL_LOG_KEEP=5`），启动时顺带整理 launcher/notify/mcp | `log.mjs`、`index.mjs` log() |
+| 日志 | 只记动作（方法/路径/状态/耗时/事件名），**不记消息正文**，`sk-` / `tvly-` 类密钥兜底脱敏；按大小轮转（`PI_SHELL_LOG_MAX_MB=5` × `PI_SHELL_LOG_KEEP=5`），启动时顺带整理 launcher/notify/mcp | `log.mjs`、`index.mjs` log() |
 | 静态 | 仅 `web/`，禁目录列表，越界/符号链接 403，CSP 走响应头 | `index.mjs` |
 
 ---
@@ -253,7 +252,7 @@ pi 1.9.1 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 | `tailscale-setup.ps1` | 打印 `100.x` 地址与排查清单；`-Apply` 只加一条仅 100.64.0.0/10 的入站规则 |
 | `test-gate.mjs` | 分层发版门（`--full` = 21 套件：`unit` **268** 断言 + 20 个 E2E；`--tier patch` = 轻量健康集 4 套件） |
 | `smoke-check.mjs` | 照妖镜（A-01~A-08 + N） |
-| `scripts/*.mjs` | 运行时脚本（日志整理等）。开发期的门禁 / 证据脚本不随公仓发布，本文提到时仅作机制说明 |
+| `evidence/*.mjs` | 证据脚本（截图 + 断言）；全部用 78xx/79xx 端口 + 夹具会话，**不碰真实桥 7788** |
 
 ---
 
@@ -497,7 +496,7 @@ streaming 超过 MAX_PIN_MS（2h）→ 允许回收并记 warn engine_pin_expire
 | 运行 / 排障 / 发布 / 回滚 | `docs/RUNBOOK.md` |
 | 视觉与组件规范 | `docs/DESIGN-SYSTEM.md`、`docs/design/LAYOUT.md`、`docs/design/TREE-DISPLAY.md` |
 | 变更明细与批次账本 | `CHANGELOG.md`、`RELEASE-NOTES.md`、`docs/DEV-LEDGER.md` |
-| 验收证据（截图/脚本/数值） | `docs/screenshots/` |
+| 验收证据（截图/脚本/数值） | `docs/evidence/` |
 
 ---
 
@@ -651,7 +650,7 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 
 返回值：`{ oldCwd, newCwd, count, relocated: [{from, to, sessionId, oldRelKey, newRelKey, backup}] }`。
 
-**编码口径**：`encodeSessionDirName(cwd)` = `"--" + resolve(cwd)` 去前导分隔符、把 `/` `\` `:` 换成 `-` + `"--"`，与 pi 1.9.1 `getDefaultSessionDirPath` 完全一致（例：`C:\work\user\pi-shell` → `--C--work-user-pi-shell--`）。
+**编码口径**：`encodeSessionDirName(cwd)` = `"--" + resolve(cwd)` 去前导分隔符、把 `/` `\` `:` 换成 `-` + `"--"`，与 pi 1.9.1 `getDefaultSessionDirPath` 完全一致（例：`C:\Users\fxw\pi-shell` → `--C--Users-fxw-pi-shell--`）。
 
 ### 17.4 端点与 sidecar 同步：`POST /api/sessions/relocate`
 
@@ -678,7 +677,7 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 
 ## 18. 慢启动容忍与模型表解耦（v1.7.3）
 
-**一句话**：引擎启动慢（第三方扩展在注册 provider 时联网，如 third-party 的 `extension model probe` 实测 13–26s）不再等于崩溃；壳子也不再把「模型表」当成开箱前置条件——有旧表就先用旧表，引擎就绪后自己换新；`⟳` 遇到「表变了但引擎还没跟上」时自己重启**本列**引擎。
+**一句话**：引擎启动慢（第三方扩展在注册 provider 时联网，如 AGY 的 `agy models` 实测 13–26s）不再等于崩溃；壳子也不再把「模型表」当成开箱前置条件——有旧表就先用旧表，引擎就绪后自己换新；`⟳` 遇到「表变了但引擎还没跟上」时自己重启**本列**引擎。
 
 1. **握手**（`bridge/src/rpc.mjs`）：`get_state` 单次窗口 `HANDSHAKE_TIMEOUT_MS`（15s，固定）；超时后若子进程仍存活 → 不 kill、不计 `crashTimes`、状态保持 `starting`，每 `HANDSHAKE_RETRY_MS`（2s）重发一次，直到总截止 `PI_SHELL_HANDSHAKE_DEADLINE_MS`（默认 120000，非法值回退默认并 warn）。迟到应答经 `_timedOut` 对账表被采纳。**判崩溃的唯一依据是 `close`/`exit`**。`snapshot()` 暴露 `starting` / `startingMs` / `handshakeDeadlineMs` / `handshakeAttempts`（排障日志 `pi_handshake_slow` / `pi_handshake_ok` attempt/elapsedMs）。
 2. **模型表**（`bridge/src/models-api.mjs`）：`handleModels` 在引擎未就绪时返回 200 + 该引擎上次成功清单（`engine.extra.modelsCache`）+ `stale:true` + `engineState` + `starting`；就绪时 `stale:false` 并回写缓存。`handleModelsReload` 按调用方 `client` 选引擎（未知回落主引擎，与 B1/T5 同口径），`needsEngineRestart` 且引擎空闲（非 streaming、无在途请求）→ 自动 `restart()` 本列引擎并等就绪后重取，返回 `restarted:true`；忙则 `busy:true` 不重启。（**v1.8.0 `#81` 起改为磁盘清单 + `loaded` 标，`⟳` 永不重启 —— 见 §21.3；本节描述的自动重启行为已不再是当前行为**，`engine.extra.modelsCache` 仅作引擎表缓存保留。）
@@ -782,4 +781,4 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 | 引擎不回收 | `bridge/test/idle-off.test.mjs`(14) + `scripts/evidence/idle-off-api.mjs` | 全绿；13/13 |
 | 模型表只读磁盘 | `bridge/test/models-disk.test.mjs`(10) + `scripts/evidence/models-disk-api.mjs` | 全绿；9/9 |
 
-门禁：FULL `gate-<runId>.json` **20/22**（`unit` 400/400）+ `origin` / `sessionHeader` 各 **3 连 11/11** → `merge-check` PASS；`#80` / `#81` 两张治理卡按 maintainer 2026-12-12 决定留 targeted 证据（见 `CHANGELOG.md` v1.5.0 的豁免说明）。
+门禁：FULL `gate-20261212095002517-5296.json` **20/22**（`unit` 400/400）+ `origin` / `sessionHeader` 各 **3 连 11/11** → `merge-check` PASS；`#80` / `#81` 两张治理卡按 Murphy 2026-12-12 决定留 targeted 证据（见 `CHANGELOG.md` v1.8.0 的豁免说明）。

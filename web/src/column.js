@@ -13,7 +13,7 @@ import { renderEntry, fmtDuration, fmtClockTime, fmtFullTime, seedToolMeta, note
 import { createTranscript } from "./stream.js";
 import { renderMarkdown } from "./markdown.js";
 import { xIcon } from "./icons.js";
-import { createWatchdog, isDataFrame } from "./watchdog.js";
+import { createWatchdog, isDataFrame, evaluateTransport } from "./watchdog.js";
 import { createExtStack } from "./ext-dialog.js";
 
 const LAZY_CHUNK = 100; // 长会话先渲染末 100 条，向上滚动追加
@@ -136,15 +136,18 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     // ---- SSE ----
     es: null,
     lastSeq: null, // S4：已应用的最后一个 SSE seq（断线重连带 ?since=，桥只回放落盘点之后的尾巴）
-    // #71：SSE 看门狗（streaming 且 45s 无数据帧 → 引擎无响应）
+    // #86：SSE 看门狗只回答「这条连接该不该重连」；引擎死活由桥的 engine_health 帧说（前端只翻译）
     watchdog: createWatchdog(),
     watchdogTimer: null,
     watchdogDebug: { fired: 0, lastSilentMs: 0, lastReason: "" },
+    healthRow: null, // 最近一次 2s /api/health 里本列那一行（桥的事实：state / silentMs / pending）
+    healthAt: 0,
+    lastEngineHealth: null, // 最近一帧 engine_health（桥的结论，验收/排障用）
     recovering: false, // 本列一次恢复流程进行中（防重入）
-    recoveryPending: false, // 已经发起恢复、还没收到新数据帧（决定「已恢复 / 仍未响应」提示）
-    recoveryTimer: null,
+    recoveryPending: false, // 已经重连、还没收到新数据帧（收到就清提示）
+    recoveryClearTimer: null, // 「引擎已恢复」这类好消息提示的自动收起计时（一次性，不是周期任务）
     recoveryText: "", // 顶栏恢复提示的原文（恢复成功后要能精确清掉）
-    bridgeDownWaiting: false, // 已确认桥不可达 → 退避重连期间顶栏保持「桥未启动，正在等待…」
+    bridgeDownWaiting: false, // 已确认桥不可达 → 退避重连期间顶栏保持「桥未响应，正在等待…」
     bridgeDownNotified: false,
     needsAuthoritativeReload: false, // S4：回放过尾巴 / truncated → 本回合结束后做一次权威重载
     reloadPending: false, // 重载进行中又来了一次「必须重载」→ 结束后再补一次
@@ -786,7 +789,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         if (item.kind === "user") decorateUserActions(node, { text: item.text || "", entryId: null, attachments: 0 });
       }
       // 兜底不变量（回合没重载成功也成立）：同一轮里思考行永远排在正文行之前。
-      // 直播态思考**保持展开**（maintainer 坐在电脑前要看思考过程），折叠只在回合落定后由 entries 承担。
+      // 直播态思考**保持展开**（Murphy 坐在电脑前要看思考过程），折叠只在回合落定后由 entries 承担。
       if (item.kind === "thinking") ensureThinkingBeforeTurnText(node, item);
       const durEl = bound
         ? node.firstChild?.querySelector?.('[data-role="tool-duration"]')
@@ -1633,7 +1636,20 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     if (!ok) el.reconnectText.textContent = text;
   }
 
-  // ==================== #71 引擎无响应（假活）恢复 ====================
+  // ==================== #71/#86 传输层看门狗 ====================
+  //
+  // #86（2026-12-12 Murphy 定）：**引擎死活只由桥判定，前端顶多做翻译，绝不自己加判断**。
+  // 本列只做一件事：判断「这条 SSE 该不该重连」（传输层），文案全部转述桥的事实。
+  // 事实从哪来：页面本来就有 2s /api/health 轮询（响应每列一行，含 state / lastActivityAt /
+  // silentMs / pending）→ 零新增请求、零新增周期操作；「引擎卡住/已恢复/恢复失败」由桥在探活
+  // 判定的那一刻广播 `engine_health` 帧直接说。
+  const TEXT_BRIDGE_DOWN = "桥未响应，正在等待…";
+  const TEXT_STARTING = "引擎正在启动，请稍候…";
+  const TEXT_RECONNECT = "连接中断，正在重连…";
+  const TEXT_ENGINE_MAYBE_STALLED = "引擎可能卡住，正在自动恢复…";
+  const TEXT_ENGINE_STALLED = "引擎卡住，正在自动恢复…";
+  const TEXT_ENGINE_RECOVERED = "引擎已恢复，继续接收输出";
+  const TEXT_ENGINE_RECOVER_FAILED = "自动恢复失败：可用托盘「重启」或桌面快捷方式重启";
 
   /** 桥可达性探活：只读 /api/health（1.5s 超时）。桥卡死时这个请求也会挂 → 不能无限等 */
   async function probeBridge(ms = 1500) {
@@ -1667,37 +1683,105 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     c.watchdog.noteData();
     if (!c.recoveryPending) return;
     c.recoveryPending = false;
-    clearTimeout(c.recoveryTimer);
-    c.recoveryTimer = null;
     c.recoveryText = "";
+    clearTimeout(c.recoveryClearTimer);
+    c.recoveryClearTimer = null;
     setConnection(true, "");
-    shell.toast?.("引擎已恢复，继续接收输出");
+    shell.toast?.(TEXT_ENGINE_RECOVERED);
+  }
+
+  /** 一次性提示：ms 后若无新文案接管就自己收起（单个 setTimeout，不新增周期操作） */
+  function showTransientText(text, ms = 10000) {
+    showRecoveryText(text);
+    clearTimeout(c.recoveryClearTimer);
+    c.recoveryClearTimer = setTimeout(() => {
+      c.recoveryClearTimer = null;
+      if (c.recoveryText !== text) return; // 期间被别的文案接管了
+      c.recoveryText = "";
+      setConnection(true, "");
+    }, ms);
   }
 
   /**
-   * 本列引擎恢复（看门狗自动触发 / 用户点「重试」共用）。
-   *
-   * 为什么不在这里直接杀引擎：前端看不到桥侧的「在途请求 + 最近 stdout」，
-   * 乱杀会把正在跑长工具（例如 3 分钟 bash）的引擎打断。真正的判据在桥侧
-   * （bridge/src/index.mjs `probeEngineResponsive`，见 #70）：**连接建立时探一次活**，
-   * 超时且没有在途长工具 → 只换这一列的子进程。所以这里的「恢复动作」是：
-   *   1) 先探桥活不活（不活 → 老实说「桥未启动，正在等待」，保持自动重连，不做假动作）；
-   *   2) 桥活着 → 重建本列 SSE（桥据此探活 / 重建进程），并等新数据帧回执；
-   *   3) 20s 仍无新帧 → 明确指向托盘 / 桌面快捷方式（不再让用户干等）。
+   * 本列最新的桥事实（main.js 的 2s health 轮询顺路喂进来，不额外发请求）。
+   * 桥刚回来（之前确认不可达）→ 立刻把「等待」换成「正在重新连接」。
    */
-  async function recoverColumn({ reason = "retry" } = {}) {
+  c.noteHealthRow = (row) => {
+    c.healthRow = row && typeof row === "object" ? row : null;
+    c.healthAt = Date.now();
+    if (!c.healthRow) return;
+    if (c.bridgeDownWaiting) {
+      c.bridgeDownWaiting = false;
+      c.bridgeDownNotified = false;
+      c.recoveryPending = true; // 重连后第一帧数据到达即清提示
+      showTransientText("桥已回来，正在重新连接…", 15000);
+    }
+  };
+
+  /** health 轮询失败 = 桥没响应（事实，不推断原因）：顶栏老实说「桥未响应，正在等待…」 */
+  c.noteBridgeDown = () => {
+    c.healthRow = null;
+    c.healthAt = 0;
+    if (c.released) return;
+    c.bridgeDownWaiting = true;
+    showRecoveryText(TEXT_BRIDGE_DOWN);
+  };
+
+  /**
+   * 桥的引擎结论（`engine_health` 帧）：前端只翻译，不加判断。
+   * stalled → 桥正在自动重启该列子进程；recovered / recover_failed → 桥的最终结论。
+   * 只有 recover_failed 才提「重启」，而且这是桥说的。
+   */
+  function handleEngineHealth(frame) {
+    const verdict = String(frame.verdict ?? "");
+    c.lastEngineHealth = {
+      verdict,
+      pid: frame.pid ?? null,
+      silentMs: Number.isFinite(Number(frame.silentMs)) ? Number(frame.silentMs) : null,
+      state: frame.state ?? null,
+      reason: frame.reason ?? null,
+      at: frame.at ?? null,
+    };
+    if (verdict === "stalled") {
+      showRecoveryText(TEXT_ENGINE_STALLED);
+      return;
+    }
+    if (verdict === "recovered") {
+      c.recoveryPending = false;
+      showTransientText(TEXT_ENGINE_RECOVERED);
+      return;
+    }
+    if (verdict === "recover_failed") {
+      c.recoveryPending = false;
+      showRecoveryText(TEXT_ENGINE_RECOVER_FAILED);
+      shell.toast?.(TEXT_ENGINE_RECOVER_FAILED, "error");
+    }
+  }
+
+  /**
+   * 本列「重连」（看门狗自动触发 / 用户点「重试」共用）。
+   *
+   * 为什么不在这里直接杀引擎：前端看不到桥侧的「在途请求 + 最近 stdout」，乱杀会把正在跑长工具
+   * （例如 3 分钟 bash）的引擎打断。真正的判定在桥侧（bridge/src/index.mjs `probeEngineResponsive`，
+   * #70）：**连接建立时探一次活**，超时且没有在途长工具 → 只换这一列的子进程，并广播 `engine_health`。
+   * 所以前端能做的只有传输层的事：
+   *   1) 用户主动「重试」先探一次桥活不活（不活 → 「桥未响应，正在等待…」+ 每 5s 重探，不做假动作）；
+   *   2) 桥活着 → 重建本列 SSE（桥据此探活 / 重建进程）；
+   *   3) 之后不再自己计时催重启（#86 删掉 20s 计时器）：结论交给桥的 engine_health 帧。
+   */
+  async function recoverColumn({ reason = "retry", text = TEXT_RECONNECT } = {}) {
     if (c.released) return { ok: false, stage: "released" };
     if (c.recovering) return { ok: false, stage: "inflight" };
     c.recovering = true;
     try {
-      const health = await probeBridge(1500);
-      if (!health) {
+      const health = reason === "retry" ? await probeBridge(1500) : null;
+      if (reason === "retry" && !health) {
         // 桥不可达：不做假动作（重连不会成功），保持自动重连并等它回来
-        c.bridgeDownWaiting = true; // 退避重连期间顶栏继续显示「桥未启动，正在等待…」
-        showRecoveryText("桥未启动，正在等待…");
+        c.bridgeDownWaiting = true; // 退避重连期间顶栏继续显示「桥未响应，正在等待…」
+        showRecoveryText(TEXT_BRIDGE_DOWN);
         if (!c.bridgeDownNotified) {
           c.bridgeDownNotified = true;
-          shell.toast?.("桥无响应：正在等待它回来，页面会自动接上。也可用托盘或桌面快捷方式重启", "warning");
+          shell.toast?.("桥无响应：正在等待它回来，页面会自动接上", "warning");
         }
         // 桥不可达期间不用 EventSource 退避死磕：每 5s 真探一次 health，
         // 桥一回来就立刻接上（dead port 的连接尝试只会攒一堆无意义的失败）。
@@ -1711,37 +1795,29 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       const wasBridgeDown = c.bridgeDownWaiting;
       c.bridgeDownNotified = false;
       c.bridgeDownWaiting = false;
-      if (wasBridgeDown || reason === "bridge-wait") {
-        // 桥刚回来：直接重连（连接建立时桥会探活 / 需要时只换本列子进程），
-        // 不要拿「引擎无响应」的文案吓人 —— 这时候引擎多半只是在起。
-        showRecoveryText("桥已回来，正在重新连接…");
+      if (health && (wasBridgeDown || reason === "bridge-wait")) {
+        // 桥刚回来：直接重连（连接建立时桥会探活 / 需要时只换本列子进程）
+        showTransientText("桥已回来，正在重新连接…", 15000);
+        c.recoveryPending = true;
         c.retryAttempt = 0;
         c.restoreTriedFor = null;
         c.connect();
         return { ok: true, stage: "bridge-back" };
       }
-      const row = myEngineRow(health);
+      const row = health ? myEngineRow(health) : c.healthRow;
       if (row && (row.state === "starting" || row.starting === true)) {
-        showRecoveryText("引擎正在启动，请稍候…");
+        showRecoveryText(TEXT_STARTING);
         return { ok: false, stage: "starting" };
       }
-      showRecoveryText("引擎无响应（可能刚从睡眠恢复），正在自动恢复…");
       c.recoveryPending = true;
       c.retryAttempt = 0;
-      c.restoreTriedFor = null; // 恢复后允许再自动接管一次
+      c.restoreTriedFor = null; // 重连后允许再自动接管一次
       clearTimeout(c.retryTimer);
       c.retryTimer = null;
       c.watchdog.restartClock(); // 从这次尝试重新计时，不立刻二次触发
       c.watchdog.markFired();
+      showRecoveryText(text);
       c.connect(); // 桥在连接建立时探活（#70）：假活 → 只换这一列的子进程
-      clearTimeout(c.recoveryTimer);
-      c.recoveryTimer = setTimeout(() => {
-        c.recoveryTimer = null;
-        if (!c.recoveryPending) return;
-        c.recoveryPending = false;
-        showRecoveryText("引擎仍未响应：请用托盘「重启」或桌面快捷方式重启 pi-shell");
-        shell.toast?.("引擎仍未恢复：请用托盘或桌面快捷方式重启 pi-shell", "error");
-      }, 20000);
       return { ok: true, stage: "reconnect", engine: row?.id ?? null, reason };
     } finally {
       c.recovering = false;
@@ -1749,26 +1825,43 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   }
   c.recover = recoverColumn;
 
-  /** 看门狗心跳：UI 线程只做一次纯计算（无 HTTP、无 I/O），真实动作交给 recoverColumn */
+  /**
+   * 看门狗心跳：**纯计算**（无 HTTP、无 I/O），只回答「这条 SSE 该不该重连」。
+   * 事实全部来自最近一次 2s /api/health 快照（c.healthRow）+ 本地帧间隔。
+   *   mode="reconnect" → 引擎在干活但这条连接没帧 → 重连（文案不提引擎）；
+   *   mode="bridge"    → 桥说引擎 90s 没动 → 不是传输问题：显示「引擎可能卡住，正在自动恢复…」，
+   *                       并发一次重连（桥只在 SSE 新建连接时探活，不重连就没人去探）；
+   *   mode="none"      → 这一轮结束了 / 还很安静 / 拿不到桥的事实 → 什么都不做。
+   */
   function watchdogTick() {
     c.watchdogTimer = null;
     if (c.released) return; // 已释放：不再自动拉起引擎
-    const verdict = c.watchdog.evaluate({
-      streaming: c.state === "streaming" && !c.recoveryPending,
-      streamStartedAt: c.streamStartedAt,
+    const wd = c.watchdog.state();
+    const sseSilentMs = wd.lastDataAt ? Math.max(0, Date.now() - wd.lastDataAt) : 0;
+    const verdict = evaluateTransport({
+      streamingFromHealth: c.healthRow?.state === "streaming",
+      bridgeSilentMs: c.healthRow?.silentMs,
+      sseSilentMs,
+      sseSilentThresholdMs: wd.idleMs,
     });
-    if (!verdict.silent) {
+    if (verdict.mode === "none" || c.recoveryPending || c.recovering) {
+      c.watchdogDebug = { fired: c.watchdogDebug.fired, lastSilentMs: sseSilentMs, lastReason: verdict.mode };
       c.watchdogTimer = setTimeout(watchdogTick, 2000);
       return;
     }
-    if (!verdict.due) {
+    // 冷却：同一个结论不在 30s 内反复动作（不刷屏、不狂重连）；数据帧到达会自动重新计时
+    const gate = c.watchdog.evaluate({ streaming: true, at: Date.now() });
+    if (!gate.due) {
+      c.watchdogDebug = { fired: c.watchdogDebug.fired, lastSilentMs: sseSilentMs, lastReason: `${verdict.mode}:cooldown` };
       c.watchdogTimer = setTimeout(watchdogTick, 2000);
       return;
     }
     c.watchdog.markFired();
-    c.watchdogDebug = { fired: c.watchdogDebug.fired + 1, lastSilentMs: verdict.silentMs, lastReason: "silent" };
-    showRecoveryText("引擎无响应（可能刚从睡眠恢复），正在自动恢复…");
-    void recoverColumn({ reason: "watchdog" });
+    c.watchdogDebug = { fired: c.watchdogDebug.fired + 1, lastSilentMs: sseSilentMs, lastReason: verdict.mode };
+    void recoverColumn({
+      reason: verdict.mode === "bridge" ? "watchdog-bridge" : "watchdog",
+      text: verdict.mode === "bridge" ? TEXT_ENGINE_MAYBE_STALLED : TEXT_RECONNECT,
+    });
     c.watchdogTimer = setTimeout(watchdogTick, 2000);
   }
 
@@ -1781,12 +1874,12 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   function stopWatchdog() {
     clearTimeout(c.watchdogTimer);
     c.watchdogTimer = null;
-    clearTimeout(c.recoveryTimer);
-    c.recoveryTimer = null;
+    clearTimeout(c.recoveryClearTimer);
+    c.recoveryClearTimer = null;
     c.recoveryPending = false;
   }
 
-  /** 验收/排障：看门狗只读状态（时钟、最近一次点火、静默多久） */
+  /** 验收/排障：看门狗只读状态（时钟、最近一次动作、静默多久、桥的事实） */
   c.watchdogDebugState = () => {
     const wd = c.watchdog.state();
     const now = Date.now();
@@ -1801,6 +1894,12 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       recoveryText: c.recoveryText,
       bannerText: el.reconnect.hidden ? "" : el.reconnectText.textContent,
       bannerVisible: el.reconnect.hidden === false,
+      // 桥的事实（前端判据的唯一输入，排障/验收直接看它）
+      bridgeState: c.healthRow?.state ?? null,
+      bridgeSilentMs: c.healthRow?.silentMs ?? null,
+      bridgePending: c.healthRow?.pending ?? null,
+      healthAgeMs: c.healthAt ? now - c.healthAt : null,
+      lastEngineHealth: c.lastEngineHealth,
       ...c.watchdogDebug,
     };
   };
@@ -1821,12 +1920,12 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     const fast = [1000, 2000, 4000];
     const delay = c.retryAttempt < fast.length ? fast[c.retryAttempt] : RECONNECT_SLOW_MS;
     c.retryAttempt += 1;
-    // 桥已经确认不可达（用户点过「重试」/看门狗探过）→ 退避期间继续显示「桥未启动，正在等待…」，
+    // 桥已经确认不可达（用户点过「重试」/health 轮询失败）→ 退避期间继续显示「桥未响应，正在等待…」，
     // 不要退回成「事件流断开」把上一步的结论冲掉。
     setConnection(
       false,
       c.bridgeDownWaiting
-        ? `桥未启动，正在等待…（第 ${c.retryAttempt} 次重连，${delay / 1000}s 后）`
+        ? `桥未响应，正在等待…（第 ${c.retryAttempt} 次重连，${delay / 1000}s 后）`
         : c.retryAttempt <= fast.length
           ? `事件流断开：${delay / 1000}s 后第 ${c.retryAttempt} 次重连…`
           : `事件流断开：已重试 ${c.retryAttempt} 次，仍在后台重试（每 ${RECONNECT_SLOW_MS / 1000}s 一次，可用「重试」立即重连）…`,
@@ -2180,6 +2279,11 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       if (Number.isFinite(frame.seq)) c.lastSeq = frame.seq; // S4：重连游标（?since=）
       // #71：只有「数据帧」能证明 pi 子进程还在说话（控制帧/心跳只能证明桥活着）
       if (isDataFrame(frame)) markEngineData();
+      if (frame.type === "engine_health") {
+        // #86：桥的引擎结论（stalled / recovered / recover_failed）—— 前端只翻译，不加判断
+        handleEngineHealth(frame);
+        return;
+      }
       if (frame.type === "resume") {
         handleResume(frame);
         return;
@@ -2376,7 +2480,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       return;
     }
     if (method === "setStatus") {
-      // #69：按 statusKey 多灯并存（EXT-B 的 "ext-b" 与 EXT-A 的 "ext-a" 不再互相顶掉）。
+      // #69：按 statusKey 多灯并存（ARCHON 的 "archon" 与 HELIOS 的 "murphy" 不再互相顶掉）。
       // 协议（pi 1.9.1 docs/rpc-extension-ui.md）：statusText 省略/undefined = 清除该 key。
       // 只接受字符串：非字符串当「没有文本」处理，不做 String() 强转（避免把对象/数字当灯显示）。
       const key = typeof req.statusKey === "string" && req.statusKey ? req.statusKey : "default";
