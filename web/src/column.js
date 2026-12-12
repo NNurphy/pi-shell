@@ -13,6 +13,7 @@ import { renderEntry, fmtDuration, fmtClockTime, fmtFullTime, seedToolMeta, note
 import { createTranscript } from "./stream.js";
 import { renderMarkdown } from "./markdown.js";
 import { xIcon } from "./icons.js";
+import { createWatchdog, isDataFrame } from "./watchdog.js";
 
 const LAZY_CHUNK = 100; // 长会话先渲染末 100 条，向上滚动追加
 const NEAR_BOTTOM = 60;
@@ -58,7 +59,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     planModeClose: q("[data-role=plan-mode-close]"),
     imageInput: q("[data-role=image-input]"),
     fileInput: q("[data-role=file-input]"),
-    // v1.3.0 行内斜杠命令面板（每列一份，见文件后半「斜杠命令」段）
+    // v1.6 行内斜杠命令面板（每列一份，见文件后半「斜杠命令」段）
     cmdPanel: q("[data-role=cmd-panel]"),
     cmdQuery: q("[data-role=cmd-query]"),
     cmdCount: q("[data-role=cmd-count]"),
@@ -86,7 +87,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     cwdPending: false, // B1/T6：createSession 切目录期间为 true（refreshChanges 不得用旧 cwd 查 diff）
     title: "新会话",
     attachState: "idle", // idle | viewing | attached | failed
-    cwdMissing: false, // 接管失败是否因为「项目目录已移动或删除」（决定是否显示「重定位目录…」）
+    cwdMissing: false, // #62：接管失败是否因为「项目目录已移动或删除」（决定是否显示「重定位目录…」）
     attachSessionRef: null,
     lastEntryId: null,
     lastSessionState: null, // 最近一次 get_state / SSE session（模型/思考级别真相）
@@ -115,6 +116,16 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     // ---- SSE ----
     es: null,
     lastSeq: null, // S4：已应用的最后一个 SSE seq（断线重连带 ?since=，桥只回放落盘点之后的尾巴）
+    // #71：SSE 看门狗（streaming 且 45s 无数据帧 → 引擎无响应）
+    watchdog: createWatchdog(),
+    watchdogTimer: null,
+    watchdogDebug: { fired: 0, lastSilentMs: 0, lastReason: "" },
+    recovering: false, // 本列一次恢复流程进行中（防重入）
+    recoveryPending: false, // 已经发起恢复、还没收到新数据帧（决定「已恢复 / 仍未响应」提示）
+    recoveryTimer: null,
+    recoveryText: "", // 顶栏恢复提示的原文（恢复成功后要能精确清掉）
+    bridgeDownWaiting: false, // 已确认桥不可达 → 退避重连期间顶栏保持「桥未启动，正在等待…」
+    bridgeDownNotified: false,
     needsAuthoritativeReload: false, // S4：回放过尾巴 / truncated → 本回合结束后做一次权威重载
     reloadPending: false, // 重载进行中又来了一次「必须重载」→ 结束后再补一次
     reloading: false,
@@ -135,9 +146,12 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     retryAttempt: 0,
     retryTimer: null,
     backfilling: false,
-    // ---- 扩展 UI（该引擎的 widget/status 只影响这一列） ----
+    // ---- 扩展 UI（该引擎的 widget/status 只影响这一列；按 statusKey 多灯并存） ----
     widgetLines: [],
-    // ---- 计划协议（卡片从消息标记 + 计划文件派生，不新增会话存储） ----
+    extStatuses: new Map(),
+    extStatus: "",
+    enginePid: null, // #69：上一帧 bridge_state 报的引擎 pid（判「引擎换了进程」用）
+    // ---- v1.6 计划协议（卡片从消息标记 + 计划文件派生，不新增会话存储） ----
     planCards: new Map(), // planPath → card 控制器（同一路径全列只留一个 DOM 卡片节点）
     planSkeleton: null, // 流式期间「正在生成计划…」骨架
     planTicker: null,
@@ -160,7 +174,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   c.setAttachState = (next, text = "", { cwdMissing = false } = {}) => {
     c.attachState = next;
-    // 目录缺失（项目目录改名/移动）只在真正接管失败时给「重定位目录…」出口；
+    // #62：目录缺失（项目目录改名/移动）只在真正接管失败时给「重定位目录…」出口；
     // 其它失败（并台保护、引擎出错）不显示，避免用户把正常冲突当目录问题去迁。
     c.cwdMissing = next === "failed" && (cwdMissing === true || /项目目录已移动或删除/.test(String(text || "")));
     el.attachBanner.hidden = next === "idle" || next === "attached";
@@ -286,7 +300,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         c.setAttachState("attached");
         c.refreshStats();
       } else if (c.attachState !== "failed") {
-        // 接管失败的 SSE 可能先于这次 HTTP 响应到达（响应体更大，帧更小）——
+        // #62：接管失败的 SSE 可能先于这次 HTTP 响应到达（响应体更大，帧更小）——
         // 已落到 failed 就不再被回退成 viewing，否则「重定位目录…」会被这一个 race 抹掉。
         c.setAttachState("viewing", "接管中…（内容已可读，可先向上滚动查看）");
       }
@@ -300,7 +314,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         // 同一文案覆盖两种 409：并台保护（另一个标签页/列已打开）/ cwd 丢失
         const taken = /已在另一个标签页打开/.test(err.message);
         if (!taken) {
-          // 目录丢失时把失败目标记在本列上 —— 「重定位目录…」要拿它做 oldCwd / 待迁文件
+          // #62：目录丢失时把失败目标记在本列上 —— 「重定位目录…」要拿它做 oldCwd / 待迁文件
           c.sessionPath = session.path;
           c.cwd = session.cwd || c.cwd;
           c.title = session.title || c.title;
@@ -715,7 +729,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         }
         if (item.durationMs == null && item.startedAt != null) hasRunningTool = true;
       } else {
-        // 计划协议：assistant 正文里的 PLAN_READY 行不渲染，卡片挂在正文之后
+        // v1.6 计划协议：assistant 正文里的 PLAN_READY 行不渲染，卡片挂在正文之后
         if (item.kind === "assistant") {
           const split = splitPlanMarker(item.text);
           item.planPath = split.path;
@@ -725,7 +739,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         }
       }
       // 兜底不变量（回合没重载成功也成立）：同一轮里思考行永远排在正文行之前。
-      // 直播态思考**保持展开**（用户坐在电脑前要看思考过程），折叠只在回合落定后由 entries 承担。
+      // 直播态思考**保持展开**（Murphy 坐在电脑前要看思考过程），折叠只在回合落定后由 entries 承担。
       if (item.kind === "thinking") ensureThinkingBeforeTurnText(node, item);
       const durEl = bound
         ? node.firstChild?.querySelector?.('[data-role="tool-duration"]')
@@ -813,8 +827,9 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     return true;
   }
 
-  // ============================ v1.3.0 计划协议（PLAN_READY 卡片 + 计划模式条） ============================
+  // ============================ v1.6 计划协议（PLAN_READY 卡片 + 计划模式条） ============================
   //
+  // 契约见 docs/design/v1.6-plan-protocol.md §3 与 v1.6-slash-and-plan-design.md §2.2 / §3.6–3.7。
   // 三条硬约束：
   //   ① 卡片是「轮内附件块」，不是新消息：同一路径在本列只保留一个 DOM 卡片节点，更新只改内容；
   //   ② 卡片状态完全由「消息文本里的标记 + GET /api/plan 的响应」派生，不引入会话存储 / 新 SSE 事件；
@@ -905,7 +920,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     applyComposerState(); // placeholder 跟着模式条走（applyComposerState 内部判 planModeVisible）
   }
 
-  /** 发送一条消息后：以 /plan 开头 → 进计划模式；否则退出 */
+  /** 发送一条消息后：以 /plan 开头 → 进计划模式；否则退出（口径 6） */
   function notePlanModeFromText(text) {
     const raw = String(text ?? "");
     if (PLAN_MODE_RE.test(raw)) {
@@ -1481,7 +1496,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       const ok = await shell.openPlanSource(rel, card.absPath || rel);
       if (ok !== false) return;
     }
-    // 降级：面板不可用 / 文件在 cwd 之外 → 复制路径 + toast
+    // 降级：面板不可用 / 文件在 cwd 之外 → 复制路径 + toast（口径 4）
     const ok = await copyText(card.absPath || card.path);
     shell.toast(ok ? "路径已复制（未打开文件面板）" : "复制失败：请手动复制路径", ok ? "info" : "error");
   }
@@ -1568,6 +1583,186 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     if (!ok) el.reconnectText.textContent = text;
   }
 
+  // ==================== #71 引擎无响应（假活）恢复 ====================
+
+  /** 桥可达性探活：只读 /api/health（1.5s 超时）。桥卡死时这个请求也会挂 → 不能无限等 */
+  async function probeBridge(ms = 1500) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), ms);
+    try {
+      const res = await apiFetch(clientId, "/api/health", { cache: "no-store", signal: ctl.signal });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** 本列引擎在桥的健康快照里是哪一行（拿不到就 null：引擎可能已被回收） */
+  function myEngineRow(health) {
+    const rows = Array.isArray(health?.engines) ? health.engines : [];
+    return rows.find((row) => row && (row.client === clientId || row.id === clientId)) ?? null;
+  }
+
+  /** 恢复提示统一入口（顶栏 reconnect 条）；只有「恢复流程自己写的文案」才允许被自动清掉 */
+  function showRecoveryText(text) {
+    c.recoveryText = text;
+    setConnection(false, text);
+  }
+
+  /** 收到数据帧：引擎确实还在说话 → 清掉恢复状态，并把「已恢复」告诉用户（不静默） */
+  function markEngineData() {
+    c.watchdog.noteData();
+    if (!c.recoveryPending) return;
+    c.recoveryPending = false;
+    clearTimeout(c.recoveryTimer);
+    c.recoveryTimer = null;
+    c.recoveryText = "";
+    setConnection(true, "");
+    shell.toast?.("引擎已恢复，继续接收输出");
+  }
+
+  /**
+   * 本列引擎恢复（看门狗自动触发 / 用户点「重试」共用）。
+   *
+   * 为什么不在这里直接杀引擎：前端看不到桥侧的「在途请求 + 最近 stdout」，
+   * 乱杀会把正在跑长工具（例如 3 分钟 bash）的引擎打断。真正的判据在桥侧
+   * （bridge/src/index.mjs `probeEngineResponsive`，见 #70）：**连接建立时探一次活**，
+   * 超时且没有在途长工具 → 只换这一列的子进程。所以这里的「恢复动作」是：
+   *   1) 先探桥活不活（不活 → 老实说「桥未启动，正在等待」，保持自动重连，不做假动作）；
+   *   2) 桥活着 → 重建本列 SSE（桥据此探活 / 重建进程），并等新数据帧回执；
+   *   3) 20s 仍无新帧 → 明确指向托盘 / 桌面快捷方式（不再让用户干等）。
+   */
+  async function recoverColumn({ reason = "retry" } = {}) {
+    if (c.released) return { ok: false, stage: "released" };
+    if (c.recovering) return { ok: false, stage: "inflight" };
+    c.recovering = true;
+    try {
+      const health = await probeBridge(1500);
+      if (!health) {
+        // 桥不可达：不做假动作（重连不会成功），保持自动重连并等它回来
+        c.bridgeDownWaiting = true; // 退避重连期间顶栏继续显示「桥未启动，正在等待…」
+        showRecoveryText("桥未启动，正在等待…");
+        if (!c.bridgeDownNotified) {
+          c.bridgeDownNotified = true;
+          shell.toast?.("桥无响应：正在等待它回来，页面会自动接上。也可用托盘或桌面快捷方式重启", "warning");
+        }
+        // 桥不可达期间不用 EventSource 退避死磕：每 5s 真探一次 health，
+        // 桥一回来就立刻接上（dead port 的连接尝试只会攒一堆无意义的失败）。
+        clearTimeout(c.retryTimer);
+        c.retryTimer = setTimeout(() => {
+          c.retryTimer = null;
+          void recoverColumn({ reason: "bridge-wait" });
+        }, 5000);
+        return { ok: false, stage: "bridge-down" };
+      }
+      const wasBridgeDown = c.bridgeDownWaiting;
+      c.bridgeDownNotified = false;
+      c.bridgeDownWaiting = false;
+      if (wasBridgeDown || reason === "bridge-wait") {
+        // 桥刚回来：直接重连（连接建立时桥会探活 / 需要时只换本列子进程），
+        // 不要拿「引擎无响应」的文案吓人 —— 这时候引擎多半只是在起。
+        showRecoveryText("桥已回来，正在重新连接…");
+        c.retryAttempt = 0;
+        c.restoreTriedFor = null;
+        c.connect();
+        return { ok: true, stage: "bridge-back" };
+      }
+      const row = myEngineRow(health);
+      if (row && (row.state === "starting" || row.starting === true)) {
+        showRecoveryText("引擎正在启动，请稍候…");
+        return { ok: false, stage: "starting" };
+      }
+      showRecoveryText("引擎无响应（可能刚从睡眠恢复），正在自动恢复…");
+      c.recoveryPending = true;
+      c.retryAttempt = 0;
+      c.restoreTriedFor = null; // 恢复后允许再自动接管一次
+      clearTimeout(c.retryTimer);
+      c.retryTimer = null;
+      c.watchdog.restartClock(); // 从这次尝试重新计时，不立刻二次触发
+      c.watchdog.markFired();
+      c.connect(); // 桥在连接建立时探活（#70）：假活 → 只换这一列的子进程
+      clearTimeout(c.recoveryTimer);
+      c.recoveryTimer = setTimeout(() => {
+        c.recoveryTimer = null;
+        if (!c.recoveryPending) return;
+        c.recoveryPending = false;
+        showRecoveryText("引擎仍未响应：请用托盘「重启」或桌面快捷方式重启 pi-shell");
+        shell.toast?.("引擎仍未恢复：请用托盘或桌面快捷方式重启 pi-shell", "error");
+      }, 20000);
+      return { ok: true, stage: "reconnect", engine: row?.id ?? null, reason };
+    } finally {
+      c.recovering = false;
+    }
+  }
+  c.recover = recoverColumn;
+
+  /** 看门狗心跳：UI 线程只做一次纯计算（无 HTTP、无 I/O），真实动作交给 recoverColumn */
+  function watchdogTick() {
+    c.watchdogTimer = null;
+    if (c.released) return; // 已释放：不再自动拉起引擎
+    const verdict = c.watchdog.evaluate({
+      streaming: c.state === "streaming" && !c.recoveryPending,
+      streamStartedAt: c.streamStartedAt,
+    });
+    if (!verdict.silent) {
+      c.watchdogTimer = setTimeout(watchdogTick, 2000);
+      return;
+    }
+    if (!verdict.due) {
+      c.watchdogTimer = setTimeout(watchdogTick, 2000);
+      return;
+    }
+    c.watchdog.markFired();
+    c.watchdogDebug = { fired: c.watchdogDebug.fired + 1, lastSilentMs: verdict.silentMs, lastReason: "silent" };
+    showRecoveryText("引擎无响应（可能刚从睡眠恢复），正在自动恢复…");
+    void recoverColumn({ reason: "watchdog" });
+    c.watchdogTimer = setTimeout(watchdogTick, 2000);
+  }
+
+  function startWatchdog() {
+    if (c.watchdogTimer != null) return;
+    c.watchdog.restartClock();
+    c.watchdogTimer = setTimeout(watchdogTick, 2000);
+  }
+
+  function stopWatchdog() {
+    clearTimeout(c.watchdogTimer);
+    c.watchdogTimer = null;
+    clearTimeout(c.recoveryTimer);
+    c.recoveryTimer = null;
+    c.recoveryPending = false;
+  }
+
+  /** 验收/排障：看门狗只读状态（时钟、最近一次点火、静默多久） */
+  c.watchdogDebugState = () => {
+    const wd = c.watchdog.state();
+    const now = Date.now();
+    return {
+      idleMs: wd.idleMs,
+      cooldownMs: wd.cooldownMs,
+      lastDataAt: wd.lastDataAt,
+      silentMs: wd.lastDataAt ? now - wd.lastDataAt : 0,
+      fires: wd.fires,
+      streaming: c.state === "streaming",
+      recoveryPending: c.recoveryPending,
+      recoveryText: c.recoveryText,
+      bannerText: el.reconnect.hidden ? "" : el.reconnectText.textContent,
+      bannerVisible: el.reconnect.hidden === false,
+      ...c.watchdogDebug,
+    };
+  };
+
+  /** 验收/排障：把阈值改小（证据脚本不必真等 45s；默认值由单测锁定） */
+  c.setWatchdogIdleMs = (ms) => {
+    const value = Number(ms);
+    if (!Number.isFinite(value) || value <= 0) return c.watchdog.state();
+    c.watchdog = createWatchdog({ idleMs: value, cooldownMs: Math.min(value, c.watchdog.cooldownMs) });
+    return c.watchdog.state();
+  };
+
   // 断线不退让（S4 / 设计 §5.4）：前三次 1s/2s/4s，之后固定 15s 一次一直重试；
   // 「回到可见页面」时（visibilitychange）还会立即 manualRetry 一次，手机 suspend 回来不用等退避。
   const RECONNECT_SLOW_MS = 15000;
@@ -1576,14 +1771,22 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     const fast = [1000, 2000, 4000];
     const delay = c.retryAttempt < fast.length ? fast[c.retryAttempt] : RECONNECT_SLOW_MS;
     c.retryAttempt += 1;
+    // 桥已经确认不可达（用户点过「重试」/看门狗探过）→ 退避期间继续显示「桥未启动，正在等待…」，
+    // 不要退回成「事件流断开」把上一步的结论冲掉。
     setConnection(
       false,
-      c.retryAttempt <= fast.length
-        ? `事件流断开：${delay / 1000}s 后第 ${c.retryAttempt} 次重连…`
-        : `事件流断开：已重试 ${c.retryAttempt} 次，仍在后台重试（每 ${RECONNECT_SLOW_MS / 1000}s 一次，可用「重试」立即重连）…`,
+      c.bridgeDownWaiting
+        ? `桥未启动，正在等待…（第 ${c.retryAttempt} 次重连，${delay / 1000}s 后）`
+        : c.retryAttempt <= fast.length
+          ? `事件流断开：${delay / 1000}s 后第 ${c.retryAttempt} 次重连…`
+          : `事件流断开：已重试 ${c.retryAttempt} 次，仍在后台重试（每 ${RECONNECT_SLOW_MS / 1000}s 一次，可用「重试」立即重连）…`,
     );
     clearTimeout(c.retryTimer);
-    c.retryTimer = setTimeout(() => c.connect(), delay);
+    // 计时器自己清零：否则「已排过但已触发」的陈旧 id 会让后面的代码误以为还有重连在排着
+    c.retryTimer = setTimeout(() => {
+      c.retryTimer = null;
+      c.connect();
+    }, delay);
   }
 
   c.manualRetry = () => {
@@ -1591,6 +1794,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     c.retryAttempt = 0;
     c.restoreTriedFor = null; // 用户主动重试：允许再自动接管一次（否则重连成功后永远不重试）
     clearTimeout(c.retryTimer);
+    c.retryTimer = null;
     setConnection(true, "");
     c.connect();
   };
@@ -1853,7 +2057,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   }
   c.applyWanted = applyWanted;
 
-  /** 调试/排障用：本列的重连恢复状态（只读） */
+  /** 验收/排障用：本列的重连恢复状态（只读） */
   c.restoreDebug = () => ({
     sessionPath: c.sessionPath,
     sessionId: c.sessionId,
@@ -1870,6 +2074,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   c.connect = () => {
     if (c.released) return null; // 已释放：不自动重连（否则会悄悄把引擎重新拉起来）
+    startWatchdog(); // #71：本列 SSE 建立即开始盯「静默」
     // 重连/接管后不叠一条旧连接（旧 EventSource 连着旧引擎，接管后那条已不属于本列）
     try {
       c.es?.close();
@@ -1886,7 +2091,9 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     es.onopen = () => {
       if (c.es !== es) return;
       c.retryAttempt = 0;
-      setConnection(true, "");
+      c.bridgeDownWaiting = false; // 连接建立 = 桥回来了
+      // #71：恢复流程进行中时不清顶栏（否则用户看不到「正在恢复」的中间态，以为已经好了）
+      if (!c.recoveryPending) setConnection(true, "");
       backfill();
       // P0：重连回来要先知道「引擎手里现在是哪条会话」——桥每次连接都会现发一帧 bridge_state 快照，
       // 等它到了再判（缓存里的 bridgeSessionId 是上一个引擎的身份，不能拿它判）。
@@ -1906,10 +2113,12 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       if (c.es !== es) return; // 已经被更新的连接取代：不碰它，也不排退避
       scheduleReconnect();
     };
-    // 帧处理抽成 applyFrame：SSE 用它，调试时也能用 __piShell.applyFrame 注入合成事件
+    // 帧处理抽成 applyFrame：SSE 用它，验收脚本也能用 __piShell.applyFrame 注入合成事件
     c.applyFrame = (frame) => {
       if (!frame || typeof frame !== "object") return;
       if (Number.isFinite(frame.seq)) c.lastSeq = frame.seq; // S4：重连游标（?since=）
+      // #71：只有「数据帧」能证明 pi 子进程还在说话（控制帧/心跳只能证明桥活着）
+      if (isDataFrame(frame)) markEngineData();
       if (frame.type === "resume") {
         handleResume(frame);
         return;
@@ -1917,6 +2126,12 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       if (frame.type === "bridge_state") {
         // S4：引擎当前真正持有的会话（发送前的身份校验用）
         if (frame.session && "sessionId" in frame.session) c.bridgeSessionId = frame.session.sessionId ?? null;
+        // #69：引擎换了进程（被回收重建 / 重启）→ 旧扩展的灯属于旧进程，清掉等新引擎重新上报。
+        // 只按 pid 变化清：普通 SSE 重连是同一个引擎，扩展不会重新上报，清了就再也回不来。
+        if (Number.isInteger(frame.pi?.pid)) {
+          if (c.enginePid != null && frame.pi.pid !== c.enginePid) clearExtStatuses();
+          c.enginePid = frame.pi.pid;
+        }
         c.paintStatus(frame.pi, frame.from, frame.to, frame.session);
         // P0：重连后以「本次连接的快照」判引擎手里的会话是不是本列的（防抖：latch 保证一次）。
         // 引擎还在 starting/not_started 时不抢（等状态帧；否则会撞上 PI_NOT_READY 白报错）。
@@ -1996,7 +2211,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         return;
       }
       if (frame.type === "rpc_reconciled") {
-        // 迟到回执对账：真实回执在假超时之后到达 → 撤掉 504/超时提示，
+        // v1.7.1 迟到回执对账：真实回执在假超时之后到达 → 撤掉 504/超时提示，
         // 顺带做一次轻量状态与顶栏同步（不碰输入区、不动会话内容）
         if (frame.ok === true) {
           if (/504|超时/.test(String(el.notice?.textContent ?? ""))) c.showNotice("");
@@ -2049,7 +2264,9 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   c.disconnect = () => {
     clearTimeout(c.retryTimer);
+    c.retryTimer = null;
     clearTimeout(c.restoreCheckTimer);
+    stopWatchdog(); // #71：没连接就不存在「静默」，不留悬空计时器
     c.restoreCheckTimer = null;
     c.restoreCheckPending = false;
     // P0：没连接就不再担保「引擎手里是哪条会话」——下一个连接的快照到达前一律视为未知
@@ -2067,6 +2284,8 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     c.disconnect();
     c.state = "released";
     c.streamStartedAt = null;
+    c.enginePid = null; // 引擎已经不在：下一次 bridge_state 的 pid 不跟旧值比较
+    clearExtStatuses();
     c.setAttachState("idle");
     c.showNotice(text);
     applyComposerState();
@@ -2083,6 +2302,12 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   // ============================ 扩展 UI ============================
 
+  /** #69：清掉本列所有扩展状态灯（释放引擎 / 引擎换进程时用，Map 只存内存、不写会话） */
+  function clearExtStatuses() {
+    c.extStatuses.clear();
+    c.extStatus = "";
+  }
+
   c.handleExtRequest = (req) => {
     const method = req?.method;
     if (method === "notify") {
@@ -2090,8 +2315,19 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       return;
     }
     if (method === "setStatus") {
-      const text = String(req.statusText || "").replace(/\u001b\[[0-9;]*m/g, "");
-      c.extStatus = text;
+      // #69：按 statusKey 多灯并存（ARCHON 的 "archon" 与 HELIOS 的 "murphy" 不再互相顶掉）。
+      // 协议（pi 1.9.1 docs/rpc-extension-ui.md）：statusText 省略/undefined = 清除该 key。
+      // 只接受字符串：非字符串当「没有文本」处理，不做 String() 强转（避免把对象/数字当灯显示）。
+      const key = typeof req.statusKey === "string" && req.statusKey ? req.statusKey : "default";
+      const text = typeof req.statusText === "string" ? req.statusText.replace(/\u001b\[[0-9;]*m/g, "").trim() : "";
+      if (text) c.extStatuses.set(key, text);
+      else c.extStatuses.delete(key);
+      // 按 key 稳定排序（不是插入序）：同一批灯在每次重报时位置固定，不会因 key 删了再加就左右跳动。
+      c.extStatus = Array.from(c.extStatuses.entries())
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([, value]) => value)
+        .filter(Boolean)
+        .join(" · ");
       shell.columnUpdated(c);
       return;
     }
@@ -2247,7 +2483,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   c.ensureSessionIdentity = ensureSessionIdentity;
 
   /**
-   * v1.3.0：真实发一条消息（用户输入 / 计划卡片的批准与修改意见共用同一条通路）。
+   * v1.6：真实发一条消息（用户输入 / 计划卡片的批准与修改意见共用同一条通路）。
    * 返回 true = 已到达桥；false = 没发出去（调用方决定是否回滚 UI）。
    */
   async function sendMessage(message, { images = [], streamingBehavior, identityChecked = false } = {}) {
@@ -2294,7 +2530,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     el.input.value = "";
     c.attachments.length = 0;
     paintAttachments();
-    notePlanModeFromText(message); // 计划模式条：/plan 开头进，其余退出
+    notePlanModeFromText(message); // 计划模式条：/plan 开头进，其余退出（口径 6）
     await sendMessage(message, { images, streamingBehavior, identityChecked: true });
   };
 
@@ -2322,11 +2558,11 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     c.submitPrompt(el.behavior.hidden ? undefined : el.behavior.value);
   });
 
-  // ============================ 斜杠命令（v1.3.0）============================
+  // ============================ 斜杠命令（v1.6）============================
   //
   // 入口：输入框打 `/`（且尚未出现空白）→ 下一帧开面板；Ctrl+K / ⋯「命令面板」等价入口。
   // 选中语义：插入 `/name ` 到本列输入框（光标在名字后），**不发消息**，面板关闭，焦点留输入框。
-  // 焦点永远在 textarea：面板内没有 Tab 停靠点，高亮用 aria-activedescendant 表达（无障碍：焦点留在输入框，高亮用 aria-activedescendant）。
+  // 焦点永远在 textarea：面板内没有 Tab 停靠点，高亮用 aria-activedescendant 表达（DESIGN §3.3/3.5）。
 
   const CMD_SOURCES = ["extension", "prompt", "skill", "builtin"];
   const CMD_SOURCE_LABEL = { extension: "扩展命令", prompt: "提示词模板", skill: "技能", builtin: "内置命令" };
@@ -2354,7 +2590,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     return m ? m[1] : null;
   }
 
-  /** 行尾标注：桥给了 acceptsArgs 就用它；否则按来源保守标注（无显式标记时按来源保守标注） */
+  /** 行尾标注：桥给了 acceptsArgs 就用它；否则按来源保守标注（DESIGN §4.1 #6） */
   function commandFlag(item) {
     if (typeof item.acceptsArgs === "boolean") return item.acceptsArgs ? CMD_FLAG_ARGS : CMD_FLAG_NONE;
     const src = String(item.source || "");
@@ -2658,7 +2894,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     if (c.attachSessionRef) c.openSession(c.attachSessionRef);
   });
 
-  // 目录缺失的会话没有再接管的意义 → 给一个「把会话迁到改名后的目录」的出口
+  // #62：目录缺失的会话没有再接管的意义 → 给一个「把会话迁到改名后的目录」的出口
   // 原目录取「这次打开的那条会话」自己的 cwd（引擎空转时 c.cwd 会被引擎状态刷回工作区目录）
   el.attachRelocate?.addEventListener("click", () => {
     const target = c.attachSessionRef ?? null;
@@ -2668,7 +2904,8 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       col: c,
     });
   });
-  el.reconnectBtn.addEventListener("click", () => c.manualRetry());
+  // #71：「重试」先探活再决定（桥不可达 → 等待；桥活引擎死 → 走本列引擎恢复），不是只重连 SSE
+  el.reconnectBtn.addEventListener("click", () => void recoverColumn({ reason: "retry" }));
 
   // 点/聚焦/输入都算「切到这一列」（顶栏、侧栏、面板跟着走）
   for (const type of ["pointerdown", "focusin", "input"]) {

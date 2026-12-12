@@ -200,7 +200,9 @@ test("默认超时常量为 30s；握手为 15s", async () => {
   assert.equal(HANDSHAKE_TIMEOUT_MS, 15000);
 });
 
-test("握手失败或超时 → 终止子进程（随后走 close 崩溃路径）", async () => {
+// #64 起：单次超时**不再**判死（子进程还活着就重试，见 rpc-handshake-slow.test.mjs）；
+// 仍然按崩溃处理的是「非超时的握手错误」（PI_ERROR / PI_NOT_READY 等）。
+test("握手返回错误（非超时）→ 终止子进程（随后走 close 崩溃路径）", async () => {
   const rpc = makeRpc();
   const killed = [];
   rpc.child = {
@@ -214,7 +216,7 @@ test("握手失败或超时 → 终止子进程（随后走 close 崩溃路径�
       killed.push(sig);
     },
   };
-  rpc.request = () => Promise.reject(Object.assign(new Error("timeout"), { code: "TIMEOUT" }));
+  rpc.request = () => Promise.reject(Object.assign(new Error("bad state"), { code: "PI_ERROR" }));
   rpc._handshake();
   await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(killed, ["SIGTERM"]);

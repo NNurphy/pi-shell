@@ -1,4 +1,4 @@
-// pi-shell bridge · 目录选择双轨实现
+// pi-shell bridge · 目录选择（#50）双轨实现
 //
 // 为什么需要两条轨：
 // 1) `GET /api/fs/dirs`：内置目录浏览器（纯 HTTP，手机/Tailscale 也能用）；

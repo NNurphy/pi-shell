@@ -9,7 +9,7 @@ function fakeRpc({ state = "idle", pid = 1000, sessionFile = null, sessionId = n
     state,
     stopped: 0,
     lastGetState: { sessionFile, sessionId },
-    snapshot: () => ({ pid, state: rpc.state }),
+    snapshot: () => ({ pid, state: rpc.state, starting: state === "starting", startingMs: 0 }),
     stop: async () => {
       rpc.stopped += 1;
       rpc.state = "stopping";
@@ -67,6 +67,8 @@ test("Engine：health/state/sessionFile 读的是自己的 rpc", () => {
     client: "a",
     tab: null,
     state: "idle",
+    starting: false, // #64：启动中标记（state 枚举不变）
+    startingMs: 0,
     sessionFile: "C:/s/x.jsonl",
     pid: 42,
     mcp: [],
@@ -164,8 +166,8 @@ test("sweep：正在 stopping 的引擎不重复回收", () => {
   assert.deepEqual(pool.sweep(5000), []);
 });
 
-// v1.2.0：attach / 重连恢复在飞时引擎看起来 idle 且可能没有 SSE —— 不许被空闲回收。
-// 事故：把空闲回收阈值调短（IDLE_MS=3000）时，恢复的 switch_session 要 3.5-5s，
+// v1.5.5：attach / 重连恢复在飞时引擎看起来 idle 且可能没有 SSE —— 不许被空闲回收。
+// 事故：sessionMemory 证据脚本 IDLE_MS=3000 时，restore 的 switch_session 要 3.5-5s，
 // 5s 一轮的 idle-sweep 把正在恢复的引擎 SIGTERM 掉 → engine_restore_failed code=PI_NOT_READY。
 test("sweep：在飞操作（busy）的引擎不回收、isAlive 为 true；结束后重新起算空闲窗口", async () => {
   let clock = 0;
@@ -209,7 +211,7 @@ test("sessionOwner：大小写不敏感 + 排除自己 + 认领中的占位也�
   const { pool } = makePool();
   const a = pool.getOrCreate("a");
   const b = pool.getOrCreate("b");
-  a.rpc.lastGetState.sessionFile = "C:\\Users\\User\\sessions\\One.JSONL";
+  a.rpc.lastGetState.sessionFile = "C:\\Users\\USER\\sessions\\One.JSONL";
   assert.equal(pool.sessionOwner("c:/users/user/sessions/one.jsonl"), a);
   assert.equal(pool.sessionOwner("C:\\Users\\user\\sessions\\one.jsonl", { except: "a" }), null);
   assert.equal(pool.sessionOwner("C:\\USERS\\USER\\SESSIONS\\ONE.JSONL", { except: b.id }), a);

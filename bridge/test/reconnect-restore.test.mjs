@@ -231,7 +231,7 @@ async function startBridge(tag, env = {}) {
       });
       if (child.exitCode === null) child.kill("SIGKILL");
     }
-    await fsp.rm(fixture.root, { recursive: true, force: true });
+    await fsp.rm(fixture.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
   };
 
   return { port, child, fixture, api, readLog, stop, stderr: () => stderrText };

@@ -116,7 +116,7 @@ export function writeShellMcpConfig(filePath, config) {
   return checked.config;
 }
 
-/** 通配（只认 * 与 ?）：`C:\Code\my-app*` → 正则；大小写不敏感（Windows 路径） */
+/** 通配（只认 * 与 ?）：`C:\Code\demo*` → 正则；大小写不敏感（Windows 路径） */
 export function globToRegExp(pattern) {
   const norm = String(pattern ?? "").replace(/\\/g, "/");
   let re = "";
@@ -145,12 +145,16 @@ export function matchRule(cwd, rules = []) {
 }
 
 /**
- * 一条引擎该带哪些 server（首次创建时算一次；用户手动覆盖优先于规则）。
- * @returns {{servers:string[], source:"override"|"rule"|"default"}}
+ * 一条引擎该带哪些 server（首次创建时算一次）。
+ * 优先级（#63）：本次显式请求 override > 项目记忆 project > cwd 规则 rule > 配置 default。
+ * `project` 是该项目记住的名单（string[]）；**空数组也算命中**（= 该项目明确全关），
+ * 与 null / undefined（= 该项目没记过）必须区分。
+ * @returns {{servers:string[], source:"override"|"project"|"rule"|"default"}}
  */
-export function resolveMcpServers({ cwd, config, override = null } = {}) {
+export function resolveMcpServers({ cwd, config, override = null, project = null } = {}) {
   const cfg = config ?? emptyShellMcpConfig();
   if (Array.isArray(override)) return { servers: [...new Set(override)], source: "override" };
+  if (Array.isArray(project)) return { servers: [...new Set(project)], source: "project" };
   const rule = matchRule(cwd, cfg.rules);
   if (rule) return { servers: [...new Set(rule.servers)], source: "rule" };
   return { servers: [...new Set(cfg.default ?? [])], source: "default" };

@@ -245,7 +245,7 @@ test.after(async () => {
     });
     if (child.exitCode === null) child.kill("SIGKILL");
   }
-  if (tmpRoot) await fsp.rm(tmpRoot, { recursive: true, force: true });
+  if (tmpRoot) await fsp.rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 test("打开旧会话后：engine.extra.cwd 回写，health.pi.cwd == 会话 header 的 cwd", { timeout: 60000 }, async () => {

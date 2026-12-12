@@ -1,4 +1,4 @@
-// pi-shell · 1.4.0 统一内联 SVG 线性图标（docs/DESIGN-SYSTEM.md §2）
+// pi-shell · v1.7 统一内联 SVG 线性图标（docs/design/v1.7-workbench-design.md §2）
 // 唯一出口：xIcon(name, {size}) → SVGElement（currentColor，16/20 两档）。
 // 规则（§2.1）：viewBox 0 0 16 16 · fill=none · stroke=currentColor · stroke-width 1.6 ·
 // round cap/join · aria-hidden · focusable=false。不引图标库、不用 emoji、不用单字。
@@ -20,7 +20,7 @@ const ICONS = {
   "chevron-right": { d: ["M6.5 4.5L10 8l-3.5 3.5"] },
   refresh: { d: ["M12.6 7.2a4.7 4.7 0 1 1-1.5-3", "M12.8 2.4v3.1h-3.1"] },
   columns: { d: ["M2.5 3.5h4.2v9H2.5z", "M9.3 3.5h4.2v9H9.3z"] },
-  // 单列 = 一个整栏矩形（与双栏「左右两格」一眼可区分，不能复用 columns）
+  // #56：单列 = 一个整栏矩形（与双栏「左右两格」一眼可区分，不能复用 columns）
   "column-single": { d: ["M2.5 3.5h11v9h-11z"] },
   tree: { d: ["M4 2.5v11", "M4 5.5h3.6", "M4 11h3.6", "M7.6 4.2h4", "M7.6 9.7h4"] },
   file: { d: ["M4 2.5h5l3 3v8H4z", "M9 2.5v3h3"] },

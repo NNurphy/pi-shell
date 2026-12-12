@@ -1,7 +1,7 @@
 # MAP · 「我要改 X，动哪里」
 
-> 适用范围：pi-shell v1.2.0
-> 最后更新：2026-11-25（v1.2.0：接管直读）
+> 适用范围：pi-shell v1.4.4
+> 最后更新：2026-12-12（v1.4.4：慢启动容忍 / 模型表不门禁 / 状态灯快照 / 引擎探活 / 网页看门狗）
 > 维护者：开发 Agent（下一任）
 
 用法：先跳到"先读"章节确认契约，再改文件，最后跑对应验证。
@@ -29,10 +29,13 @@
 | 日志 / 脱敏 / stderr 策略 | 03 §15、H-15、C-05 | `bridge/src/index.mjs`（`log`/`redact`/`PI_SHELL_LOG_FILE`） | `p0-stderr-pipe.mjs`、smoke（N-07） | N-07 |
 | 启动方式 / 工作区切换 | 03 §3 | `bridge/src/index.mjs`（`createRpc`/`handleWorkspace`）、`scripts/start-pi-shell.cmd` | `m1d-workspace-g1.mjs` | F-09、G1-6 |
 | 协议分帧 / 请求配对 | 03 §1 H-6、§6 | `bridge/src/framing.mjs`、`bridge/src/rpc.mjs` | `cd bridge && npm test` | T-04 |
+| 模型列表 / `⟳` 重载 | ARCHITECTURE §13.15 | `bridge/src/models-api.mjs`、`web/src/main.js`（`paintModelsHint`/`maybeRefreshStaleModels`） | `cd bridge && npm test` | — |
+| 扩展状态灯 / SSE 看门狗 | ARCHITECTURE §13.16 | `bridge/src/ext-status.mjs`、`web/src/watchdog.js`、`web/src/column.js` | `cd bridge && npm test` | — |
+| MCP 名单记忆 | ARCHITECTURE §13.14 | `bridge/src/mcp-project-memory.mjs`、`bridge/src/mcp-config.mjs` | `cd bridge && npm test` | — |
 
 ## 一次改动的标准动作
 
-1. 改代码 → `cd bridge && npm test`（216 例，秒级）。
+1. 改代码 → `cd bridge && npm test`（351 例，秒级）。
 2. 跑上表对应 evidence（多数 30–120s）。
 3. 若改了端点/契约：同步 `docs/03 §5`，并在 PR 描述里附验收证据（验收命令｜原始输出｜PASS/FAIL｜涉及文件）。
 4. 若改了判据：先改 `docs/02` 并升版本，**不擅自改验收**。

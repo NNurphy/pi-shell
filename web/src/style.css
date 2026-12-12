@@ -1,5 +1,5 @@
 /* ============================================================================
-   pi-shell · web/src/style.css（Logbook）
+   pi-shell · web/src/style.css（B8 · Logbook）
    规则（docs/DESIGN-SYSTEM.md）：
    - 本文件**不写十六进制色值**，只用 tokens.css 里的变量
    - 分层只允许 1px 规则线 + 间距；阴影只给浮层（下拉/面板/模态）
@@ -25,7 +25,7 @@ option {
   box-sizing: border-box;
 }
 
-/* ---------- 滚动条主题化 ----------
+/* ---------- 滚动条主题化（B8.1） ----------
    以前暗色下滚动条还是系统亮色（右下一条白杠），与「夜班」底完全脱节。
    thumb 取 --scroll-thumb（亮色 = 分隔线深一档，暗色 = 分隔线提亮一档），track 透明，hover/active 再重一档。
    两套写法都要写：标准属性（Firefox / 新 Chromium）+ ::-webkit-scrollbar（Chromium）。
@@ -157,7 +157,7 @@ button {
   flex: none;
 }
 
-/* 移动端抽屉开关 / 遮罩：桌面不渲染（保持 1440 下顶栏与桌面版一致） */
+/* 移动端抽屉开关 / 遮罩：桌面不渲染（保持 1440 下顶栏与 B8 一致） */
 .toggle-wrap,
 .sidebar-scrim {
   display: none;
@@ -181,7 +181,7 @@ button {
   background: var(--surface-hover);
 }
 
-/* 产品标 = 内联 SVG 标志 + 字标，点击回到新会话。
+/* 产品标 = 内联 SVG 标志 + 字标，点击回到新会话（B8.1）。
    标志随主题变色（currentColor），描边 1.5px，无渐变/无发光/无多色。 */
 .brand-btn {
   display: inline-flex;
@@ -402,7 +402,7 @@ button {
   font-size: var(--fs-micro);
   color: var(--accent-ink);
 }
-/* +X −Y（来自 git diff --stat 汇总行）；拿不到 stat 时整块隐藏，只留文件数 */
+/* B8.1：+X −Y（来自 git diff --stat 汇总行）；拿不到 stat 时整块隐藏，只留文件数 */
 .changes .lines {
   display: inline-flex;
   align-items: center;
@@ -421,10 +421,23 @@ button {
   color: var(--ink);
 }
 
+/* #69：扩展状态灯（按 statusKey 多灯并用 " · " 拼接，单行不换行）。
+   宽度不写死：38vw 让 1280 / 1440 宽、1 列 / 2 列下都不挤相邻控件；超长走省略号（悬停 title 看全文）。 */
 .ext-status {
   font-size: var(--fs-label);
   color: var(--ink-3);
-  max-width: 220px;
+  max-width: min(420px, 38vw);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* #65：模型表可能是旧的（引擎还在启动）——顶栏一行轻提示，不挡操作、不占模型下拉的位置 */
+.models-hint {
+  font-size: var(--fs-label);
+  color: var(--ink-3);
+  max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -790,7 +803,7 @@ button {
   text-overflow: ellipsis;
 }
 
-/* 行内操作组（重命名 + 删除）—— 同一容器 / 同一套几何与显隐。
+/* #57：行内操作组（重命名 + 删除）—— 同一容器 / 同一套几何与显隐。
    旧实现：删除按钮 position:absolute; right:4px 直接凸出内收卡片（::before 左右缩进 8px），
    且尺寸（24）/ 底色（surface-2）/ 位置体系与重命名完全割裂。现在两者都是 flex 项：
    桌面 24×24（行左右 padding = 12px > 卡片缩进 8px → 按钮严格落在卡片内），移动端 44×44 命中区。 */
@@ -1126,9 +1139,9 @@ button {
   border-color: var(--line-control);
 }
 
-/* ============================== 会话流（1.4.0：无 turn rail） ============================== */
+/* ============================== 会话流（v1.7：无 turn rail） ============================== */
 
-/* 1.4.0 定稿：取消了旧版 Logbook 左轨。
+/* v1.7 定稿（docs/prototype/v17/screenshots/01-desktop-light-single.png）取消了旧版 Logbook 左轨。
    tokens.css 已删除 --turn-rail，但旧伪元素（竖线 / 序号 / 状态点）还会画在正文上，
    直接压住「AI」头像与流式「pi」标签 → 这里一律禁用，并保留选择器供回归断言探测（永不复活）。
    移动端与桌面同一口径：无左轨，正文左右边缘与输入框对齐。 */
@@ -1574,7 +1587,7 @@ button {
   align-items: center;
   gap: var(--sp-2);
 }
-/* 图片/文件：quiet（无边框，hover 出底）。图标与文字垂直居中、间距均匀、桌面精致利落 */
+/* 图片/文件：quiet（无边框，hover 出底）。#58：图标与文字垂直居中、间距均匀、桌面精致利落 */
 .file-label {
   display: inline-flex;
   align-items: center;
@@ -1636,7 +1649,7 @@ button {
   white-space: nowrap;
   transition: background-color var(--dur-1) var(--ease-std), border-color var(--dur-1) var(--ease-std);
 }
-/* 图标 14px + 文字 line-height:1 → 图标/文字垂直中心误差 ≤1px（像素检查硬断言 ≤1.5px） */
+/* #58：图标 14px + 文字 line-height:1 → 图标/文字垂直中心误差 ≤1px（证据脚本硬断言 ≤1.5px） */
 .composer-toolbar button .ico > svg {
   width: 14px;
   height: 14px;
@@ -1671,7 +1684,7 @@ button {
   cursor: not-allowed;
 }
 /* 中止：danger ghost（透明底 + danger 字 + 控件边框）。
-   与发送同尺寸 / 同 flex 居中 / 同圆角 → streaming 切换时同一个位置零跳动 */
+   #58：与发送同尺寸 / 同 flex 居中 / 同圆角 → streaming 切换时同一个位置零跳动 */
 .composer .btn-danger {
   min-width: 76px;
   height: 30px;
@@ -1692,7 +1705,7 @@ button {
   cursor: not-allowed;
 }
 
-/* 单列 Composer：发送/中止合并为「同一位置一个主按钮」（与双列一致）。
+/* 单列 Composer：发送/中止合并为「同一位置一个主按钮」（B8.1，与双列一致）。
    两个 DOM 都保留（发送/中止，逻辑不变），靠 column.js 写在 form 上的
    data-streaming 只显示其中一个；同 min-width 保证切换时按钮不跳位。
    非当前状态的按钮：visibility:hidden + 0 宽（不显示、不可点、不可聚焦），
@@ -2271,7 +2284,7 @@ button {
   color: var(--ink-3);
 }
 
-/* 单槽预览：独立滚动，可显式关闭 */
+/* #53 单槽预览：独立滚动，可显式关闭 */
 .preview {
   flex: 0 0 auto;
   max-height: 62%;
@@ -2374,7 +2387,7 @@ button {
 
 /* ============================== 命令面板 / 模态 / Toast ============================== */
 
-/* v1.3.0 行内斜杠命令面板：贴 composer 上沿，占流内空间（.log 相应变短），不是居中模态。
+/* v1.6 行内斜杠命令面板：贴 composer 上沿，占流内空间（.log 相应变短），不是居中模态。
    宽度跟随 composer 卡片（776），三列各自独立。 */
 .palette-inline {
   display: flex;
@@ -2530,7 +2543,7 @@ button {
   body[data-cols="1"] .palette-inline { max-width: min(100%, 860px); }
   body[data-cols="2"] .palette-inline { max-width: none; }
 }
-/* 小屏降级（小屏：面板铺满列宽，触摸命中区 44）：面板铺满列宽、触摸行/关闭命中区 44 */
+/* 小屏降级（DESIGN §3.8）：面板铺满列宽、触摸行/关闭命中区 44 */
 @media (max-width: 1099px) {
   .palette-inline { max-height: 280px; }
 }
@@ -2613,7 +2626,7 @@ button {
   color: var(--danger);
 }
 
-/* ============================== 新会话 · 双轨目录选择 ==============================
+/* ============================== A1/#50：新会话 · 双轨目录选择 ==============================
    桌面：固定 540×480 居中卡片（切视图/切目录 0px 跳动）；≤768：贴底 Sheet min(76dvh,560px)。
    结构：pk-view(flex:1,min-height:0) + pk-foot(flex:0 0 auto)；内部只有列表滚动。 */
 .picker {
@@ -3273,7 +3286,7 @@ body[data-hints="off"] .composer textarea::placeholder {
   :root {
     --h-header: 48px;
     --log-pad-x: var(--sp-6);
-    /* 移动端行内操作是 44×44 触控区（标题行因此变高）→ 行高同步抬到 88，
+    /* #57：移动端行内操作是 44×44 触控区（标题行因此变高）→ 行高同步抬到 88，
        让「标题 / 元数据 / 摘要」三行与按钮都完整落在内收卡片内（不再溢出到下一行）。 */
     --row-session-h: 88px;
   }
@@ -3322,7 +3335,7 @@ body[data-hints="off"] .composer textarea::placeholder {
    - 单列对话（#log 占满宽度、左右 12px；不横向滚动，代码块内部滚动）
    - Composer 固定底部（sticky + 安全区），输入框 2 行起，工具栏 44px 命中区
    - 面板（树/文件/Diff/设置）→ 全屏 sheet
-   全部写在 ≤768 媒体查询里：桌面 1440×900 的视觉与桌面版一致（不新增全局规则）。 */
+   全部写在 ≤768 媒体查询里：桌面 1440×900 的视觉与 B8 一致（不新增全局规则）。 */
 
 @media (max-width: 768px) {
   :root {
@@ -3348,6 +3361,7 @@ body[data-hints="off"] .composer textarea::placeholder {
   #reload-models,
   #thinking-select,
   #ext-status,
+  #models-hint,
   #changes-lines {
     display: none;
   }
@@ -3396,7 +3410,7 @@ body[data-hints="off"] .composer textarea::placeholder {
   .session-bar {
     padding: 0 12px;
   }
-  /* 1.4.0：无 turn rail（旧竖线/序号/圆点已在全局 content:none），移动端不再叠位置覆盖 */
+  /* v1.7：无 turn rail（旧竖线/序号/圆点已在全局 content:none），移动端不再叠位置覆盖 */
   /* 长内容不把列撑宽（#log.scrollWidth 必须 ≤ clientWidth） */
   .msg-body,
   .text-block,
@@ -3438,7 +3452,7 @@ body[data-hints="off"] .composer textarea::placeholder {
     bottom: 0;
     z-index: 10;
     padding: 8px 12px max(8px, env(safe-area-inset-bottom));
-    /* 不要纯色遮住画布渐变；顶部极柔和过渡，防滚动文本从缝隙里穿上来 */
+    /* #59：不要纯色遮住画布渐变；顶部极柔和过渡，防滚动文本从缝隙里穿上来 */
     background: linear-gradient(180deg, transparent 0%, var(--canvas) 38%);
   }
   .composer-card {
@@ -3559,7 +3573,7 @@ body[data-hints="off"] .composer textarea::placeholder {
   }
 
   /* ---------- 命中区 ≥ 44px ---------- */
-  /* 按钮是弹性项（不是绝对定位）→ 行不再需要给右侧预留固定宽度；
+  /* #57：按钮是弹性项（不是绝对定位）→ 行不再需要给右侧预留固定宽度；
    * 触控面积 44×44（既有 M8 覆盖口径），落在内收卡片框内。 */
   .session-rename,
   .session-delete {
@@ -4094,8 +4108,8 @@ body.resizing embed {
   font-size: var(--fs-label);
   color: var(--ink-3);
 }
-/* ============================ v1.3.0 计划协议：计划模式条 + 计划卡片 ============================ */
-/* 卡片状态由「消息标记 + 计划文件」派生，样式只负责三种态的外观。
+/* ============================ v1.6 计划协议：计划模式条 + 计划卡片 ============================ */
+/* 契约：docs/design/v1.6-plan-protocol.md §3、v1.6-slash-and-plan-design.md §2.2 / §3.6–3.7。
    卡片是「轮内附件块」：与 .msg / .entry 同处一条时间线（左轨对齐正文），不浮起（无阴影）。 */
 
 /* ---- 计划模式条（composer 卡片内最上方，B4） ---- */
@@ -4590,7 +4604,7 @@ body.resizing embed {
     line-height: 32px;
   }
 }
-/* ============================== 会话标题行内重命名 ============================== */
+/* ============================== #49 会话标题行内重命名 ============================== */
 .session-title-line .s-title-input {
   flex: 1 1 auto;
   min-width: 0;
@@ -4610,7 +4624,7 @@ body.resizing embed {
 .session-title-line[data-editing="true"] .session-title {
   display: none;
 }
-/* 重命名/删除的几何与显隐现由上方 .session-actions 统一提供（不再单列 22px 补丁） */
+/* #57：重命名/删除的几何与显隐现由上方 .session-actions 统一提供（不再单列 22px 补丁） */
 @media (hover: none), (max-width: 768px) {
   .session-rename,
   .session-delete {
@@ -4618,7 +4632,7 @@ body.resizing embed {
   }
 }
 
-/* 面板错误 + 重试（409 ENGINE_NOT_BOUND 等） */
+/* #51 面板错误 + 重试（409 ENGINE_NOT_BOUND 等） */
 .panel-error {
   display: flex;
   align-items: center;
@@ -4648,7 +4662,7 @@ body.resizing embed {
   white-space: nowrap;
 }
 
-/* ============================== 树面板三档 ============================== */
+/* ============================== #52 树面板三档 ============================== */
 .tree-modes {
   display: flex;
   gap: 2px;
@@ -4681,7 +4695,7 @@ body.resizing embed {
   box-shadow: inset 0 0 0 1px var(--line);
 }
 
-/* 树面板打开时 #panel-body.is-tree = flex 列。
+/* #54：树面板打开时 #panel-body.is-tree = flex 列。
    档位条常驻面板顶部，树列表自己滚（长树滚到底也能切档）；
    否则档位条会跟着内容滚出视口，用户想切档必须滚回最顶。 */
 .panel-body.is-tree {
@@ -4820,8 +4834,8 @@ body.resizing embed {
 }
 
 /* ============================================================================
-   1.4.0 · Workbench 现代工作台视觉层
-   依据 docs/DESIGN-SYSTEM.md
+   v1.7.0 · Workbench 现代工作台视觉层
+   依据 docs/design/v1.7-workbench-design.md（R1→R4 定稿）+ 原型 docs/prototype/v17/workbench.html
    本节只做「取值与几何」的重塑，不改信息模型：所有 id / data-role 钩子保持不变。
    ========================================================================== */
 
@@ -4832,7 +4846,7 @@ body.resizing embed {
   background-repeat: no-repeat;
   background-position: top center;
 }
-/* 每列自己承接 --grad-canvas（双列时各自顶部也有柔和氛围光）。
+/* #59：每列自己承接 --grad-canvas（双列时各自顶部也有柔和氛围光）。
    修前它是纯色 var(--canvas)，把 .main 的渐变 100% 盖死 → 实测整个画布毫无渐变。 */
 .column {
   background-color: var(--canvas);
@@ -5020,7 +5034,7 @@ body:not([data-engine="idle"]) .state-dot {
   min-width: 28px;
   padding: 0 var(--sp-2);
 }
-/* 图标严格居中（两枚图标都靠 flex 居中，不靠字号/行高碰运气） */
+/* #56：图标严格居中（两枚图标都靠 flex 居中，不靠字号/行高碰运气） */
 .split-btn .ico {
   pointer-events: none;
 }
@@ -5378,7 +5392,7 @@ body:not([data-engine="idle"]) .state-dot {
     padding-top: env(safe-area-inset-top);
     overflow: hidden;
   }
-  /* 顶栏 overflow:hidden 会裁掉外扩 focus ring（⋯ 上下右被切边）→
+  /* #55：顶栏 overflow:hidden 会裁掉外扩 focus ring（⋯ 上下右被切边）→
      移动端顶栏按钮改用内收聚焦框（不依赖 outline-offset），视觉干净且不被裁。 */
   .bar button:focus-visible,
   .bar button:focus {
@@ -5433,6 +5447,7 @@ body:not([data-engine="idle"]) .state-dot {
   #reload-models,
   #thinking-select,
   #ext-status,
+  #models-hint,
   #changes,
   #engines,
   #split-control {
@@ -5648,7 +5663,7 @@ body:not([data-engine="idle"]) .state-dot {
     gap: var(--sp-2);
     padding: 0 var(--sp-3);
   }
-  /* 移动端主按钮 44px 命中区（特异性需高于桌面 .composer .btn-primary，且在其后出现） */
+  /* #58：移动端主按钮 44px 命中区（特异性需高于桌面 .composer .btn-primary，且在其后出现） */
   .composer .btn-primary,
   .composer .btn-danger {
     height: 44px;
@@ -5753,7 +5768,7 @@ body:not([data-engine="idle"]) .state-dot {
 }
 
 /* ============================================================================
-   目录改名/移动：侧栏「目录缺失」徽标 + 行内「重定位」、列内「重定位目录…」、
+   #62 目录改名/移动：侧栏「目录缺失」徽标 + 行内「重定位」、列内「重定位目录…」、
    弹窗失效目录提示。全部走语义 token（--warning / --accent-ink），亮暗两套自动生效。
    ========================================================================== */
 .group-row.cwd-missing .group-cwd {

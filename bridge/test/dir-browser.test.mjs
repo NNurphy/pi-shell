@@ -1,6 +1,6 @@
-// 双轨目录选择单测（内置目录浏览器 + 本机原生弹窗调度）
+// #50 双轨目录选择单测（内置目录浏览器 + 本机原生弹窗调度）
 //
-// 覆盖：
+// 覆盖（任务卡 v17-backend §2）：
 //   1) 纯函数：路径归一（C: → C:\）、loopback 鉴权、面包屑/父目录
 //   2) listDirs：默认主目录、只列子目录（彻底过滤文件）、隐藏系统垃圾项过滤、不存在 404、
 //      非目录 400、无权限降级（能造出 ACL 拒绝时断言 403，否则明确跳过）
@@ -37,7 +37,7 @@ async function tmpDir(name) {
 }
 
 test.after(async () => {
-  for (const dir of TMP.splice(0)) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  for (const dir of TMP.splice(0)) await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }).catch(() => {});
 });
 
 // ---------- 1) 纯函数 ----------

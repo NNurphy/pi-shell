@@ -4,7 +4,7 @@
 // 纯函数式，无 IO，可单测。
 
 export const DEFAULT_MAX_LINE_BYTES = 32 * 1024 * 1024; // 单行上限 32MiB，超限丢弃该行并记日志
-// 2026-11-25 事故：旧值 8MiB，超大会话 get_entries 的 RPC 响应单行
+// 2026-11-25 事故（PLAN §2 #44）：旧值 8MiB，boss-assist 会话 get_entries 的 RPC 响应单行
 // 8,454,144 字节（全部 entries 装一行）超限被丢 → 桥等不到应答 → 30s 超时接管失败。上限只提高，
 // 「超限丢弃 + pi_line_skipped 日志」的保护底线不变；可用 PI_SHELL_MAX_LINE_BYTES 覆盖。
 

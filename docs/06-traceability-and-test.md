@@ -10,7 +10,7 @@
 
 | 需求 | 阶段 | 任务 | 验收手段 | 备注 |
 |---|---|---|---|---|
-| F-00a 启动桥 | M0 | T-02, T-03 | `/api/health` 字段比对 | 版本 1.5.0 |
+| F-00a 启动桥 | M0 | T-02, T-03 | `/api/health` 字段比对 | 版本 1.9.1 |
 | F-00b 流式 | M0 | T-05 | 首字 ≤3s；增量 ≥2 次 | 手记时 |
 | F-00c 中止 | M0 | T-05 | ≤2s 停写；`isStreaming` ≤5s | — |
 | F-01 会话列表 | M1 | T-06, T-07 | A-01 | title 规则见 03 §7 |
@@ -124,7 +124,7 @@
 
 | # | 套件 | 脚本 | 端口 | 覆盖点 | 在 `--tier full` 内 |
 |---|---|---|---|---|---|
-| 1 | `unit` | `cd bridge && npm test` | — | 桥单测，**226 例**（v1.2.0 实测） | 是 |
+| 1 | `unit` | `cd bridge && npm test` | — | 桥单测，**351 例**（v1.4.4 实测） | 是 |
 | 2 | `firstLoad` | `first-load.mjs` | 7794 | 首启黄金路径 B0–B7（见 §3b） | 是 |
 | 3 | `composer` | `composer-e2e.mjs` | 7810 | C1–C5 键盘路径 / 气泡 / 滚动不抢 | 是 |
 | 4 | `origin` | `origin-ui.mjs` | 脚本默认 | 会话来源分类（user / agent / test） | 是 |
@@ -146,7 +146,7 @@
 > **模型注入**：所有 E2E 套件走 **`scripts/model-config.mjs`** 统一注入（会话顶栏所选模型 > `scripts/model.json`），**依赖真实模型出字**。模型不可用会让套件假失败：`402 Insufficient Balance` 时引擎 471ms 返回空回合，表现为 `composer` / `multi` FAIL（不是代码回归）。排查先看门禁日志里该套件的末尾 4 行输出，再看 `402` / 余额。
 - 端口列的 5 个 **后加套件**端口来自 `scripts/test-gate.mjs` 的 `SUITES`（`test-gate` 用 `PI_SHELL_PORT` 注入）；其余未列端口的套件用脚本自身默认值，**都不占 7788**。
 
-- 每个 E2E 套件自报 `N/N PASS`；逐套件的实测数字以**当次门禁日志**为准（v1.2.0 实测：`unit` 226/226）。
+- 每个 E2E 套件自报 `N/N PASS`；逐套件的实测数字以**当次门禁日志**为准（v1.4.4 实测：`unit` 351/351）。
 - 门禁套件与独立证据脚本是**同一批脚本**：`sessionView` / `sseTail` / `bgContinue` / `bgUi` / `sessionHeader` 既在门禁内，也可单跑取证；`new-session-dir-api|ui`、`cwd-truth-api`、`tree-graph-ui`、`turn-changes-ui`、`tab-independence-ui`、`engines-resource-ui`、`parallel-ui`、`restart-ui` 等按需跑，不在发版主门内。
 
 ---

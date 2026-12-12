@@ -14,7 +14,7 @@ function newRoot(tag = "delete") {
   return root;
 }
 test.after(async () => {
-  for (const root of ROOTS) await fsp.rm(root, { recursive: true, force: true });
+  for (const root of ROOTS) await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 /** 建一个 fixture 会话：<sessions>/<dir>/<name>.jsonl */

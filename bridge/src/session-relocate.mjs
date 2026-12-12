@@ -1,4 +1,4 @@
-// pi-shell bridge · 「项目目录改名/移动后，把旧会话搬迁到新目录」
+// pi-shell bridge · 「项目目录改名/移动后，把旧会话搬迁到新目录」（#62）
 //
 // 问题：pi 把历史会话保存在 `<sessionsRoot>/--<编码 cwd>--/*.jsonl`，第 1 行 header 的 `cwd`
 // 固定记录创建时的目录。项目目录改名后，旧文件与 header 都不会变 → 侧栏留下一个指向
@@ -42,7 +42,7 @@ async function exists(p) {
  * cwd → pi 的会话目录名。
  * 与 pi 1.5.0 `getDefaultSessionDirPath` 的规则完全一致：
  *   "--" + resolve(cwd) 去掉前导分隔符，再把 `/` `\` `:` 都换成 `-` + "--"
- * 例：`C:\projects\demo` → `--C--projects-demo--`
+ * 例：`C:\Users\user\pi-shell` → `--C--Users-user-pi-shell--`
  */
 export function encodeSessionDirName(cwd) {
   return `--${path

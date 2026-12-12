@@ -20,7 +20,7 @@ test.before(() => {
 });
 
 test.after(async () => {
-  if (root) await fsp.rm(root, { recursive: true, force: true });
+  if (root) await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 test("resolveProjectDir：合法目录 → 归一化绝对路径（含中文/空格）", async () => {

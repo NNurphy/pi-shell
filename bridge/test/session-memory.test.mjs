@@ -1,4 +1,4 @@
-// 会话记忆 sidecar（v1.0.0）：桥重启后第一次认领也要接回原会话。
+// 会话记忆 sidecar（v1.5.2）：桥重启后第一次认领也要接回原会话。
 // 单测覆盖：① 写入（结构 / updatedAt / 原子写无 tmp 残留）② 加载 ③ 损坏容错
 // ④ LRU 上限 ⑤ 路径口径（PI_SHELL_LAST_SESSIONS_FILE > PI_SHELL_SESSIONS_DIR 旁 > agentDir）
 import test from "node:test";
@@ -22,7 +22,7 @@ function newRoot() {
   return root;
 }
 test.after(() => {
-  for (const root of ROOTS) fs.rmSync(root, { recursive: true, force: true });
+  for (const root of ROOTS) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 const SESSIONS_DIR = path.join("C:", "Users", "user", ".pi", "agent", "sessions");

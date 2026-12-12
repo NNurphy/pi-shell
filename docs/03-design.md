@@ -1,6 +1,6 @@
 # 03 · 开发文档（技术设计）
 
-版本 **v1.2.0** ｜ 依赖：pi 1.5.0 / Node 24 / Windows 11
+版本 **v1.2.0** ｜ 依赖：pi 1.9.1 / Node 24 / Windows 11
 
 > **公仓说明**：本文的实测证据来自开发期证据脚本（`scripts/evidence/*`），该类脚本属于内部工具、**不随公仓发布**；这里的路径作为证据位置记录保留。
 
@@ -25,7 +25,7 @@
 | H-13 | 经 `cmd.exe` 包装时，`kill(子进程)` **不会终止 pi**（孙进程存活）；`taskkill /PID <pid> /T /F` 可回收整棵树 | 本机实测（3 组对照） |
 | H-15 | **Windows 上 `process.stderr` 指向管道时写入是同步的**：管道被接走但读取端不消费时，累计约 64–80KB 日志后 `write()` 阻塞事件循环 → 桥假死（health 超时、CPU 空闲、进程存活）。复现：`stdio:["ignore","pipe","pipe"]` 不消费 + 27 次 3KB 路径请求 | 本机实测（2026-11-06，`stderr.readableLength=16608B`） |
 | H-14 | `cmd /s /c` 下给可执行文件加单层引号会被拒绝（`'"C:\…\pi.cmd"' is not recognized`，status=1）；直连 node+CLI 无此问题 | 本机实测 |
-| H-16 | **pi 1.5.0 没有「按 server 选择性加载」的开关**：`docs/cli.md` 只有 `--no-mcp`（全禁），`docs/mcp.md` 的 server 名单只来自 `<agentDir>/mcp.json`（全局）与 `<cwd>/.pi/mcp.json`（项目，需信任）；`docs/environment-variables.md` 全文**无** `PI_MCP_CONFIG`，`dist/cli/args.js` **无** `--mcp-config`。唯一可控的是 `<agentDir>` 本身：`PI_CODING_AGENT_DIR` 可重定向（`getMcpConfig` 读 `join(agentDir,"mcp.json")`） | `docs/mcp.md` §Configure servers、`docs/environment-variables.md` §Pi Process Configuration、`dist/extensions/mcp/config.js:loadMcpConfig`、`dist/cli/args.js:163` |
+| H-16 | **pi 1.9.1 没有「按 server 选择性加载」的开关**：`docs/cli.md` 只有 `--no-mcp`（全禁），`docs/mcp.md` 的 server 名单只来自 `<agentDir>/mcp.json`（全局）与 `<cwd>/.pi/mcp.json`（项目，需信任）；`docs/environment-variables.md` 全文**无** `PI_MCP_CONFIG`，`dist/cli/args.js` **无** `--mcp-config`。唯一可控的是 `<agentDir>` 本身：`PI_CODING_AGENT_DIR` 可重定向（`getMcpConfig` 读 `join(agentDir,"mcp.json")`） | `docs/mcp.md` §Configure servers、`docs/environment-variables.md` §Pi Process Configuration、`dist/extensions/mcp/config.js:loadMcpConfig`、`dist/cli/args.js:163` |
 | H-17 | **MCP 的内存代价在子进程树上，不在 pi 本体**：`--no-mcp` 引擎（pi 自身）RSS 82MB / 整棵树 90MB；开 codegraph + mcp-obsidian 后 pi 本体仅 94MB，但整棵树 **544MB**（codegraph + npx + uvx + python）。「≈500MB/引擎」指的是整棵树 | 本机实测 2026-11-09（`scripts/evidence/mcp-toggle-ui.mjs` M5） |
 
 ---
@@ -46,7 +46,7 @@
 └──────────────┬─────────────────────────────────▲───────────────────────────┘
                │ stdin（命令 JSONL）             │ stdout（事件/响应 JSONL）
 ┌──────────────▼─────────────────────────────────┴───────────────────────────┐
-│ pi 1.5.0 --mode rpc [--session-dir …]  ← 使用 ~/.pi/agent                    │
+│ pi 1.9.1 --mode rpc [--session-dir …]  ← 使用 ~/.pi/agent                    │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -63,9 +63,13 @@
 | `PI_SHELL_LOG_KEEP` | `5` | N2：轮转历史保留份数（`.1`…`.N`，最旧删除），非法值回落 5 |
 | `PI_SHELL_CWD` | `~`（用户主目录） | 子进程工作目录 → 决定**新会话**落哪个分组 |
 | `PI_SHELL_SESSIONS_DIR` | 空（不传） | 非空时**同时**作为 `--session-dir` 传给子进程、并作为扫描根（保证读写同一目录，见 H-11） |
-| `PI_SHELL_PI_BIN` | 空（自动解析） | 为空时：读 `install/current-version` → `releases/<v>/node_modules/@earendil-works/pi-coding-agent/package.json` → 取 **`bin.pi`**（1.5.0 实为 `dist/bundle/cli.js`，不要硬编码此路径）→ 解析为绝对路径；非空时视为 **`cli.js` 的绝对路径**（覆盖自动解析；不经 shell、不接受 `.cmd`） |
+| `PI_SHELL_PI_BIN` | 空（自动解析） | 为空时：读 `install/current-version` → `releases/<v>/node_modules/@earendil-works/pi-coding-agent/package.json` → 取 **`bin.pi`**（1.9.1 实为 `dist/bundle/cli.js`，不要硬编码此路径）→ 解析为绝对路径；非空时视为 **`cli.js` 的绝对路径**（覆盖自动解析；不经 shell、不接受 `.cmd`） |
 | `PI_SHELL_AGENT_DIR` | `~/.pi/agent` | 仅测试用：隔离 agent 目录；桥把它同时作为子进程的 `PI_CODING_AGENT_DIR` 传入 |
 | `PI_SHELL_MCP_CONFIG` | `<agentDir>/pi-shell-mcp.json` | MCP 按需配置（`{default:[], rules:[{cwd,servers}]}`）。文件不存在 = 全默认空（引擎带 `--no-mcp`）；test-gate 注入空配置保证 E2E 不读真实配置 |
+| `PI_SHELL_MCP_PROJECTS_FILE` | `<agentDir>/pi-shell-mcp-projects.json` | 1.4.4：MCP 名单按项目记忆的 sidecar（`{version, projects:{<cwdKey>:{servers,at}}}`）；未设时依次回退到 `PI_SHELL_SESSIONS_DIR` 旁 / `agentDir`；删文件 = 全部遗忘 |
+| `PI_SHELL_HANDSHAKE_DEADLINE_MS` | `120000` | 1.4.4：启动总截止。握手单次窗口（15s）超时但子进程仍活 → 不判崩溃、每 2s 重发，直到此截止才按崩溃处理；非法值回退默认并 warn |
+| `PI_SHELL_STOP_GRACE_MS` | `8000` | 1.4.4：停机宽限。先关 stdin → 宽限 → 终止信号 → 2s → 强制；崩溃路径不变 |
+| `PI_SHELL_RECOVERY_PROBE_TIMEOUT_MS` | `5000` | 1.4.4：SSE 连接建立时的引擎探活（`get_state`）超时；超时且不在跑长工具 → 只重启该列子进程 |
 | `PI_SHELL_EXTRA_ARGS` | 空 | 追加给子进程的参数，**按 JSON 字符串数组解析**（首选，支持含空格路径，如 `["-e","~/pi-shell/my ext/a.ts"]`）；非 JSON 时退化为按空白切分（不支持含空格路径） |
 
 **启动方式（Windows，按 H-10/H-14）**：
@@ -77,7 +81,7 @@
 **切换后的会话语义（明确定义）**：重启后 pi 处于**全新空会话**（H-5：无消息则不落盘），页面**清空对话区**并提示"已切到 <cwd>；旧会话仍在列表中，可点开"；原会话不丢失、不迁移。
 `streaming` / `restarting` 时拒绝切换（`PI_NOT_READY`）。
 
-**生命周期**：启动 → 握手；子进程崩溃退避重启 1s/2s/4s（5 分钟 ≤3 次）；桥崩溃不自动拉起（N-09）；退出先发 `abort`（等 response）→ 直连模式 `SIGTERM`，2s 后 `SIGKILL`；端口占用直接报错不换端口。每次重启/切换工作区后校验无残留 pi 进程（04 §3 G0-7）。
+**生命周期**：启动 → 握手（单次 15s 超时不算崩溃，存活即等待到总截止，见 `PI_SHELL_HANDSHAKE_DEADLINE_MS`）；子进程崩溃退避重启 1s/2s/4s（5 分钟 ≤3 次）；桥崩溃不自动拉起（N-09）；退出先发 `abort`（等 response）→ 关 stdin → 宽限（`PI_SHELL_STOP_GRACE_MS`，默认 8s）→ `SIGTERM` → 2s → `SIGKILL`；端口占用直接报错不换端口。每次重启/切换工作区后校验无残留 pi 进程（04 §3 G0-7）。
 
 ---
 

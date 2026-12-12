@@ -72,7 +72,7 @@ test("① 未超限不动：文件大小与内容都不变，不产生 .1", () =
   assert.equal(fs.statSync(file).size, size);
   assert.deepEqual(fs.readFileSync(file), before);
   assert.deepEqual(rotatedFiles(dir), []);
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 test("② 超限生成 .1 并保留 N 份（含轮转行）", () => {
@@ -105,7 +105,7 @@ test("② 超限生成 .1 并保留 N 份（含轮转行）", () => {
   assert.match(fs.readFileSync(`${file}.1`, "latin1"), /^gen3\n/);
   assert.match(fs.readFileSync(`${file}.2`, "latin1"), /^gen2\n/);
   assert.ok(!fs.existsSync(`${file}.3`), "最旧一份被删");
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 test("③ 最旧被删：keep 调小后已有的 .N 孤儿也被清理", () => {
@@ -123,7 +123,7 @@ test("③ 最旧被删：keep 调小后已有的 .N 孤儿也被清理", () => {
   assert.deepEqual(rotatedFiles(dir), ["bridge.log.1", "bridge.log.2"]);
   assert.match(fs.readFileSync(`${file}.1`, "latin1"), /^current\n/);
   assert.equal(fs.readFileSync(`${file}.2`, "utf8"), "one\n");
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 test("④ dry-run 不写：只报告 would-rotate，文件与历史原样", () => {
@@ -144,7 +144,7 @@ test("④ dry-run 不写：只报告 would-rotate，文件与历史原样", () =
   assert.equal(fs.readFileSync(file, "utf8").startsWith("keepme\n"), true);
   assert.equal(fs.readFileSync(`${file}.1`, "utf8"), "old\n");
   assert.ok(!fs.existsSync(`${file}.2`));
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 test("appendWithRotation：写前检查大小，超限先轮转再落这一行", () => {
@@ -158,7 +158,7 @@ test("appendWithRotation：写前检查大小，超限先轮转再落这一行",
   const text = fs.readFileSync(file, "utf8");
   assert.match(text, /log_rotated/);
   assert.match(text, /\|info\|after\n$/);
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 test("缺失文件：action=missing，不报错", () => {
@@ -166,7 +166,7 @@ test("缺失文件：action=missing，不报错", () => {
   const result = rotateIfNeeded(path.join(dir, "nope.log"), 1, 2);
   assert.equal(result.action, "missing");
   assert.equal(result.rotated, false);
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 test("异步入口同文件串行：并发调用不会产生多余历史", async () => {
@@ -181,7 +181,7 @@ test("异步入口同文件串行：并发调用不会产生多余历史", async
   assert.deepEqual(actions, ["none", "rotated"]);
   assert.deepEqual(rotatedFiles(dir), ["bridge.log.1"]);
   assert.match(fs.readFileSync(file, "utf8"), /log_rotated/);
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 test("辅助函数：formatBytes / formatRotationLine", () => {

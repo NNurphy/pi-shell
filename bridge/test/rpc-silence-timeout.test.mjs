@@ -1,4 +1,4 @@
-// 单测：活跃度静默超时 + 扩展对话框豁免 + 迟到回执对账 + 绝对安全网 + 握手固定超时
+// v1.7.1 单测：活跃度静默超时 + 扩展对话框豁免 + 迟到回执对账 + 绝对安全网 + 握手固定超时
 // 全部用可控短超时（毫秒级），不真 spawn pi、不 sleep(30000)。
 import test from "node:test";
 import assert from "node:assert/strict";

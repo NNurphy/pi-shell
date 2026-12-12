@@ -1,7 +1,7 @@
 # ARCHITECTURE · 架构与代码地图
 
-> 适用范围：**pi-shell 1.4.2**（bridge + 原生 ESM 前端，运行于本机官方 pi 1.5.0）
-> 最后更新：2026-12-04（项目目录改名 / 移动后的失效识别与一键重定位、切回窗口静默刷新、接管竞态，§13.13）
+> 适用范围：**pi-shell 1.4.4**（bridge + 原生 ESM 前端，运行于本机官方 pi 1.9.1）
+> 最后更新：2026-12-12（慢启动容忍、模型表不门禁、状态灯快照、引擎探活、网页看门狗、托盘非阻塞，§13.14–§13.17）
 > 维护者：开发 Agent（下一任）
 >
 > **维护约定**：每次小版本发版（`x.Y.0`）必须更新本文的版本号与新增机制小节（见 `docs/RUNBOOK.md` §3）。
@@ -18,7 +18,7 @@
 | 浏览器 | 一套原生 ESM 网页，零构建、零远程资源 | `web/index.html`、`web/src/*.js` | 每列一个 `clientId = <tab>#cN`，一列 = 一个会话 = 一份 SSE |
 | 桥 | Node ESM，零第三方依赖，只绑回环（可选 Tailscale 双栈） | `bridge/src/*.mjs` | 不改会话文件（**唯一显式例外**：用户主动「重定位」，仅改第 1 行头里的 `cwd`，正文逐字节不动，§13.13）；只读 git；日志不记正文 |
 | 引擎池 | 一到多个 `pi --mode rpc` 子进程，按列归属 | `bridge/src/engines.mjs` | 上限 4、**60s 空闲回收（流式中 pin，2h 兜底）**、同会话不得双开（无人看管的孤儿引擎可接管） |
-| 引擎 | 官方 pi 1.5.0，用同一份 `~/.pi/agent` | `bridge/src/rpc.mjs` | JSONL over stdio，stdout 只放协议数据 |
+| 引擎 | 官方 pi 1.9.1，用同一份 `~/.pi/agent` | `bridge/src/rpc.mjs` | JSONL over stdio，stdout 只放协议数据；启动慢只要进程活着就不算崩溃（§13.15） |
 
 当前并发口径：**并发 = 列**（单列 / 双列，最多 2 列 / 页），**引擎 = 列 + 引导引擎**（上限 4，`PI_SHELL_MAX_ENGINES` 可改）。
 一个标签页默认 1 列（「每个浏览器标签页一个引擎」的用法自然成立）；同一标签页里开 2 列就等于 2 个引擎。
@@ -55,7 +55,7 @@
 └──▲────────────────────────────────────────────────────────────────▲─────────────────────────────┘
    │ stdin：命令 JSONL（带 id）                                        │ stdout：response / 事件 JSONL
 ┌──┴──────────────────────────────────────────────────────────────────┴─────────────────────────────┐
-│ 引擎池：N 个 `pi 1.5.0 --mode rpc [--session-dir …] [--no-mcp]`                                    │
+│ 引擎池：N 个 `pi 1.9.1 --mode rpc [--session-dir …] [--no-mcp]`                                    │
 │   每个子进程独立 PI_CODING_AGENT_DIR（默认 ~/.pi/agent；勾了 MCP 时指向临时 shim 目录）             │
 └───────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -92,7 +92,7 @@
 
 ### 3.1 为什么需要它（硬事实）
 
-pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
+pi 1.9.1 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 
 - `--no-mcp` 是唯一内建开关，只能**全开 / 全关**；
 - server 名单只从两处读：`<agentDir>/mcp.json`（全局）与 `<cwd>/.pi/mcp.json`（项目级，需受信任）；
@@ -204,12 +204,15 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 | `dir-browser.mjs` | **双轨目录选择**（1.4.0）：内置浏览器只列子目录 + 盘符 / 主目录快捷位；原生文件夹弹窗仅 loopback、Windows、并发 409、120s 硬超时 | `listDirs()` / `pickNativeDir()`、`NATIVE_PICK_TIMEOUT_MS=120000`、`HIDDEN_DIR_NAMES`、`pickNativeDirImpl`（单测注入，绝不弹真窗） |
 | `log.mjs` | 日志按大小轮转：写前检查、启动整理其它日志、手动脚本共用同一套实现 | `rotateIfNeeded()` / `rotateIfNeededAsync()` / `appendWithRotation()` / `resolveLogLimits()` / `DEFAULT_ROTATE_FILES` |
 | `engines.mjs` | 引擎池与生命周期（pin / busy / 接管） | `EnginePool`（`getOrCreate/own/release/sweep/sessionOwner/adoptable/adopt/liveCount`）、`Engine.noteStreaming/noteSettled/beginBusy/endBusy`（`busy` 期间 `isAlive` 为真、不参与 `sweep`）、`MAX_PIN_MS`、`DEFAULT_ADOPT_GRACE_MS`、`resolveMaxEngines()`、`DEFAULT_MAX_ENGINES=4`、`DEFAULT_IDLE_MS=60000` |
-| `rpc.mjs` | spawn + JSONL 请求配对 + 握手 + 崩溃退避重启；**请求超时 = 活跃度静默检测**（stdout / 解析后的记录 / 回执都算活动），交互式扩展对话框挂着时暂停计时，另有绝对上限安全网；已超时请求的迟到回执进对账表（有界 + TTL） | `PiRpc`（`request()`：`timeoutMs` / `maxTimeoutMs` / `fixedTimeout`）、`REQUEST_TIMEOUT_MS=30000`、`MAX_REQUEST_TIMEOUT_MS=3600000`、`HANDSHAKE_TIMEOUT_MS=15000`、`args()`：`--mode rpc` / `--session-dir` / `--no-mcp`、`env()`：`PI_CODING_AGENT_DIR` |
+| `rpc.mjs` | spawn + JSONL 请求配对 + 握手 + 崩溃退避重启；**请求超时 = 活跃度静默检测**（stdout / 解析后的记录 / 回执都算活动），交互式扩展对话框挂着时暂停计时，另有绝对上限安全网；已超时请求的迟到回执进对账表（有界 + TTL）；**握手超时≠崩溃**（存活即等待到总截止）；**停机先宽限**（§13.15 / §13.16） | `PiRpc`（`request()`：`timeoutMs` / `maxTimeoutMs` / `fixedTimeout` / `stop()`）、`REQUEST_TIMEOUT_MS=30000`、`MAX_REQUEST_TIMEOUT_MS=3600000`、`HANDSHAKE_TIMEOUT_MS=15000`、`HANDSHAKE_RETRY_MS=2000`、`HANDSHAKE_DEADLINE_MS=120000`、`STOP_GRACE_MS=8000`、`args()`：`--mode rpc` / `--session-dir` / `--no-mcp`、`env()`：`PI_CODING_AGENT_DIR` |
+| `models-api.mjs` | **模型表不门禁 + `⟳` 自动对齐**（1.4.4）：引擎未就绪时回上次成功清单（`stale`），reload 按调用方 `client` 选引擎、空闲才自动重启本列；`needsEngineRestart` 只认“引擎真的跟不上表”，改凭据不算（§13.15） | `respondModels()` / `reloadModelsForEngine()` / `needsEngineRestart()` / `modelsSignature()` / `noteModelsSnapshot()`、`MODELS_NOT_READY_STATES` |
+| `ext-status.mjs` | **扩展状态灯快照**（1.4.4）：按引擎维护 `statusKey → text`，新连接逐条补发当前灯表（不进广播、不进回放），`statusText` 缺省 = 删除该 key（§13.16） | `updateExtStatus()` / `snapshotFrames()` / `statusKeyOf()` / `statusTextOf()` / `isSetStatus()`、`DEFAULT_STATUS_KEY` |
+| `mcp-project-memory.mjs` | **MCP 名单按项目记忆**（1.4.4）：sidecar `<agentDir>/pi-shell-mcp-projects.json`（原子写 / 去抖 / LRU），key 按 cwd 归一（Windows 大小写不敏感），空名单 = 显式全关；目录迁移时随 `relocate` 搬家（§13.14） | `McpProjectStore`（`loadSync/get/set/delete/flush/flushSync/relocate`）、`resolveMcpProjectsFile()`、`normalizeCwdKey()`、`MCP_PROJECTS_MAX=64` |
 | `framing.mjs` | 只按 `\n` 切分、半行缓冲、单行上限 32MiB 丢弃（`PI_SHELL_MAX_LINE_BYTES` 覆盖，非法值回退默认并记 warn） | `parseRecord()` / `FrameSplitter` / `parseMaxLineBytes()` |
 | `sse-tail.mjs` | SSE 尾巴缓冲：按 seq 保存未落盘帧，供断线/接管回放（不重复、不乱序） | `SseTail`（`push/reset/since`）、`DEFAULT_MAX_BYTES=2MB`、`DEFAULT_MAX_FRAME_BYTES=512KB` |
 | `session-view.mjs` | 会话视图纯解析（B1）：`cwd/sessionFile/model/thinkingLevel/mcp` + 按 client 选引擎 | `buildSessionView()` / `normalizeModel()` / `pickSessionEngine()` / `pickReadEngine()` |
 | `project-dir.mjs` | 新会话目录校验与归一（A1） | `normalizeProjectDir()` / `resolveProjectDir()` / `sameProjectDir()` |
-| `mcp-config.mjs` | MCP 按需配置 + shim 构建 | `loadShellMcpConfig()` / `validateShellMcpConfig()` / `writeShellMcpConfig()` / `resolveMcpServers()` / `createMcpShim()` / `listAvailableServers()` |
+| `mcp-config.mjs` | MCP 按需配置 + shim 构建；名单优先级「本次勾选 > 项目记忆（§13.14）> `rules` > `default`」 | `loadShellMcpConfig()` / `validateShellMcpConfig()` / `writeShellMcpConfig()` / `resolveMcpServers()` / `createMcpShim()` / `listAvailableServers()` |
 | `origins.mjs` | 会话来源分类 + 工具窗口 + 元数据文件 | `classifyOrigin()` / `ToolWindowTracker` / `OriginStore`（含 `delete()`，重定位后作废旧键） |
 | `session-memory.mjs` | 「每个 client 最后打开的会话」持久化元数据文件（原子写 / 去抖 / LRU）；重定位后按 `from → to` + 旧 cwd 对齐 | `SessionMemoryStore`（`loadSync/get/set/delete/flush/flushSync/relocatePaths`）、`resolveLastSessionsFile()`、`SESSION_MEMORY_MAX=64` |
 | `sessions.mjs` | 会话扫描与摘要（只读）、读文件先渲染；**分组 / 会话 `cwdMissing` 标记**（并行 `stat`、同一 cwd 每次加载只查一次） | `SessionIndex`（`list()` → `_markCwdMissing()`）、`messageText()` |
@@ -226,11 +229,12 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 | 模块 | 职责 | 关键入口 |
 |---|---|---|
 | `index.html` | 结构：顶栏（含 `⋯` 菜单）、侧栏、`#columns`、Composer、设置/MCP/面板/模态/遮罩 | `#column-1`、`#overflow-menu`、`#mcp-panel`、`#panel` |
-| `src/main.js` | 外壳：建/关列（**上限 2 列：单列 / 双列**）、活动列、顶栏跟随、命令面板、设置、MCP 面板、重启桥、健康轮询（2s，兼作布局自愈时钟）、会话列表编排、全局快捷键；**1.4.0 新增**：会话重命名（铅笔 / 双击 / `F2`）、双轨目录选择弹窗、面板请求统一出口（显式带 `X-Pi-Shell-Client`）、树三档切换条、单槽文件预览（列表 / 预览独立滚动 + `×` + `Esc` 分层）、移动端底部抽屉；**1.4.2**：目录选择器 `relocate` 模式（自动定位最近现存祖先）、重定位确认（迁后换路径立刻重开接管 + 展开新分组）、`visibilitychange` / `focus` 节流静默刷新 | `setColumnCount()`、`claimEngineFor()`、`pollHealth()`、`restartBridge()`、`openMcpPanel()`、`treeModeTabs()`、`panelFetch()`、`autoRefreshSessions()`、`requestRelocate()`、`relocateInto()`、`AUTO_REFRESH_MIN_MS=5000` |
+| `src/main.js` | 外壳：建/关列（**上限 2 列：单列 / 双列**）、活动列、顶栏跟随、命令面板、设置、MCP 面板、重启桥、健康轮询（2s，兼作布局自愈时钟）、会话列表编排、全局快捷键；**1.4.0 新增**：会话重命名（铅笔 / 双击 / `F2`）、双轨目录选择弹窗、面板请求统一出口（显式带 `X-Pi-Shell-Client`）、树三档切换条、单槽文件预览（列表 / 预览独立滚动 + `×` + `Esc` 分层）、移动端底部抽屉；**1.4.2**：目录选择器 `relocate` 模式（自动定位最近现存祖先）、重定位确认（迁后换路径立刻重开接管 + 展开新分组）、`visibilitychange` / `focus` 节流静默刷新；**1.4.4**：模型表 `stale` 提示与就绪后自动补刷一次、`⟳` 按 `restarted` / `busy` 分文案、MCP 面板显示“本项目已记住” | `setColumnCount()`、`claimEngineFor()`、`pollHealth()`、`restartBridge()`、`openMcpPanel()`、`treeModeTabs()`、`panelFetch()`、`autoRefreshSessions()`、`requestRelocate()`、`relocateInto()`、`paintModelsHint()`、`maybeRefreshStaleModels()`、`AUTO_REFRESH_MIN_MS=5000` |
 | `src/icons.js` | **统一线性内联 SVG 图标体系**（1.4.0 起，1.4.1 新增单列图标）：39 枚图标，零外部资源，静态 `data-icon` 占位替换为内联 SVG | `ICON_NAMES`、`xIcon(name, opts)`、`hydrateIcons(root)` |
 | `src/column.js` | 一列的全部状态与请求（会话流 / Composer / 滚动 / SSE / 打开会话 / 本轮改动 / 列头）；斜杠候选面板（行内锚定、选中只插入不发送）与计划渲染（`PLAN_READY` 标记 → 计划卡片、原地升版、计划模式条）；**直播态消息头时间位**（与历史态同源）与 `rpc_reconciled` 处理（撤掉过期超时提示）；**1.4.2**：`session_attach_failed` 归属判定同时看 `c.sessionPath` 与首次 open 期间的 `attachSessionRef.path`（接管帧先于 HTTP 响应到达的竞态），目录失效时横幅改写为可操作文案 + 「重定位目录…」（`data-role=attach-relocate`） | `createColumn({key, clientId})`、`connect()`、`postJson()`、`openCommandPanel()`、`mountPlanCard()`、`splitPlanMarker()`、`syncPlanMode()` |
 | `src/list.js` | 会话列表：cwd 分组 + AGENT 独立板块 + 虚拟化（>200 项）+ 内存过滤；分组 `cwdMissing` → 「目录缺失」徽标 + 组内「重定位」按钮，`cwdMissing` 行状态写「目录缺失」（1.4.2） | 折叠键 `AGENT_SECTION`、`data-cwd-missing`、`data-role=group-relocate` |
 | `src/render.js` | 条目 → DOM：折叠、工具耗时（`durationMs` 优先）、嵌套（`parentToolCallId`）、图片、**正文消息头时间戳**（历史渲染，`HH:mm` / `MM-DD HH:mm` / 跨年全写；hover 到秒） | `renderEntries()`、`toolMeta`、`fmtClockTime()`、`fmtFullTime()` |
+| `src/watchdog.js` | **SSE 看门狗纯函数**（1.4.4）：`streaming` 且 45s 无数据帧 → 静默超时；控制帧（`bridge_state` / `resume` / `turn_changes` 等）不算数据帧；恢复有 30s 冷却，数据帧到达即消警（§13.16） | `evaluateSilence()` / `silenceSince()` / `isDataFrame()` / `createWatchdog()`、`STREAM_IDLE_MS=45000`、`RECOVER_COOLDOWN_MS=30000`、`CONTROL_FRAME_TYPES` |
 | `src/markdown.js` | 最小 GFM 子集 → DOM（全 `textContent`/DOM API） | — |
 | `src/stream.js` | 实时事件 → 文本状态（增量 + `*_end` 覆盖）；消息条目带 `timestamp`（优先事件/消息自带，缺失用本地时钟），供直播态消息头渲染时间 | — |
 | `src/tokens.css` / `style.css` | 设计 token 单一来源（light / dark **四层明度阶梯** + 克制微渐变，1.4.0）/ 全部布局规则（`≤900px` 单列 + 切换器；`≤768px` 移动：顶栏 5 个直接子元素、`100dvh` + 安全区、44×44 触控热区） | `body[data-cols]`、`body[data-theme]` |
@@ -294,6 +298,7 @@ pi 1.5.0 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 
 | 版本 | 主题 | 说明 |
 |---|---|---|
+| v1.4.4 | 慢启动容忍 / 模型表不门禁 / 状态灯与探活 / 托盘非阻塞 | 运行目标升到 pi 1.9.1；握手超时不再当崩溃（存活即等待，总截止 `PI_SHELL_HANDSHAKE_DEADLINE_MS` 默认 120s），停机先宽限（`PI_SHELL_STOP_GRACE_MS` 默认 8s）；`GET /api/models` 未就绪时改为 **200 + `stale`/`engineState`**；`⟳` 空闲时自动重启本列一次（`restarted`/`busy`）；新增 MCP 按项目记忆 sidecar、扩展状态灯快照、连接时引擎探活、网页 45s 看门狗；`bridge` 单测 351/351 |
 | v1.4.2 | 目录改名 / 移动后可重定位 | 会话列表分组与会话新增 `cwdMissing`（并行存在性检测）；侧栏「目录缺失」徽标 + 组内「重定位」、只读失效横幅「重定位目录…」；新增 `POST /api/sessions/relocate` 与 `session-relocate.mjs`（整批校验 + 原字节备份 + 原子写 + sidecar / 记忆同步）；切回窗口静默刷新；接管竞态修复；`bridge` 单测 294/294 |
 | v1.4.1 | 长任务不再误超时 | 请求超时改为**活跃度静默超时**（30s 无任何 pi 活动才算，`PI_SHELL_REQUEST_TIMEOUT_MS` 可调，1h 绝对上限），交互式扩展弹窗暂停计时；超时请求的迟到回执进对账表并广播 `rpc_reconciled`；正文消息头新增本地时间戳（历史 + 直播同源）；分栏上限收到 2 列；`bridge` 单测 278/278 |
 | v1.4.0 | 现代工作台 | 会话自定义标题（sidecar 元数据）、新会话双轨目录选择（内置浏览器 + 本机原生窗口）、面板按列严格隔离、会话树三档、单槽可关闭文件预览、四层明度阶梯视觉与移动端重做；`bridge` 单测 268/268 |
@@ -525,7 +530,7 @@ streaming 超过 MAX_PIN_MS（2h）→ 允许回收并记 warn engine_pin_expire
 
 返回值：`{ oldCwd, newCwd, count, relocated: [{from, to, sessionId, oldRelKey, newRelKey, backup}] }`。
 
-**编码口径**：`encodeSessionDirName(cwd)` = `"--" + resolve(cwd)` 去前导分隔符、把 `/` `\` `:` 换成 `-` + `"--"`，与 pi 1.5.0 `getDefaultSessionDirPath` 完全一致（例：`C:\projects\demo` → `--C--projects-demo--`）。
+**编码口径**：`encodeSessionDirName(cwd)` = `"--" + resolve(cwd)` 去前导分隔符、把 `/` `\` `:` 换成 `-` + `"--"`，与 pi 1.9.1 `getDefaultSessionDirPath` 完全一致（例：`C:\projects\demo` → `--C--projects-demo--`）。
 
 **端点与 sidecar 同步：`POST /api/sessions/relocate`**
 
@@ -549,6 +554,54 @@ streaming 超过 MAX_PIN_MS（2h）→ 允许回收并记 warn engine_pin_expire
 - 目录**被删除**而非改名时仍需人工选目标目录；工具不猜。
 - `backups/relocated-sessions/<stamp>/` **不自动清理**（回滚保险）。
 - 单测：`bridge/test/session-relocate.test.mjs`（编码口径 / `cwdMissing` 三种布局 / 400·403·404·409 / 备份与原子写 / 同名后缀 / `relocatePaths` / 端点级整组迁移与目标缺失）。
+
+### 13.14 MCP 名单按项目记忆（1.4.4）
+
+**一句话**：在某个项目里勾过哪些 MCP，这个项目以后就默认带着它——新会话 / 刷新页面 / 桥重启都不用重勾；各项目互不影响。
+
+- **存储**（`bridge/src/mcp-project-memory.mjs`）：sidecar `<agentDir>/pi-shell-mcp-projects.json`（`PI_SHELL_MCP_PROJECTS_FILE` 可换路径，未设则按 `PI_SHELL_SESSIONS_DIR` 旁 / `agentDir` 顺序解析），原子写 + 去抖落盘 + `flushSync` 立即落盘；上限 `MCP_PROJECTS_MAX=64`（LRU）；坏记录 / 非 JSON / 缺 `projects` 一律降级空表，不抛错。
+- **键口径**：`normalizeCwdKey(cwd)` 按平台归一（Windows 小写 + 反斜杠归正），因此同一个目录的不同写法命中同一条记忆。
+- **空名单有意义**：`servers: []` = 显式全关，与「没有记忆」严格区分（设了全关就不该被 `default` 重新打开）。
+- **优先级**（`resolveMcpServers`）：**本次勾选（override）> 项目记忆 > `rules` 通配 > `default`**。手动动过的项目不再跟随后续 `rules` / `default` 的修改（手动意图更新）。
+- **面板口径**：`⋯ → MCP` 副标题直说当前生效的是哪一层（`本项目已记住：…` / `本项目已记住：全关` / `本项目未记住（跟随默认/规则）`）；`⋯ → 资源` 里的「关 MCP」只省内存、不改记忆。
+- **与重定位联动**：目录迁移（§13.13）时记忆随新旧 cwd 一起搬，不会丢。
+- 单测：`bridge/test/mcp-project-memory.test.mjs`（路径口径 / key 归一 / 空名单 / 去抖与立即落盘 / 损坏容错 / LRU / relocate / 优先级）。
+
+### 13.15 慢启动容忍与模型表解耦（1.4.4）
+
+**事故模型**：第三方扩展在注册 provider 时联网（实测十余到二十几秒）→ 引擎启动越过桥的 15 秒握手线 → 被判崩溃、连杀 4 次后永久放弃，用户看到的是「页面打开了但用不了」。
+
+1. **握手（`bridge/src/rpc.mjs`）**：`get_state` 单次窗口 `HANDSHAKE_TIMEOUT_MS`（15s，固定，不受活跃度影响）；超时后若子进程仍存活 → **不 kill、不计 `crashTimes`**，状态保持 `starting`，每 `HANDSHAKE_RETRY_MS`（2s）重发一次，直到总截止 `PI_SHELL_HANDSHAKE_DEADLINE_MS`（默认 120s，非法值回退默认并 warn）。迟到应答经对账表被采纳。**判崩溃的唯一依据是子进程真的 `close`/`exit`**。`snapshot()` 额外暴露 `starting` / `startingMs` / `handshakeDeadlineMs` / `handshakeAttempts`。
+2. **模型表（`bridge/src/models-api.mjs`）**：引擎未就绪时 `GET /api/models` 返回 **200 + 该引擎上次成功清单**（`stale:true` + `engineState`，空表按「预热中」处理并给 `warming:true`），就绪时 `stale:false` 并回写缓存。
+3. **`⟳` 自动对齐**：`POST /api/models/reload` 按调用方 `client` 选引擎；`needsEngineRestart` 命中且该列空闲（非 streaming、无在途请求）→ 自动重启本列引擎一次并等就绪后重取（`restarted:true`）；忙则 `busy:true` 不重启。**只改凭据（pi 改写模型目录）不算“表变了”**，不再无谓重启。
+4. **前端（`web/src/main.js`）**：按列记录 `stale` 状态，顶栏一行「引擎启动中…（显示上次模型表）」；本列状态离开 `starting/crashed/failed/stopping` 后**只补刷一次**（不做定时轮询）。
+5. **停机**：先关 stdin → `PI_SHELL_STOP_GRACE_MS`（默认 8s）宽限 → 终止信号 → 2s → 强制；崩溃路径不变。
+6. 单测：`bridge/test/rpc-handshake-slow.test.mjs`、`rpc-stop-grace.test.mjs`、`models-ready.test.mjs`、`models-warmup.test.mjs`、`models-restart-criterion.test.mjs`。
+
+### 13.16 可恢复性：状态快照 / 引擎探活 / 网页看门狗 / 托盘非阻塞（1.4.4）
+
+**事故模型**：机器睡眠 → pi 子进程管道已断，桥里引擎仍 `streaming` 且被 pin（2h）→ 页面永远等不到输出；托盘在界面线程同步发 HTTP，桥无响应时菜单卡死。
+
+1. **扩展状态快照**（`bridge/src/ext-status.mjs`）：按引擎维护 `statusKey → text`；新 SSE 连接在 `bridge_state` 之后逐条补发（**只发给该连接**，不进广播、不进尾巴缓冲）；`statusText` 缺省 = 删除该 key（不是发空串）。回放仍禁止输出 `extension_ui_request`，快照是「现发当前值」。
+2. **引擎探活**（`bridge/src/index.mjs`）：SSE 连接建立时对已有引擎发 `get_state`（5s，`PI_SHELL_RECOVERY_PROBE_TIMEOUT_MS`）；最近 60s 有 stdout 或真有在途长工具则跳过；超时 → `engine_unresponsive_restart`，**只换该列**子进程并广播 `bridge_state`。只在连接建立时探一次，不做定时轮询。
+3. **网页看门狗**（`web/src/watchdog.js` + `column.js`）：`streaming` 且 45s 无**数据帧**（控制帧与 `: ping` 不算）→ 顶栏提示「引擎无响应」并自动恢复一次（30s 冷却）；数据帧到达即消警。
+4. **重试语义**：桥不可达 → 每 5s 真探 `/api/health`（不靠 EventSource 退避）；桥活引擎假 → 靠重连触发第 2 条；控制类请求统一 15s 超时（会话打开 / 新建 65s）。
+5. **托盘非阻塞**（`scripts/tray-pi-shell.ps1`）：健康轮询在独立 runspace（1s 超时），界面计时器只读结果；重启 / 停止由独立 worker 执行（命名 Mutex 互斥），流程 = 端口 owner → 父链结束 → 拉起 → 等健康。桥卡死时菜单仍可点、可重启、可退出。
+6. 单测：`bridge/test/ext-status-snapshot.test.mjs`、`web-watchdog.test.mjs`。
+
+### 13.17 发版前怎么验（面向读者）
+
+本仓只带**单测**（`cd bridge && npm test`，纯夹具会话与临时目录，不碰真实 `~/.pi/agent`）。完整发版还有两层，属于开发期工具，**不随公仓发布**：
+
+1. **端到端套件**：真起桥 + 无头浏览器，按“首屏可交互 / 真实点击与键盘 / 窄屏 / 多列 / 会话视图”分组跑，每套自报 `N/N PASS`，任一 FAIL 不发版。
+2. **真实引擎冒烟**：用本机真 pi + 真模型跑启动、恢复、模型面板等关键路径（模型不可用会假失败，排查先看余额与凭证）。
+
+证据口径（避免“报个数字就算过”）：
+
+- 每次运行落一份**结构化记录**（模式、逐套件结果与耗时、起点代码状态），并绑定**产品代码哈希**——测试脚本 / 文档 / 截图变动不会让旧结论失效，改了 `bridge/src` 或 `web/src` 则必须重新取证。
+- 基线全绿即通过；基线中失败的套件，之后**连续通过 3 次**即可合并（比整轮重跑便宜），其余套件沿用基线结论；没有对应哈希的证据则拒绝合并。
+- 第一次失败的记录必须保留（不覆盖、不删除）；同一套件跨批次反复 flake 就要立“去 flake”项。
+- 套件的截图与产物写到临时目录，**不污染仓库**；并行执行是显式选项（默认串行），因为并发下少数套件有已知时序假红。
 
 ---
 

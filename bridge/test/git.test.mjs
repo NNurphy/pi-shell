@@ -15,11 +15,11 @@ async function tmpDir(name) {
   return dir;
 }
 test.after(async () => {
-  for (const dir of TMP) await fsp.rm(dir, { recursive: true, force: true });
+  for (const dir of TMP) await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 test.afterEach(async () => {
-  for (const dir of TMP.splice(0)) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  for (const dir of TMP.splice(0)) await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }).catch(() => {});
 });
 
 test("超时常量 = 5s；patch 上限 2 MiB", () => {

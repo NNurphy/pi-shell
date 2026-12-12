@@ -1,4 +1,4 @@
-// pi-shell bridge · 会话自定义标题
+// pi-shell bridge · 会话自定义标题（#49）
 //
 // 为什么：`.jsonl` 会话文件由 pi 拥有，桥不改它（改了会被下一条 message 覆写、也破坏溯源）。
 // 自定义标题因此落在**桥自己的 sidecar**：`<agentDir>/sessions-titles.json`，

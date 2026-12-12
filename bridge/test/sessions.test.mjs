@@ -14,7 +14,7 @@ function newRoot() {
   return root;
 }
 test.after(async () => {
-  for (const root of ROOTS) await fsp.rm(root, { recursive: true, force: true });
+  for (const root of ROOTS) await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 async function makeDir(root, name) {
@@ -172,14 +172,14 @@ test("?q= 过滤：命中 title / lastSnippet / 项目名，不命中则整组�
   await writeSession(dir, "j.jsonl", sessionLines({ user: "另一个话题", answer: "无关内容" }));
   const idx = new SessionIndex({ sessionsDir: root });
 
-  const hit = await idx.list({ q: "招聘" });
+  const hit = await idx.list({ q: "已筛出" });
   assert.equal(hit.groups.length, 1);
   assert.equal(hit.groups[0].sessions.length, 1);
 
   const hitSnippet = await idx.list({ q: "12 条" });
   assert.equal(hitSnippet.groups[0].sessions.length, 1);
 
-  // 项目名 / 路径也参与搜索（改名后按项目找会话仍可用）
+  // #49：项目名 / 路径也参与搜索（改名后按项目找会话仍可用）
   const hitCwd = await idx.list({ q: "demo-project" });
   assert.equal(hitCwd.groups.length, 1);
   assert.equal(hitCwd.groups[0].sessions.length, 2);

@@ -1,7 +1,7 @@
 # RUNBOOK · 运行 / 排障 / 发布 / 回滚
 
-> 适用范围：pi-shell v1.2.0（Windows 11 + Node 24 + pi 1.5.0）
-> 最后更新：2026-11-25（v1.2.0：接管直读、忙碌期不回收；证据脚本不随公仓发布）
+> 适用范围：pi-shell v1.4.4（Windows 11 + Node 24 + pi 1.9.1）
+> 最后更新：2026-12-12（v1.4.4：慢启动容忍 / 模型表不门禁 / 状态灯快照 / 引擎探活 / 网页看门狗 / 托盘非阻塞）
 > 维护者：开发 Agent（下一任）
 
 > **公仓说明**：本仓库只带运行时、单测与安装/运维脚本。发版用的端到端套件与证据脚本（`scripts/evidence/*` 与 `scripts/test-gate.mjs` 的 E2E 套件）属于开发期工具，**不随公仓发布**——下文提到它们的行是开发期记录，在公仓里跑不起来是预期行为（`scripts/smoke-check.mjs`、`scripts/rotate-logs.mjs`、`scripts/make-icon.mjs` 等运维脚本是自带的）。
@@ -13,7 +13,7 @@
 | 目的 | 命令（项目根执行） | 耗时（实测） |
 |---|---|---|
 | 启动 | 双击桌面 `pi-shell.lnk` 或 `node bridge/src/index.mjs` | 1–2s 就绪 |
-| 单元测试 | `cd bridge && npm test` | 秒级（226 例，v1.2.0 实测） |
+| 单元测试 | `cd bridge && npm test` | 秒级（351 例，v1.4.4 实测） |
 | 单条证据 | `node scripts/evidence/<name>.mjs`（**开发期工具，公仓不含**） | 30–130s（m1a/m2a 约 90–120s） |
 | 全量照妖镜 | `node scripts/smoke-check.mjs`（自带；需本机桥已在跑） | 2–4 min（A-01~A-08 + N） |
 | **首启黄金路径** | `node scripts/evidence/first-load.mjs`（独占 7794 端口，**公仓不含**） | 20–40s（12 项；真实鼠标/键盘 + `getComputedStyle`） |
@@ -100,6 +100,21 @@ Get-ChildItem logs | Sort-Object Length -Descending | Select-Object Name, Length
 - 定时任务示例（每天 03:00 整理一次）：`schtasks /Create /SC DAILY /ST 03:00 /TN pi-shell-rotate-logs /TR "node \"%USERPROFILE%\pi-shell\scripts\rotate-logs.mjs\""`
 - 每个日志最多 `keep + 1` 个文件（当前 + 历史）；总占用上限 ≈ 文件数 × `maxMB` × (`keep` + 1)。
 
+### 2.8 页面“正在输出”但一直没东西 / 睡眠回来不吐字
+1. 先等 45 秒：顶栏会出现「引擎无响应」并自动恢复一次（当前列；其它列不受影响）。
+2. 还在转 → 点「重试」：它会先探一下引擎（5 秒）再决定是否重连，桥本身没挂就不会重启整桥。
+3. 看 `logs/bridge.log` 有无 `engine_unresponsive_restart`；反复出现就重启桥（托盘右键「重启」）。
+
+### 2.9 模型列表空着 / 点了 `⟳` 没反应
+1. 顶栏有「引擎启动中…（显示上次模型表）」属正常：引擎就绪后会自己换成新表（最长等 2 分钟，由 `PI_SHELL_HANDSHAKE_DEADLINE_MS` 控制）。
+2. 真的卡住 → `⟳`：这一列空闲时会自动重启本列引擎（提示“已重启并刷新”）；忙时会提示“跑完再点”。
+3. 一直空且从未成功过 → 看 `logs/bridge.log` 的 `pi_handshake_slow` / `pi_stderr`，多半是模型凭证或扩展启动报错。
+
+### 2.10 刷新页面后扩展状态灯不见了
+1. 这是 1.4.4 之前的旧行为（灯只在“当时连着”的页面播）。现在刷新后桥会把当前灯重发一遍。
+2. 仍不显示 → 看该扩展是否真在发 `setStatus`（`logs/bridge.log` 搜 `setStatus`），没发就不会有灯。
+3. 托盘日志在 `logs/tray.log`；托盘菜单点不动时先看它是否还在（旧版托盘会卡在界面线程）。
+
 ---
 
 ## 3. 发布流程
@@ -107,8 +122,8 @@ Get-ChildItem logs | Sort-Object Length -Descending | Select-Object Name, Length
 > **硬门禁**：发 `x.Y.0` 前必须同步 **`docs/ARCHITECTURE.md`（版本号 + 新增机制）**、**`docs/USER-GUIDE.md`（新功能 / 新快捷键 / 排障）**、**`docs/WHATS-NEW.md`（新增一节，用户语言）**、**`RELEASE-NOTES.md`**、**`CHANGELOG.md`**；**缺一项不得 tag**。
 > 维护约定：每次小版本（`x.Y.0`）都要走这一步；只有补丁版（`x.y.Z`）可以只更新 CHANGELOG + RELEASE-NOTES（仍建议顺手修文档里已经过时的说明）。
 
-1. `cd bridge && npm test` → 全绿（v1.2.0 实测：**226/226**）。
-2. `node scripts/test-gate.mjs --tier full` → **21/21 套件全绿**（unit 226 例 + 其余 E2E 套件逐项 PASS；任一 FAIL 不发版，这是主门。**需开发期 E2E 套件，公仓不含**）。
+1. `cd bridge && npm test` → 全绿（v1.4.4 实测：**351/351**）。
+2. `node scripts/test-gate.mjs --tier full` → **22/22 套件全绿**（unit 351 例 + 其余 E2E 套件逐项 PASS；任一 FAIL 不发版，这是主门。**需开发期 E2E 套件，公仓不含**）。
    测试模型统一由 `scripts/model-config.mjs` 解析（会话顶栏所选模型 > `scripts/model.json`），`test-gate` 自动注入，**不要**再手工设 `PI_SHELL_PROVIDER` / `PI_SHELL_MODEL`（手工值会掩盖模型不可用的真问题）。套件清单见 `docs/06-traceability-and-test.md` §3c。
 3. `node scripts/smoke-check.mjs` → 全绿（N-03 用最近一次 2h 采样 CSV）。
 4. **文档同步（缺一项不得 tag）**：
@@ -139,8 +154,8 @@ Get-ChildItem logs | Sort-Object Length -Descending | Select-Object Name, Length
 
 ## 5. 发布前检查（逐条打勾）
 
-- [ ] `cd bridge && npm test`（v1.2.0 实测：226/226）
-- [ ] `node scripts/test-gate.mjs --tier full`（21/21 套件全绿；需开发期 E2E 套件）
+- [ ] `cd bridge && npm test`（v1.4.4 实测：351/351）
+- [ ] `node scripts/test-gate.mjs --tier full`（22/22 套件全绿；需开发期 E2E 套件）
 - [ ] `node scripts/smoke-check.mjs`（15/15，含 N-03 采样；自带脚本，需桥在跑）
 - [ ] 基线套件（未收进 `test-gate` 的 `SUITES`、仍需手动跑的那几个）：`git-diff-ui` `new-session-ui` `switch-confirm-ui` `m1a-list-render` `m2b-git-stats-filter` `m2c-prefs-shortcut`——均在 `scripts/evidence/`（开发期目录，公仓不含），断言数以该版本脚本实算为准
 - [ ] **真人走一遍**：双击桌面快捷方式 → 浏览器自动打开 → 首屏无浮层 → 开/关设置 → Ctrl+K / Esc → 刷新仍正常

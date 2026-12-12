@@ -4,18 +4,18 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>pi-shell</title>
-    <!-- favicon（内联 SVG 文件，零远程资源）；没有再请求 /favicon.ico → 桥日志无 404 -->
+    <!-- B8.1：favicon（内联 SVG 文件，零远程资源）；没有再请求 /favicon.ico → 桥日志无 404 -->
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <!-- B8：token 单一来源（零远程资源：只引本地 css，无字体/CDN） -->
     <link rel="stylesheet" href="/src/tokens.css" />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
-    <!-- 顶栏（48px，两段式 · 1.4.0 布局）：
+    <!-- 顶栏（48px，两段式 · v1.7 §3.5）：
          ① 品牌槽 brand-slot（宽 = var(--sidebar-w)、底 = --surface + 顶部氛围渐变、右边框对齐侧栏分割线）
          ② 工作区工具段：工作区胶囊（文件夹图标 + 项目名 + 按需状态点）| 新会话 / 模型 / 思考 / 分栏 / Changes / ⋯
          品牌字标只出现 1 次（品牌槽），工作区胶囊不再拼 pi-shell | pi-shell。
-         ⚠ 顶栏可见入口数（首屏布局检查）只统计 header.bar 的直接子按钮/select/state，
+         ⚠ 顶栏可见入口数（ui-b8-shots E8）只统计 header.bar 的直接子按钮/select/state，
            所以抽屉开关与品牌按钮都包在 span 里，工作区胶囊是 span 而不是按钮。 -->
     <header class="bar">
       <div class="brand-slot">
@@ -71,9 +71,11 @@
       <select id="thinking-select" class="pick pick-narrow" title="思考级别（GET /api/thinking-levels）"></select>
 
       <span id="ext-status" class="ext-status" hidden></span>
+      <!-- #65：引擎没就绪时 /api/models 仍给「上次模型表」——这一行轻提示说明它可能是旧的 -->
+      <span id="models-hint" class="models-hint" hidden></span>
 
       <!-- 分栏：单列 / 双列（包在 span 里，不进顶栏入口计数）。
-           三列已取消（上限 2 列）；两枚按钮图标必须互不相同（单栏矩形 / 双栏两格）。
+           #56：三列已取消（上限 2 列）；两枚按钮图标必须互不相同（单栏矩形 / 双栏两格）。
            Q4：每列 = 一个引擎（clientId = base#cN）+ 一个会话；多列同时 streaming。 -->
       <span class="split-wrap" id="split-control" role="group" aria-label="分栏（单列 / 双列）" title="分栏">
         <button type="button" class="split-btn" data-split="1" aria-pressed="true" aria-label="单列" title="单列"><span class="ico" data-icon="column-single"></span></button>
@@ -203,7 +205,7 @@
               <p id="notice" class="notice" data-role="notice" hidden></p>
               <div id="attach-bar" class="attach-bar" data-role="attach-bar" hidden></div>
               <form id="composer" class="composer" data-role="composer" data-streaming="false">
-                <!-- v1.3.0 行内斜杠命令面板：贴 composer 上沿、占流内空间（不遮会话流、不改滚动位置）。
+                <!-- v1.6 行内斜杠命令面板：贴 composer 上沿、占流内空间（不遮会话流、不改滚动位置）。
                      每列各一份（列模板克隆），id 由 column.js 在运行时按列键补（避免三列 id 冲突）。 -->
                 <div class="palette-inline" data-role="cmd-panel" role="listbox" aria-label="斜杠命令" hidden>
                   <div class="palette-head">

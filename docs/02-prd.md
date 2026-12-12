@@ -25,7 +25,7 @@
 
 | ID | 需求 | 优先级 | 验收标准 |
 |---|---|---|---|
-| F-00a | 启动桥并拉起 `pi --mode rpc` | P0 | `/api/health` 返回 `pi.version="1.5.0"` 且 `state="idle"` |
+| F-00a | 启动桥并拉起 `pi --mode rpc` | P0 | `/api/health` 返回 `pi.version="1.9.1"` 且 `state="idle"` |
 | F-00b | 发消息并流式显示 | P0 | 首字 ≤3s；单条回复 ≥2 次增量更新（非一次性整段） |
 | F-00c | 中止 | P0 | 点击 ≤2s 页面停止追加；`get_state.isStreaming` ≤5s 转 `false` |
 

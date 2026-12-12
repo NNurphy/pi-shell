@@ -24,7 +24,7 @@ function newAgentDir() {
   return agent;
 }
 test.after(() => {
-  for (const root of ROOTS) fs.rmSync(root, { recursive: true, force: true });
+  for (const root of ROOTS) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 const SECRET_AUTH = "sk-ant-topsecret-0123456789abcdef";

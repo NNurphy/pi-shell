@@ -1,5 +1,5 @@
 // T-04 单测：JSONL 分帧（node --test，零依赖）
-// 2026-11-25 事故：上限 8MiB→32MiB + PI_SHELL_MAX_LINE_BYTES 覆盖，用例同步更新。
+// 2026-11-25 事故（PLAN §2 #44）：上限 8MiB→32MiB + PI_SHELL_MAX_LINE_BYTES 覆盖，用例同步更新。
 import test from "node:test";
 import assert from "node:assert/strict";
 import { JsonlDecoder, parseRecord, parseMaxLineBytes, DEFAULT_MAX_LINE_BYTES } from "../src/framing.mjs";

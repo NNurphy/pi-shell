@@ -11,7 +11,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { PiRpc, resolvePiInstall, REQUEST_TIMEOUT_MS } from "./rpc.mjs";
+import { PiRpc, resolvePiInstall, REQUEST_TIMEOUT_MS, parseStopGraceMs } from "./rpc.mjs";
 import { DEFAULT_MAX_LINE_BYTES, parseMaxLineBytes } from "./framing.mjs";
 import { SessionIndex, readSessionEntries } from "./sessions.mjs";
 import { deleteSessionFile, isInside } from "./session-delete.mjs";
@@ -26,6 +26,7 @@ import {
   NATIVE_PICK_TIMEOUT_MS,
 } from "./dir-browser.mjs";
 import { SessionMemoryStore, SESSION_MEMORY_MAX, resolveLastSessionsFile } from "./session-memory.mjs";
+import { McpProjectStore, MCP_PROJECTS_MAX, resolveMcpProjectsFile } from "./mcp-project-memory.mjs";
 import { WorkspaceFiles } from "./files.mjs";
 import { GitReadOnly } from "./git.mjs";
 import { TurnChanges } from "./turn-changes.mjs";
@@ -49,6 +50,17 @@ import {
   writeShellMcpConfig,
 } from "./mcp-config.mjs";
 import { annotateModels, getModelsConfig, invalidateModelsConfig } from "./models-config.mjs";
+// #70：扩展状态灯快照（setStatus 只在当时有 SSE 连接时广播 → 新连接拿不到既有状态）
+import { snapshotFrames, updateExtStatus } from "./ext-status.mjs";
+// #65/#66：模型清单未就绪不门禁 + ⟳ 自动对齐（判定与编排的唯一实现在 models-api.mjs）
+import {
+  isModelsEngineReady,
+  modelsPayload,
+  needsEngineRestart,
+  noteModelsSnapshot,
+  reloadModelsForEngine,
+  respondModels,
+} from "./models-api.mjs";
 import { resolveBind, bindBannerLines, bindHosts } from "./bind.mjs";
 import { appendWithRotation, resolveLogLimits, rotateIfNeededAsync, DEFAULT_ROTATE_FILES } from "./log.mjs";
 import { resolveProjectDir, sameProjectDir } from "./project-dir.mjs";
@@ -63,7 +75,7 @@ const WEB_ROOT = path.resolve(PROJECT_ROOT, "web");
 const LOG_DIR = path.resolve(process.env.PI_SHELL_LOG_DIR || path.join(PROJECT_ROOT, "logs"));
 // B-12：删除的会话先移到仓库内 backups/deleted-sessions/（可撤销），不直接 unlink
 const DELETED_BACKUP_ROOT = path.resolve(PROJECT_ROOT, "backups", "deleted-sessions");
-// 目录改名/移动后迁移会话 → 原始字节备份到 backups/relocated-sessions/<stamp>/<相对路径>
+// #62：目录改名/移动后迁移会话 → 原始字节备份到 backups/relocated-sessions/<stamp>/<相对路径>
 const RELOCATED_BACKUP_ROOT = path.resolve(PROJECT_ROOT, "backups", "relocated-sessions");
 const LOG_FILE = process.env.PI_SHELL_LOG_FILE ? path.resolve(process.env.PI_SHELL_LOG_FILE) : path.join(LOG_DIR, "bridge.log");
 // N2：默认 5MB × 保留 5 份；PI_SHELL_LOG_MAX_MB / PI_SHELL_LOG_KEEP 覆盖（非法值回落默认）
@@ -88,7 +100,7 @@ const ORIGINS_FILE = path.resolve(
   process.env.PI_SHELL_ORIGINS_FILE ||
     (SESSIONS_DIR ? path.join(path.dirname(SESSIONS_DIR), ORIGINS_FILE_NAME) : path.join(AGENT_DIR, ORIGINS_FILE_NAME)),
 );
-// 会话自定义标题 sidecar（与 origins 同隔离口径：PI_SHELL_SESSIONS_DIR 被覆盖时落在会话根旁边）
+// #49 会话自定义标题 sidecar（与 origins 同隔离口径：PI_SHELL_SESSIONS_DIR 被覆盖时落在会话根旁边）
 const TITLES_FILE = path.resolve(
   process.env.PI_SHELL_TITLES_FILE ||
     (SESSIONS_DIR ? path.join(path.dirname(SESSIONS_DIR), TITLES_FILE_NAME) : path.join(AGENT_DIR, TITLES_FILE_NAME)),
@@ -104,7 +116,7 @@ const HOSTS = bindHosts(BIND);
 const PORT_RAW = process.env.PI_SHELL_PORT ?? "7788";
 const PORT = Number.parseInt(PORT_RAW, 10);
 
-// 03 §3：工作区默认用户主目录（~），取 PI_SHELL_CWD 的解析值（不是 process.cwd()）
+// 03 §3：工作区默认 C:\Users\user，取 PI_SHELL_CWD 的解析值（不是 process.cwd()）
 // 第三批：工作区从「桥级全局变量」变成「引擎级状态」——每个标签页可以各自切工作区。
 const INITIAL_CWD = path.resolve(process.env.PI_SHELL_CWD || os.homedir());
 // 并行上限（PI_SHELL_MAX_ENGINES，默认 4）；超限 → 503 PI_NOT_READY
@@ -295,7 +307,13 @@ const MAX_LINE_BYTES = (() => {
 })();
 
 /**
- * 请求静默超时窗口：默认 30s，PI_SHELL_REQUEST_TIMEOUT_MS（正整数 ms）可覆盖。
+ * 关机宽限（rpc.mjs STOP_GRACE_MS）：默认 8s，PI_SHELL_STOP_GRACE_MS（正整数 ms）可覆盖。
+ * 与 MAX_LINE_BYTES 一样：env 只在这里读一次，经 createRpc 显式传给每条 PiRpc（rpc.mjs 自身不读 env）。
+ */
+const STOP_GRACE_MS = parseStopGraceMs(process.env.PI_SHELL_STOP_GRACE_MS, log);
+
+/**
+ * 请求静默超时窗口（v1.7.1）：默认 30s，PI_SHELL_REQUEST_TIMEOUT_MS（正整数 ms）可覆盖。
  * 与 MAX_LINE_BYTES 一样：env 只在这里读，经 createRpc 显式传给每条 PiRpc（rpc.mjs 自身不读 env）。
  */
 const REQUEST_TIMEOUT_OVERRIDE = (() => {
@@ -319,7 +337,7 @@ function noteEngineState(engine, to) {
 }
 
 /**
- * 迟到回执对账：超时只是「我们这边等烦了」，pi 可能真的完成了。
+ * 迟到回执对账（v1.7.1）：超时只是「我们这边等烦了」，pi 可能真的完成了。
  * 这类命令成功后异步补一次 get_state 校准引擎状态；随后广播 rpc_reconciled 让前端撤掉假超时提示。
  */
 const LATE_STATE_REFRESH = new Set([
@@ -370,6 +388,7 @@ function createRpc(engine, cwd) {
     workspaceCwd: cwd,
     sessionsDir: SESSIONS_DIR,
     maxLineBytes: MAX_LINE_BYTES, // JSONL 单行上限（env 单入口解析后的值，见上方 MAX_LINE_BYTES）
+    stopGraceMs: STOP_GRACE_MS, // 关机宽限（env 单入口解析后的值，见上方 STOP_GRACE_MS）
     // 静默超时窗口（env 单入口解析后的值；null = 用 rpc.mjs 默认 30s）
     ...(REQUEST_TIMEOUT_OVERRIDE ? { requestTimeoutMs: REQUEST_TIMEOUT_OVERRIDE } : {}),
     extraArgs: process.env.PI_SHELL_EXTRA_ARGS || "",
@@ -381,6 +400,9 @@ function createRpc(engine, cwd) {
     model: ENGINE_MODEL,
     log,
   });
+  // #70：换进程（spawn / 重启 / 换工作区）= 旧扩展的灯属于旧进程，一次清空；
+  // 新进程的 session_start 会重新 setStatus，掉了的灯靠连接快照补回。
+  engine.extra?.extStatuses?.clear();
   instance.on("state", ({ from, to, pid }) => {
     noteEngineState(engine, to); // S1：streaming 记起点 / idle 时 touch（pin 与 linger）
     log("info", "health_state_changed", { engine: engine.id, from, to, pid: pid ?? null });
@@ -391,6 +413,7 @@ function createRpc(engine, cwd) {
     instance.noteEvent(record); // 状态归并先于广播，页面/health 口径一致
     toolWindows.note(record); // 来源分类：记录工具执行窗口（start/end）
     turnChanges.note(engine, record); // PIX-4：本轮改动的文件快照（write/edit 类工具）
+    updateExtStatus(engine.extra?.extStatuses, record); // #70：状态灯快照（新连接时只写给该连接）
     if (record?.type === "extension_ui_request" && EXT_DIALOG_METHODS.has(record.method)) {
       engine.extra.pendingExtDialogs?.set(record.id, { at: Date.now(), method: record.method });
     }
@@ -399,7 +422,7 @@ function createRpc(engine, cwd) {
     // baseSeq = 该帧 seq；之后的回放只覆盖「还没落盘的那部分」，已落盘内容由 entries 渲染。
     if (record?.type === "message_end" && frame) sseTailOf(engine).reset(frame.seq);
   });
-  // 迟到回执对账：假超时的请求事后真的完成了
+  // 迟到回执对账：假超时的请求事后真的完成了（v1.7.1）
   instance.on("late_response", (ev) => onLateResponse(engine, instance, ev));
   return instance;
 }
@@ -443,8 +466,15 @@ function applyMcpShim(engine) {
 
 /** 建一条引擎：extra 必须先于 rpc 存在（rpc 的事件回调会读 extra） */
 function createEngine(clientId, { owner = clientId, pinned = false, start = true, mcp = null, cwd = INITIAL_CWD } = {}) {
-  // mcp：显式数组（手动勾选/重启）> cwd 规则 > 配置 default（全空 = 不带 MCP）
-  const desired = Array.isArray(mcp) ? mcp : resolveMcpServers({ cwd, config: mcpShell.config }).servers;
+  // mcp：显式数组（手动勾选/重启）> 本项目记忆（#63）> cwd 规则 > 配置 default（全空 = 不带 MCP）
+  const projectMcp = mcpProjects.get(cwd)?.servers ?? null;
+  const resolved = Array.isArray(mcp)
+    ? { servers: [...new Set(mcp)], source: "override" }
+    : resolveMcpServers({ cwd, config: mcpShell.config, project: projectMcp });
+  if (resolved.source === "project") {
+    log("info", "mcp_project_memory_hit", { client: clientId, cwd, servers: resolved.servers });
+  }
+  const desired = resolved.servers;
   const engine = new Engine({ id: clientId, owner, pinned, mcp: desired });
   engine.extra = {
     cwd,
@@ -455,6 +485,8 @@ function createEngine(clientId, { owner = clientId, pinned = false, start = true
     noClientSince: 0,
     claim: null, // 已被该引擎打开（含正在接管）的会话文件
     mcpDir: null, // MCP shim 的临时 agentDir（空名单时 null）
+    modelsCache: null, // #65：上次成功的模型清单（未就绪时照常给表，内存缓存不落盘）
+    extStatuses: new Map(), // #70：本引擎当前扩展状态灯（statusKey → statusText），换进程即清空
   };
   applyMcpShim(engine);
   engine.rpc = createRpc(engine, engine.extra.cwd);
@@ -482,6 +514,7 @@ const pool = new EnginePool({
   log,
   onRemove: (engine) => {
     attachCoordinator.forget(engine); // 引擎离池：连带丢掉排队目标/沉降计时器（防泄漏）
+    engine.extra?.extStatuses?.clear(); // #70：引擎释放 → 旧灯不能再补给下一个连接
     disposeMcpShim(engine);
   },
 });
@@ -508,11 +541,20 @@ const attachCoordinator = new SessionOpenCoordinator({
 // 起引擎并 switch_session 回去（见 restoreEngineSession）。
 // 只存元数据（路径 / cwd / 模型 / 思考级别），不读会话正文（N-07）。
 //
-// v1.0.0：记忆落盘成桥自己维护的 sidecar（不写 pi 的会话文件），**桥重启后第一次认领也能命中**。
+// v1.5.2：记忆落盘成桥自己维护的 sidecar（不写 pi 的会话文件），**桥重启后第一次认领也能命中**。
 // 隔离口径与 sessions-origins.json 一致：PI_SHELL_SESSIONS_DIR 覆盖时默认落在该夹具旁；
 // PI_SHELL_LAST_SESSIONS_FILE 可显式指定（测试 / 证据脚本夹具）。
 const LAST_SESSIONS_FILE = resolveLastSessionsFile({ agentDir: AGENT_DIR, sessionsDir: SESSIONS_DIR });
 const lastSessionByClient = new SessionMemoryStore({ filePath: LAST_SESSIONS_FILE, max: SESSION_MEMORY_MAX, log }).loadSync();
+
+// ---------- #63 项目记忆：某个 cwd 勾过的 MCP 名单跨会话/重启保留 ----------
+// 事故：在某个项目里勾好的 MCP 名单只是一次性重启参数 —— 新会话 / 刷新页面（新 clientId）/
+// 引擎被空闲回收后重建 / 桥重启后首次认领，名单又回到 default 或 cwd 规则，用户每列重勾一遍。
+// 口径与 lastSessionByClient 一致（原子写 / 去抖 / LRU / 启动同步加载）。
+// 决策 A（Murphy 2026-12-08）：资源面板的「关 MCP」只为省内存，**不写记忆**。
+// 隔离口径：PI_SHELL_MCP_PROJECTS_FILE 显式指定 > PI_SHELL_SESSIONS_DIR 旁 > <agentDir>/pi-shell-mcp-projects.json。
+const MCP_PROJECTS_PATH = resolveMcpProjectsFile({ agentDir: AGENT_DIR, sessionsDir: SESSIONS_DIR });
+const mcpProjects = new McpProjectStore({ filePath: MCP_PROJECTS_PATH, max: MCP_PROJECTS_MAX, log }).loadSync();
 
 /**
  * 记住「该客户端当前打开的会话」。只存元数据；`model/thinkingLevel` 缺省时沿用旧记录。
@@ -601,11 +643,15 @@ async function buildEngineStats() {
   const rows = await Promise.all(
     engines.map(async (engine) => {
       const sessionId = engine.sessionId;
+      const snap = engine.rpc?.snapshot?.() ?? null;
       return {
         client: engine.owner ?? engine.id,
         id: engine.id,
         tab: engine.tab,
         state: engine.state,
+        // #64：启动中也能从资源面板/证据脚本看出「在起、已等多久」（state 枚举不变）
+        starting: snap?.starting === true,
+        startingMs: snap?.startingMs ?? 0,
         sessionId: sessionId ?? null,
         sessionTitle: await sessionTitles.title(engine.sessionFile, sessionId),
         mcp: [...engine.mcp],
@@ -648,6 +694,7 @@ process.on("exit", () => {
   for (const engine of pool.list()) disposeMcpShim(engine);
   // 会话记忆：exit 回调里不能 await，同步原子写一次，别丢最后 200ms 的刷新
   lastSessionByClient.flushSync();
+  mcpProjects.flushSync();
 });
 
 // 引导引擎：与改造前一致——桥一启动就有 pi 在跑（既有脚本 waitHealth 等它到 idle）。
@@ -667,8 +714,8 @@ function primaryEngine() {
   return pool.get(DEFAULT_CLIENT) ?? pool.list()[0] ?? bootstrapEngine;
 }
 
-// ---------- 面板上下文（右上角面板：树 / 文件 / git diff / plan / turn-changes）----------
-// 事故背景：某一列（pi-shell 会话）点开「树 / 文件」却看到另一列（另一个项目）的内容。
+// ---------- #51 面板上下文（右上角面板：树 / 文件 / git diff / plan / turn-changes）----------
+// 事故背景：A 列（pi-shell 会话）点开「树 / 文件」却看到 B 列（b-quant）的内容。
 // 根因：这些端点写死 primaryCwd() / pool.list()[0] 单例，列与列之间根本没有隔离。
 // 铁律：**显式带了 X-Pi-Shell-Client / ?client= 时，只认该列自己的引擎；找不到就报错，
 // 绝不静默回落到其他项目的首个引擎**（静默回落 = 用户看到错项目还以为是自己的）。
@@ -706,7 +753,7 @@ function sendPanelError(res, err, fallback = "面板上下文解析失败") {
 // - header.timestamp 落在工具执行窗口 [start-2s, end+5s] → agent（PI AI 派生会话的机制指纹）
 // - 探针路径 / 临时 cwd → test；其余 → user
 const originStore = new OriginStore({ filePath: ORIGINS_FILE, log }).loadSync();
-// 自定义标题 sidecar（与 origins 同一套键口径，见 titles.mjs）
+// #49：自定义标题 sidecar（与 origins 同一套键口径，见 titles.mjs）
 const titleStore = new TitleStore({ filePath: TITLES_FILE, log }).loadSync();
 /** sidecar 键的根表（与 SessionIndex 的 fileRelPath 同构：<根目录名>/<相对路径>） */
 const SESSION_KEY_ROOTS = [
@@ -743,7 +790,7 @@ const sessionIndex = new SessionIndex({
   titleFor: ({ fileRelPath }) => titleStore.get(fileRelPath),
   log,
 });
-// 面板只读端点（files / git diff …）**按列取 cwd**，不再共用写死 primaryCwd() 的单例。
+// #51：面板只读端点（files / git diff …）**按列取 cwd**，不再共用写死 primaryCwd() 的单例。
 // 同一 cwd 复用同一实例（WorkspaceFiles 无状态，只是 root 解析器）。
 const workspaceFilesByCwd = new Map();
 function workspaceFilesFor(cwd) {
@@ -800,13 +847,13 @@ engineSweep.unref?.();
 // 历史（已落盘的 entry）仍由 session/open + entries?since 补齐；这里只补**未落盘的尾巴**（S2b）：
 //   - 每个引擎一份 SseTail + 自己的 seq 计数（跨引擎互不干扰 → 单引擎回放无空洞）；
 //   - **只缓冲「本轮已在流式中」的内容帧**（没有客户端也要缓冲，否则断线期间的事件回来后断片）：
-//     启动期/空闲期的帧、控制类帧一律不回放（回归修复：首屏把启动期的 setStatus 补给了新页面）；
+//     启动期/空闲期的帧、控制类帧一律不回放（v1.5 回归：首屏把启动期的 setStatus 补给了新页面）；
 //   - 数据帧带 `id: <seq>`，EventSource 断线自动重连会带 Last-Event-ID；
 //   - message_end 是落盘点 → 该帧广播后清空缓冲、baseSeq = 该帧 seq（此后内容走 entries）；
 //   - 会话身份变了（switch_session / new_session / 引擎重启）→ resetSseTail：
 //     上一会话的未落盘帧绝不能补给新会话（S2b 风险 2）；
 //   - adopt（孤儿接管）**不清尾巴**：接管前后是同一个会话文件，尾巴就是「这一轮还在后台跑」的内容，
-//     清掉等于把「回到页面还能接着看」抹掉；上面三条已经把「尾巴必属于当前会话」这条不变量守住了。
+//     清掉等于把「回到页面还能接着看」抹掉（bgUi A8）；上面三条已经把「尾巴必属于当前会话」这条不变量守住了。
 //   - 连接时先发 `resume` 控制帧（{from,to,truncated}），再按 seq 回放，最后发 bridge_state 快照。
 // 15s 心跳注释行（: ping）防代理/浏览器空闲超时。
 
@@ -935,6 +982,9 @@ function piHealth(engine) {
     version: PI?.version ?? null,
     pid: snap.pid,
     state: snap.state,
+    // #64：慢启动对用户可见（state 仍是 starting，不新增枚举值）——「正在启动 / 已等多久」
+    starting: snap.starting === true,
+    startingMs: snap.startingMs ?? 0,
     cwd: engine?.extra?.cwd ?? INITIAL_CWD,
     mcp: [...(engine?.mcp ?? [])],
   };
@@ -1020,7 +1070,7 @@ function sendText(res, status, text) {
 
 // ---------- /api/health（03 §5）----------
 // 向后兼容：pi.* 仍是「主引擎」的快照（带 client 标识时优先该标签页自己的引擎）；
-// 新增 engines/engineCount/maxEngines，供前端/调试脚本看并行现状。
+// 新增 engines/engineCount/maxEngines，供前端/验收脚本看并行现状。
 
 function healthBody(clientId) {
   const self = clientId ? pool.find(clientId) : null;
@@ -1215,7 +1265,18 @@ function openEventStream(req, res, engine) {
   };
   // 快照不入缓冲：它是控制帧（每次连接现发），回放旧快照只会把过时状态补给下一页面
   sseWrite(res, snapshot);
+
+  // #70：既有状态灯一次性补给本连接（控制帧不进广播/不进缓冲，所以上面那条快照里没有）；
+  // 顺序必须在 bridge_state 之后 —— 前端收到「引擎 pid 变了」的 bridge_state 会先清灯，
+  // 快照帧后到才能立住。只写给该连接：别的标签页不需要其它引擎的灯。
+  for (const frame of snapshotFrames(engine.extra?.extStatuses)) {
+    sseWrite(res, { seq: nextSseSeq(engine), engine: engine.owner ?? engine.id, ...frame });
+  }
+
   log("info", "sse_open", { engine: engine.id, clients: sseClients.size });
+
+  // #70：连接建立时探一次活（引擎假活：机器睡眠恢复后管道已断，桥里还是 streaming）
+  void probeEngineResponsive(engine);
 
   const cleanup = () => {
     const dropped = engine.extra.sseClients.delete(res) || sseClients.delete(res);
@@ -1232,7 +1293,7 @@ function openEventStream(req, res, engine) {
 
 // ---------- /api/sessions（T-06）----------
 
-// ---------- /api/sessions/title（会话自定义标题）----------
+// ---------- /api/sessions/title（#49 会话自定义标题）----------
 // 不改 .jsonl（pi 拥有会话文件）；标题落在桥自己的 sidecar（titles.mjs）。
 // 校验口径与 session-delete 一致：file 必须在合法会话根内（403），否则 404；title >120 字 → 400。
 
@@ -1310,7 +1371,7 @@ async function handleSessions(req, res, clientId) {
     q = "";
   }
   try {
-    // attached 只认「调用方自己引擎」的当前会话（get_state.sessionId）；其余 unknown（项目定值）
+    // attached 只认「调用方自己引擎」的当前会话（get_state.sessionId）；其余 unknown（Murphy 定值）
     const caller = clientId ? pool.find(clientId) : null;
     const single = pool.list().length === 1 ? pool.list()[0] : null;
     const currentSessionId = (caller ?? single)?.sessionId ?? null;
@@ -1391,7 +1452,7 @@ async function handleTree(ctx, res) {
   if (!rpc) return sendError(res, 503, "PI_NOT_READY", "pi 未就绪");
   try {
     const data = await rpc.request("get_tree");
-    // 带上当前列的 cwd / 项目名（面板头部显式展示「你在看哪个项目」）；树节点字段不变
+    // #51：带上当前列的 cwd / 项目名（面板头部显式展示「你在看哪个项目」）；树节点字段不变
     sendJson(res, 200, { tree: data?.tree ?? [], leafId: data?.leafId ?? null, cwd: ctx.cwd, projectName: ctx.projectName });
   } catch (err) {
     sendRpcError(res, err);
@@ -1430,7 +1491,7 @@ async function handleGitDiff(req, res, ctx) {
   }
   try {
     const result = await gitReadOnly.diff(cwd);
-    // 非 git 仓库 → {available:false}；cwd 为实际取 diff 的目录（不再写死主引擎）
+    // 非 git 仓库 → {available:false}；cwd 为实际取 diff 的目录（#51：不再写死主引擎）
     sendJson(res, 200, { ...result, cwd, projectName: path.basename(cwd) });
   } catch (err) {
     // 5s 超时 → TIMEOUT（504），其它 → PI_ERROR（502）
@@ -1461,7 +1522,7 @@ async function attachedSessionCwds() {
 
 /**
  * 白名单：当前列引擎 cwd / 任一引擎 cwd / 任一已附着会话 cwd（path.resolve + 不区分大小写）；
- * 其余 → FORBIDDEN。未传 cwd → 当前列的引擎 cwd（不再写死 primaryCwd）。
+ * 其余 → FORBIDDEN。未传 cwd → 当前列的引擎 cwd（#51：不再写死 primaryCwd）。
  */
 async function resolveDiffCwd(raw, ctx) {
   const fallback = ctx?.cwd || primaryCwd();
@@ -1501,7 +1562,7 @@ function queryParam(req, name) {
   }
 }
 
-// ---------- /api/fs/dirs · /api/fs/pick-dir（双轨目录选择）----------
+// ---------- /api/fs/dirs · /api/fs/pick-dir（#50 双轨目录选择）----------
 // 轨 1：内置目录浏览器（纯 HTTP，手机/Tailscale 也能用，但 nativePickerAvailable=false）；
 // 轨 2：本机 Windows 原生弹窗（**只允许本机回环请求**，远程触发本机桌面弹窗 = 骚扰+钓鱼面）。
 // 测试钩子：PI_SHELL_PICK_DIR_FAKE=cancel|<path> 时用 stub 代替系统弹窗（单测绝不弹真窗口）。
@@ -1557,7 +1618,7 @@ async function handleFsPickDir(req, res) {
 async function handleFiles(req, res, ctx) {
   try {
     const result = await workspaceFilesFor(ctx.cwd).list(queryParam(req, "path"));
-    // 显式告诉前端 / 调用方「这是哪个项目的文件」（零破坏原有字段）
+    // #51：显式告诉前端 / 调用方「这是哪个项目的文件」（零破坏原有字段）
     sendJson(res, 200, { ...result, cwd: ctx.cwd, projectName: ctx.projectName });
   } catch (err) {
     const code = HTTP_STATUS[err?.code] ? err.code : "PI_ERROR";
@@ -1575,7 +1636,7 @@ async function handleFile(req, res, ctx) {
   }
 }
 
-// ---------- /api/plan（计划协议：只读沙箱，白名单内读计划文件）----------
+// ---------- /api/plan（v1.6 计划协议，见 docs/design/v1.6-plan-protocol.md §2.1）----------
 // 只读：沙箱白名单（cwd 子树 / <agentDir>/plans / ~/.claude/plans），realpath 归一后再判，
 // 只允许 .md/.markdown/.txt，单文件 ≤2MiB。越界 → 403 PLAN_PATH_FORBIDDEN；超限 → 413 PLAN_TOO_LARGE；
 // 不存在 → 200 {exists:false}（前端渲染「文件缺失」态，不是错误弹窗）。
@@ -1669,7 +1730,7 @@ async function readPlanFile({ cwd, rawPath }) {
   };
 }
 
-/** GET /api/plan?path=：cwd 取调用方那一列的引擎（显式 client 未绑定 → 409，不回落主引擎） */
+/** GET /api/plan?path=：cwd 取调用方那一列的引擎（#51：显式 client 未绑定 → 409，不回落主引擎） */
 async function handlePlan(req, res, ctx) {
   const cwd = ctx.cwd;
   try {
@@ -1742,16 +1803,24 @@ async function handleWorkspace(engine, req, res) {
 
 // ---------- /api/mcp/state + /api/mcp/config（MCP 按需）----------
 
-/** UI 渲染用：有哪些 server 可选 + 默认名单 + cwd 规则 + 当前引擎实际带的名字 */
+/** UI 渲染用：有哪些 server 可选 + 默认名单 + cwd 规则 + 当前引擎实际带的名字 + 本项目记忆 */
 function mcpStateBody(clientId) {
   const engine = clientId ? pool.find(clientId) : null;
   const available = listAvailableServers(PI?.agentDir ?? AGENT_DIR);
+  // #63：该项目记住的名单（没有记录 ≠ 记住空名单，用 remembered 区分）
+  const projectCwd = engine?.extra?.cwd ?? null;
+  const remembered = projectCwd ? mcpProjects.get(projectCwd) : null;
   return {
     ok: true,
     available: available.servers,
     default: [...mcpShell.config.default],
     rules: mcpShell.config.rules.map((rule) => ({ cwd: rule.cwd, servers: [...rule.servers] })),
     current: engine ? [...engine.mcp] : null,
+    project: {
+      cwd: projectCwd,
+      servers: remembered ? [...remembered.servers] : [],
+      remembered: Boolean(remembered),
+    },
     configPath: MCP_CONFIG_PATH,
     configExists: mcpShell.exists,
     error: mcpShell.error || available.error || null,
@@ -1810,6 +1879,8 @@ async function handleEngineRestart(req, res, headerClient) {
     return;
   }
   const targetClient = typeof body.client === "string" && body.client.trim() ? body.client.trim() : headerClient;
+  // #63：是否把本次名单记到该项目（前端勾选写死 true；资源面板「关 MCP」写死 false）
+  const persist = body.persist !== false;
   // 名单是 string[]（逐个勾选）；为兼容旧脚本仍接受 boolean（true = 全部可用 server）
   let desired;
   if (Array.isArray(body.mcp)) {
@@ -1864,11 +1935,26 @@ async function handleEngineRestart(req, res, headerClient) {
     maxEngines: MAX_ENGINES,
   });
 
+  /**
+   * #63：把该引擎的 cwd + 名单写进项目记忆（决策 A：只有显式 persist 才写）。
+   * 走通且 persist 为真 → 写（含 restarted:false 的幂等分支：名单已经一致也算用户的本意）。
+   * 失败 / 409 / 503 一律不写（不静默降级）。
+   */
+  const rememberProject = (restarted) => {
+    if (!persist) return false;
+    const cwd = engine.extra.cwd ?? INITIAL_CWD;
+    const servers = [...engine.mcp];
+    const written = mcpProjects.set(cwd, servers);
+    if (written) log("info", "mcp_project_memory_write", { client: targetClient, cwd, servers, restarted });
+    return Boolean(written);
+  };
+
   // 状态已经一致：不白停一次子进程（幂等）
   const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
   if (sameSet(engine.mcp, desired)) {
     log("info", "engine_restart_noop", { client: targetClient, engine: engine.id, mcp: desired });
-    sendJson(res, 200, { ...snapshotBody(), restarted: false, sessionKept: null, sessionFile: engine.sessionFile });
+    const persisted = rememberProject(false);
+    sendJson(res, 200, { ...snapshotBody(), restarted: false, sessionKept: null, sessionFile: engine.sessionFile, persisted });
     return;
   }
 
@@ -1942,7 +2028,7 @@ async function handleEngineRestart(req, res, headerClient) {
     const ms = Date.now() - startedAt;
     const newPid = engine.rpc.snapshot().pid;
     if (sessionKept) {
-      // 重连恢复的 leafId 也走文件直读（不该为一条 leafId 等 30s 的全量 RPC）
+      // #45：重连恢复的 leafId 也走文件直读（MCP 重启不该为一条 leafId 等 30s 全量 RPC）
       const leaf = await readAttachLeafId(engine, restoredFile, "engine-restart");
       broadcast(engine, {
         type: "session_attached",
@@ -1970,6 +2056,7 @@ async function handleEngineRestart(req, res, headerClient) {
       sessionKept,
       ms,
     });
+    const persisted = rememberProject(true);
     sendJson(res, 200, {
       ...snapshotBody(),
       restarted: true,
@@ -1978,6 +2065,7 @@ async function handleEngineRestart(req, res, headerClient) {
       pid: newPid,
       sessionKept,
       sessionFile: sessionKept ? restoredFile : null,
+      persisted,
       ms,
     });
   } catch (err) {
@@ -2062,48 +2150,15 @@ function requireRpc(engine, res) {
 
 // B7：模型清单默认只返回「有凭据」的模型（provider 命中 auth.json / credentials.env / 环境变量）。
 // `?all=1` 保留全量（每项带 configured），便于排障与既有手工核对。
-const modelsSignature = (models) =>
-  (Array.isArray(models) ? models : [])
-    .map((m) => `${m?.provider}/${m?.id}`)
-    .sort()
-    .join(",");
-
-/** 把这次模型表 + 文件指纹记到引擎上，供 /api/models/reload 判断「引擎是否需要重启」 */
-function noteModelsSnapshot(engine, models, cfg) {
-  if (!engine?.extra) return null;
-  const snapshot = { signature: modelsSignature(models), files: { ...cfg.files } };
-  engine.extra.modelsSnapshot = snapshot;
-  return snapshot;
-}
-
-/**
- * 是否需要重启 pi 引擎才能看到新模型？
- * - 模型目录文件（models.json / models-store.json）变了、但引擎返回的模型表一模一样 → 引擎表是旧的；
- * - 已配置 + 目录声明过的 provider，在引擎表里一个模型都没有 → 引擎不认这个 provider。
- * 只改凭据（auth.json / credentials.env）不算：过滤在桥侧做，引擎表本来就有这些模型。
- */
-function needsEngineRestart(engine, models, cfg) {
-  const prev = engine?.extra?.modelsSnapshot;
-  const signature = modelsSignature(models);
-  const catalogChanged = !!prev && (prev.files?.["models.json"] !== cfg.files["models.json"] ||
-    prev.files?.["models-store.json"] !== cfg.files["models-store.json"]);
-  if (prev && catalogChanged && prev.signature === signature) return true;
-
-  const present = new Set((Array.isArray(models) ? models : []).map((m) => m?.provider));
-  for (const provider of cfg.providers) {
-    if (present.has(provider)) continue;
-    if (cfg.declaredProviders.has(provider)) return true;
-  }
-  return false;
-}
+// #72：重启判据（needsEngineRestart）与快照记录（noteModelsSnapshot）的唯一实现在 models-api.mjs，
+//      本文件只接线（catalog 文件变化不再单独构成重启理由，只失效配置缓存）。
 
 /**
  * GET /api/models：清单跟**调用方**那一列的引擎走（B1 / T5）。
  * 引擎由路由解析：带 client 且存在 → 该引擎；未知/未带 → 主引擎（既有脚本结果不变）。
+ * #65：引擎没就绪也返回 200（上次成功清单 + stale:true），不再走 sendRpcError 门禁。
  */
 async function handleModels(req, res, engine) {
-  if (!requireRpc(engine, res)) return;
-  const rpc = engine.rpc;
   let all = false;
   try {
     all = new URL(req.url || "/", `http://${HOST}:${PORT}`).searchParams.get("all") === "1";
@@ -2111,53 +2166,221 @@ async function handleModels(req, res, engine) {
     all = false;
   }
   try {
-    const data = await rpc.request("get_available_models");
-    const raw = data?.models ?? [];
-    const cfg = getModelsConfig({ agentDir: AGENT_DIR });
-    noteModelsSnapshot(engine, raw, cfg);
-    const annotated = annotateModels(raw, cfg.providers);
-    const usable = annotated.filter((m) => m.configured);
-    if (all) {
-      sendJson(res, 200, { models: annotated, total: annotated.length, configuredCount: usable.length, all: true });
-      return;
-    }
-    sendJson(res, 200, { models: usable, total: annotated.length, configuredCount: usable.length, all: false });
+    await respondModels(engine, {
+      all,
+      fetchModels: (target) => target.rpc.request("get_available_models"),
+      readConfig: () => getModelsConfig({ agentDir: AGENT_DIR }),
+      annotate: annotateModels,
+      remember: noteModelsSnapshot,
+      send: (status, body) => sendJson(res, status, body),
+      log,
+    });
   } catch (err) {
     sendRpcError(res, err);
   }
 }
 
-/** POST /api/models/reload：清缓存 + 重读凭据，不重启 pi（引擎表不认新 provider 时才提示重启） */
-async function handleModelsReload(res) {
-  const engine = primaryEngine();
-  if (!requireRpc(engine, res)) return;
-  const rpc = engine.rpc;
-  const before = engine.extra.modelsSnapshot ?? null;
+/**
+ * #66：只重启该列引擎一次（为了拿新模型表）——**不重启桥、不影响其它列**。
+ * 会话按既有口径带回：新子进程 idle 后 switch_session 回原文件（失败就落新会话并广播失败，
+ * 不静默降级）。与 MCP 重启的区别只在于不改名单、不换 shim。
+ */
+async function restartEngineForModels(engine) {
+  if (engine.extra.restarting) throw Object.assign(new Error("引擎正在重启中"), { code: "CONFLICT" });
+  const sessionFile = engine.sessionFile
+    ? path.resolve(engine.sessionFile)
+    : engine.extra.claim
+      ? path.resolve(engine.extra.claim)
+      : null;
+  const oldPid = engine.rpc?.snapshot?.().pid ?? null;
+  engine.extra.restarting = true;
+  engine.extra.attachToken += 1; // 取消还在路上的接管
+  attachCoordinator.reset(engine, "models-reload"); // 排队中的 open 目标作废（旧进程马上要停）
+  engine.extra.pendingExtDialogs?.clear(); // 旧进程的对话框回执已经没有意义
+  try {
+    await engine.rpc.stop("models-reload");
+    resetSseTail(engine, "models-reload"); // 换进程 = 会话要重新 attach：旧尾巴不能补给新会话
+    if (sessionFile) engine.extra.claim = sessionFile; // 重建期间继续占住这个会话
+    engine.rpc = createRpc(engine, engine.extra.cwd);
+    engine.rpc.start();
+    await waitForState(engine.rpc, (r) => r.state === "idle" || r.state === "failed", 90000);
+    if (engine.rpc.state !== "idle") throw new Error(`pi 未进入 idle（state=${engine.rpc.state}）`);
+    log("info", "models_reload_engine_restarted", {
+      engine: engine.id,
+      client: engine.owner ?? engine.id,
+      oldPid,
+      newPid: engine.rpc.snapshot().pid,
+      sessionFile,
+    });
+    // 会话带回来（同 MCP 重启口径）：成功后 claim 指向新会话文件，失败已由 attachSession 广播
+    if (sessionFile && fs.existsSync(sessionFile)) {
+      const landed = await attachSession(engine, sessionFile, { reason: "models-reload" });
+      if (!landed?.landed) engine.extra.claim = null;
+    } else if (sessionFile) {
+      engine.extra.claim = null;
+    }
+  } finally {
+    engine.extra.restarting = false;
+  }
+}
+
+// ---------- #70：引擎假活恢复 ----------
+// 事故：机器睡眠恢复（tray.log 19:17→20:18 采样缺口）后 pi 子进程管道已断，但桥里 engine 还是
+// streaming 并被 pin 2h，页面永远等不到输出；网页「重试」只重连 SSE，不解决引擎假活。
+// 口径：**只在 SSE 连接建立时探一次活**（get_state，5s 超时），不做定时轮询：
+//   - 成功 → 什么都不做（顺便对账一次状态）；
+//   - 超时/报错 → 真在跑长工具（有在途请求 + 最近 60s 有 stdout）不重启；否则
+//     记 engine_unresponsive_restart 并走一次现有重启路径（只换该列子进程），重启后广播 bridge_state。
+//   - 刚刚还有 stdout 的引擎（最近一个活动窗口内）**不探**：探活是为了找假活，
+//     而 stdout 刚吐过字节就证明管道没断（也避免给真 pi 多发无意义的 get_state）。
+// env（测试/证据可压缩时间）：PI_SHELL_RECOVERY_PROBE_TIMEOUT_MS / PI_SHELL_RECOVERY_ACTIVITY_MS
+const RECOVERY_PROBE_TIMEOUT_MS = (() => {
+  const raw = String(process.env.PI_SHELL_RECOVERY_PROBE_TIMEOUT_MS ?? "").trim();
+  return /^\d+$/.test(raw) && Number(raw) > 0 ? Number(raw) : 5000;
+})();
+const RECOVERY_ACTIVITY_WINDOW_MS = (() => {
+  const raw = String(process.env.PI_SHELL_RECOVERY_ACTIVITY_MS ?? "").trim();
+  if (/^\d+$/.test(raw)) return Number(raw); // 0 = 每次都探（测试用）
+  return 60000;
+})();
+
+/** 该列最近有没有 stdout 活动（活动窗口内 = 管道活着，不必探） */
+function engineRecentlyActive(engine) {
+  const rpc = engine?.rpc;
+  if (!rpc) return false;
+  const last = rpc.lastActivityAt ?? rpc.handshakeStartedAt ?? 0;
+  return Date.now() - last <= RECOVERY_ACTIVITY_WINDOW_MS;
+}
+
+/** 该列是不是「真在干活」：有在途请求且最近一个活动窗口内有 stdout（长工具跑着不能判死） */
+function engineLooksBusy(engine) {
+  const rpc = engine?.rpc;
+  if (!rpc) return false;
+  if ((rpc._pending?.size ?? 0) === 0) return false;
+  return engineRecentlyActive(engine);
+}
+
+/**
+ * 连接建立时探一次活（fire-and-forget，不阻塞 SSE）。
+ * 握手期（starting/not_started）与崩溃自愈（crashed）另有判据，这里不插手：#64 慢启动绝不能被当成假活。
+ */
+async function probeEngineResponsive(engine) {
+  const rpc = engine?.rpc;
+  if (!rpc || !engine?.extra) return;
+  const state = rpc.state ?? "not_started";
+  if (state === "starting" || state === "not_started" || state === "stopping" || state === "failed" || state === "crashed") return;
+  if (engine.extra.restarting === true || engine.extra.recoveryProbing === true) return;
+  if (engineRecentlyActive(engine)) {
+    // 刚吐过 stdout：管道没断，不必探（不做无意义 RPC，也不假报活死）
+    log("info", "engine_probe_skipped_active", { engine: engine.id, state, lastActivitySource: rpc.lastActivitySource ?? null });
+    return;
+  }
+  engine.extra.recoveryProbing = true;
+  const pid = rpc.snapshot?.().pid ?? null;
+  try {
+    const data = await rpc.request("get_state", {}, { timeoutMs: RECOVERY_PROBE_TIMEOUT_MS, fixedTimeout: true });
+    if (engine.rpc !== rpc) return; // 探测期间引擎已经换了进程：旧应答不再改写状态
+    rpc.noteGetState(data); // 探活也算一次状态对账（页面/health 口径一致）
+    log("info", "engine_probe_ok", { engine: engine.id, pid, state });
+  } catch (err) {
+    if (engineLooksBusy(engine)) {
+      log("info", "engine_probe_busy_skip", {
+        engine: engine.id,
+        pid,
+        pending: engine.rpc?._pending?.size ?? 0,
+        reason: err?.code || err?.message,
+      });
+      return;
+    }
+    log("warn", "engine_unresponsive_restart", {
+      engine: engine.id,
+      client: engine.owner ?? engine.id,
+      pid,
+      state,
+      reason: err?.code || err?.message,
+    });
+    try {
+      // 复用 #66 的重启路径：只换这一列子进程（不重启桥、不影响其它列），会话按 claim 带回
+      await restartEngineForModels(engine);
+      log("info", "engine_recovered_after_restart", {
+        engine: engine.id,
+        oldPid: pid,
+        newPid: engine.rpc?.snapshot?.().pid ?? null,
+        state: engine.rpc?.state ?? null,
+      });
+    } catch (restartErr) {
+      log("warn", "engine_recovery_restart_failed", {
+        engine: engine.id,
+        oldPid: pid,
+        reason: restartErr?.code || restartErr?.message,
+      });
+    } finally {
+      // 重启后补一帧状态快照：页面不用等下一次状态变化
+      broadcast(engine, {
+        type: "bridge_state",
+        pi: piHealth(engine),
+        from: null,
+        to: engine.rpc?.state ?? "not_started",
+        session: sessionInfo(engine),
+      });
+    }
+  } finally {
+    engine.extra.recoveryProbing = false;
+  }
+}
+
+/**
+ * POST /api/models/reload：清缓存 + 重读凭据，不重启 pi 本身（引擎表不认新 provider 才需要重启）。
+ * #65：按调用方 client 解析引擎（与 handleModels 同口径，不再固定 primaryEngine）。
+ * #66：需要重启且该列空闲 → 自动重启该列一次并取新表；忙 → 不重启，回 busy:true。
+ */
+async function handleModelsReload(req, res, engine) {
+  if (!engine?.rpc) return sendError(res, 503, "PI_NOT_READY", "pi 未就绪");
+  if (!isModelsEngineReady(engine)) {
+    // 引擎正在起/崩：不排队等它（用户只是点了 ⟳），直接回 200 + 上次清单 + stale:true
+    log("info", "models_reload_skipped", { client: engine.owner ?? engine.id, state: engine.state });
+    return sendJson(res, 200, {
+      ...modelsPayload(engine, { all: false, stale: true }),
+      reloaded: false,
+      restarted: false,
+      needsEngineRestart: false,
+      busy: false,
+    });
+  }
   try {
     invalidateModelsConfig();
-    const cfg = getModelsConfig({ agentDir: AGENT_DIR, force: true });
-    const data = await rpc.request("get_available_models");
-    const raw = data?.models ?? [];
-    const annotated = annotateModels(raw, cfg.providers);
-    const usable = annotated.filter((m) => m.configured);
-    const restart = needsEngineRestart(engine, raw, cfg);
-    noteModelsSnapshot(engine, raw, cfg);
+    const out = await reloadModelsForEngine(engine, {
+      readModelsConfig: () => getModelsConfig({ agentDir: AGENT_DIR, force: true }),
+      annotate: annotateModels,
+      needsRestart: needsEngineRestart,
+      remember: noteModelsSnapshot,
+      restartEngine: restartEngineForModels,
+      log,
+    });
+    const usable = out.annotated.filter((m) => m.configured);
     log("info", "models_reloaded", {
+      client: engine.owner ?? engine.id,
       providers: usable.length ? [...new Set(usable.map((m) => m.provider))] : [],
       models: usable.length,
-      total: annotated.length,
-      needsEngineRestart: restart,
+      total: out.annotated.length,
+      needsEngineRestart: out.needsEngineRestart,
+      restarted: out.restarted,
+      busy: out.busy,
     });
     sendJson(res, 200, {
-      providers: [...cfg.configuredProviders].sort(),
+      providers: [...out.cfg.configuredProviders].sort(),
       models: usable.length,
-      total: annotated.length,
-      needsEngineRestart: restart,
+      total: out.annotated.length,
+      needsEngineRestart: out.needsEngineRestart,
+      restarted: out.restarted,
+      busy: out.busy,
+      stale: false,
+      engineState: engine.state,
       changed: {
-        credentials: !!before && (before.files?.["auth.json"] !== cfg.files["auth.json"] ||
-          before.files?.["credentials.env"] !== cfg.files["credentials.env"]),
-        catalog: !!before && (before.files?.["models.json"] !== cfg.files["models.json"] ||
-          before.files?.["models-store.json"] !== cfg.files["models-store.json"]),
+        credentials: !!out.before && (out.before.files?.["auth.json"] !== out.cfg.files["auth.json"] ||
+          out.before.files?.["credentials.env"] !== out.cfg.files["credentials.env"]),
+        catalog: !!out.before && (out.before.files?.["models.json"] !== out.cfg.files["models.json"] ||
+          out.before.files?.["models-store.json"] !== out.cfg.files["models-store.json"]),
       },
     });
   } catch (err) {
@@ -2231,7 +2454,7 @@ async function handleSetThinking(engine, req, res) {
   }
 }
 
-// 计划协议：pi 侧没有同名 plan 命令时追加桥内置命令（有则不追加，避免重复）
+// v1.6 计划协议 §2.3：pi 侧没有同名 plan 命令时追加桥内置命令（有则不追加，避免重复）
 const BUILTIN_PLAN_COMMAND = { name: "plan", description: "只做计划，不改文件（pi-shell 内置）", source: "builtin" };
 
 function withBuiltinPlanCommand(commands) {
@@ -2337,8 +2560,8 @@ function applySessionCwd(engine, cwd, sessionFile) {
 /**
  * 接管/重连的 leafId：直读会话文件（与「只读浏览」同一个解析器 readSessionEntries）。
  *
- * 为什么：`get_entries` 的 RPC 响应是「一行装下全部 entries」，受 JSONL 单行上限
- * 约束（framing.mjs：默认 32MiB，PI_SHELL_MAX_LINE_BYTES 可调小到 1MiB）。大会话（单个历史会话 8.7MiB、
+ * 为什么（PLAN §2 #45）：`get_entries` 的 RPC 响应是「一行装下全部 entries」，受 JSONL 单行上限
+ * 约束（framing.mjs：默认 32MiB，PI_SHELL_MAX_LINE_BYTES 可调小到 1MiB）。大会话（boss-assist 8.7MiB、
  * 87% 是 base64 图片，且会继续涨）超限就被整行丢弃 → 桥等 30s 后判 TIMEOUT → 接管失败；而
  * 「只读浏览」因为本来就直读文件，始终能看 —— 这正是「内容能看、接管失败」的根因。
  * 把接管落到同一条直读路径上，接管就与会话体积解耦；`get_entries` 只留给增量（?since=）/重放。
@@ -2359,7 +2582,7 @@ async function readAttachLeafId(engine, sessionFile, source) {
 /**
  * 后台接管：switch_session → get_state → SSE session_attached / session_attach_failed
  *
- * attach-coalesce：本函数**只负责「一次」切换**，连发合并由 SessionOpenCoordinator 决定
+ * attach-coalesce（2026-11-30）：本函数**只负责「一次」切换**，连发合并由 SessionOpenCoordinator 决定
  * （同一引擎同一时刻只有一次在飞；被顶替的请求根本不会走到这里）。取消令牌改在「派发这一刻」取：
  * 之后只要别的流程 ++extra.attachToken（引擎重启 / 换目录 / 重连恢复），本次结果就作废。
  * @returns {Promise<{landed:string|null, superseded?:boolean}>} landed = 本次切换真正落地的会话文件
@@ -2375,11 +2598,11 @@ async function attachSession(engine, sessionPath, { cancelledByPrecheck = false,
   const token = ++engine.extra.attachToken;
   // 分段耗时：下次「接管慢」时先看是哪一段（pi 侧 switch / get_state / 我们侧的 cwd 与 leaf 读文件）
   const phases = { switchMs: 0, stateMs: 0, cwdMs: 0, leafMs: 0 };
-  // v1.2.0：接管期间引擎看起来 idle 且可能没有 SSE → 标记 busy，防止 idle-sweep 把 switch_session 杀掉
+  // v1.5.5：接管期间引擎看起来 idle 且可能没有 SSE → 标记 busy，防止 idle-sweep 把 switch_session 杀掉
   engine.beginBusy();
   try {
     // 「离开旧会话」的这一刻就把尾巴清掉：此后产生的帧属于新会话（包括切换过程中已经开跑的那一轮，
-    // 它是新会话的画面，不能丢）。放在 switch 之后清会把这份「本轮已开始」的头几帧也抹掉。
+    // 它是新会话的画面，不能丢）。放在 switch 之后清会把这份「本轮已开始」的头几帧也抹掉（bgUi A8）。
     resetSseTail(engine, "switch_session");
     const switchAt = Date.now();
     const switched = await rpc.request("switch_session", { sessionPath });
@@ -2403,7 +2626,7 @@ async function attachSession(engine, sessionPath, { cancelledByPrecheck = false,
     applySessionCwd(engine, sessionCwd, engine.extra.claim);
     // 重连恢复：接管成功就把「该客户端当前会话」记下来（引擎被回收后还能切回来）
     noteSessionForEngine(engine, state, engine.extra.cwd);
-    // leafId 走文件直读 —— 接管主路径不再拉全量 get_entries（大会话会超单行上限 → 30s 超时）
+    // #45：leafId 走文件直读 —— 接管主路径不再拉全量 get_entries（大会话会超单行上限 → 30s 超时）
     const leafAt = Date.now();
     const leaf = await readAttachLeafId(engine, engine.extra.claim, "attach");
     phases.leafMs = Date.now() - leafAt;
@@ -2482,7 +2705,7 @@ async function adoptOrphanEngine(res, engine, orphan, sessionPath) {
     adopted.rpc.noteGetState(state);
     // 接管后引擎归属变了：重连恢复记录也跟着换个 client（否则新页面断开再回来会丢会话）
     noteSessionForEngine(adopted, state, adopted.extra?.cwd ?? null);
-    // entries 走文件直读（与首次 open / 只读浏览同一解析器），不再拉 get_entries 全量 RPC
+    // #45：entries 走文件直读（与首次 open / 只读浏览同一解析器），不再拉 get_entries 全量 RPC
     const view = await readSessionEntries(sessionPath);
     log("info", "session_open_adopted", {
       client: clientId,
@@ -2559,7 +2782,7 @@ async function handleSessionOpen(engine, req, res) {
     try {
       const state = await rpc.request("get_state");
       rpc.noteGetState(state);
-      // entries 走文件直读（S4 权威重载也走这条）——不再拉 get_entries 全量 RPC
+      // #45：entries 走文件直读（S4 权威重载也走这条）——不再拉 get_entries 全量 RPC
       const view = await readSessionEntries(sessionPath);
       engine.extra.claim = sessionPath; // 复用：本引擎继续占用这个会话
       applySessionCwd(engine, await readSessionCwd(sessionPath), sessionPath); // cwd 真相回写（T2）
@@ -2670,7 +2893,7 @@ async function handleSessionDelete(req, res) {
     attachedFile = all.find((file) => samePath(path.resolve(file), target)) ?? null;
   }
   try {
-    // 删会话时同步清掉孤立的标题记录（键按删除前的绝对路径算，删后文件已不在了）
+    // #49：删会话时同步清掉孤立的标题记录（键按删除前的绝对路径算，删后文件已不在了）
     const titleKey = typeof raw === "string" && raw.trim() ? titleKeyOf(path.resolve(raw.trim())) : null;
     const result = await deleteSessionFile({
       rawPath: raw,
@@ -2696,7 +2919,7 @@ async function handleSessionDelete(req, res) {
   }
 }
 
-// ---------- POST /api/sessions/relocate（项目目录改名/移动 → 迁移会话）----------
+// ---------- POST /api/sessions/relocate（#62：项目目录改名/移动 → 迁移会话）----------
 
 /** 引擎正在「真用着」的会话文件（streaming 中 / 已附着）——这类文件不许迁移 */
 function activeSessionFiles() {
@@ -2772,9 +2995,12 @@ async function handleSessionsRelocate(req, res) {
     }
     moveSidecarKeys(titleMoves, originMoves);
     const movedMemory = lastSessionByClient.relocatePaths(result.relocated, result.newCwd, result.oldCwd);
+    // #63：项目记忆的 key 跟着目录改名/移动走（target 已存在时按 at 较新者胜）
+    const movedProjects = mcpProjects.relocate(result.oldCwd, result.newCwd);
     await titleStore.flush();
     await originStore.flush();
     await lastSessionByClient.flush();
+    await mcpProjects.flush();
     sessionIndex.invalidate();
 
     log("info", "sessions_relocated", {
@@ -2783,6 +3009,7 @@ async function handleSessionsRelocate(req, res) {
       count: result.count,
       claims,
       memory: movedMemory,
+      projects: movedProjects,
       backup: RELOCATED_BACKUP_ROOT,
     });
     sendJson(res, 200, { ok: true, ...result });
@@ -2818,8 +3045,14 @@ async function restartEngineForCwd(engine, nextCwd) {
     engine.extra.claim = null; // 新目录 = 新空会话，旧会话不再被本引擎占用
     forgetRememberedSession(engine.owner ?? engine.id, "session-new-cwd"); // 新空会话：不再恢复旧会话
     resetSseTail(engine, "engine-restart"); // 换进程/换目录 = 换会话：旧尾巴不能补给新会话
-    // 不能沿用旧名单：项目级 .pi/mcp.json 规则按 cwd 变（F15 / 设计 §3.A 风险）
-    engine.mcp = resolveMcpServers({ cwd: nextCwd, config: mcpShell.config }).servers;
+    // 不能沿用旧名单：项目级 .pi/mcp.json 规则按 cwd 变（F15 / 设计 §3.A 风险），
+    // 本项目的记忆（#63）也按 cwd 算：换到另一个项目就拿那个项目的名单。
+    const projectMcp = mcpProjects.get(nextCwd)?.servers ?? null;
+    const resolvedMcp = resolveMcpServers({ cwd: nextCwd, config: mcpShell.config, project: projectMcp });
+    if (resolvedMcp.source === "project") {
+      log("info", "mcp_project_memory_hit", { client: engine.owner ?? engine.id, cwd: nextCwd, servers: resolvedMcp.servers });
+    }
+    engine.mcp = resolvedMcp.servers;
     applyMcpShim(engine);
     engine.rpc = createRpc(engine, nextCwd);
     engine.rpc.start();
@@ -2924,7 +3157,7 @@ function validateImages(images) {
 }
 
 /**
- * /plan 桥侧改写（计划协议）。
+ * v1.6 计划协议 §2.2：/plan 桥侧改写。
  * 触发：message.trim() === "/plan" 或以 "/plan "（后跟空格）开头；其余返回 null（原文一字不改）。
  * 改写后的文本以「[pi-shell 计划阶段]」开头，不会被再次识别（幂等）。
  */
@@ -3126,7 +3359,7 @@ async function restoreModelAndThinking(engine, clientId, memory, state) {
 async function restoreEngineSession(engine, clientId, memory) {
   const sessionFile = memory?.path ?? null;
   if (!engine || !sessionFile) return;
-  // v1.2.0：恢复期间引擎看起来 idle 且可能没有 SSE（脚本/纯 API 客户端）→ 标记 busy：
+  // v1.5.5：恢复期间引擎看起来 idle 且可能没有 SSE（脚本/纯 API 客户端）→ 标记 busy：
   // 否则 idleMs 短时 idle-sweep 会把正在 switch_session 的引擎 SIGTERM 掉，
   // 恢复只能以 engine_restore_failed PI_NOT_READY 收场（claim 已回 200，客户端等不到 engine_restored）。
   engine.beginBusy();
@@ -3235,7 +3468,7 @@ async function restoreEngineSessionInner(engine, clientId, memory) {
     // cwd 真相：会话 header 优先（T2 的 readSessionCwd 复用）；恢复时引擎本来就是按它起的
     const cwd = applySessionCwd(engine, await readSessionCwd(attached), attached) ?? engine.extra.cwd;
     state = await restoreModelAndThinking(engine, clientId, memory, state);
-    // 重连恢复的 leafId 走文件直读（大会话不再受单行上限约束，也不再等 30s 超时）
+    // #45：重连恢复的 leafId 走文件直读（大会话不再受单行上限约束，也不再等 30s 超时）
     const leaf = await readAttachLeafId(engine, attached, "reconnect-restore");
     const ms = Date.now() - startedAt;
     broadcast(engine, {
@@ -3281,7 +3514,7 @@ function claimEngine(clientId, mcp = null, tabId = null) {
     const owned = pool.own(unowned, clientId);
     owned.touchTab(tabId);
     ensureStarted(owned);
-    // v1.0.0：桥重启后引导引擎还没有归属 —— 第一次认领也要用（持久化的）记忆把原会话接回来。
+    // v1.5.2：桥重启后引导引擎还没有归属 —— 第一次认领也要用（持久化的）记忆把原会话接回来。
     // 引导引擎按 INITIAL_CWD 起，恢复会 switch_session 并用会话 header 的 cwd 回写（restoreEngineSession）。
     const rememberedForAdopt = lastSessionByClient.get(clientId) ?? null;
     if (rememberedForAdopt?.path) {
@@ -3566,7 +3799,9 @@ const handleRequest = async (req, res) => {
 
     if (pathname === "/api/models/reload") {
       if (method !== "POST") return sendError(res, 405, "BAD_REQUEST", "method not allowed");
-      await handleModelsReload(res);
+      // #65/#66：按调用方那一列解析引擎（同一口径）；该列空闲则自动重启它拿新表
+      const engine = pickReadEngine({ client: explicitClientIdOf(req), find: (id) => pool.find(id), primary: primaryEngine() });
+      await handleModelsReload(req, res, engine);
       return;
     }
 
@@ -3642,7 +3877,7 @@ const handleRequest = async (req, res) => {
 
     if (pathname === "/api/session/fork") {
       if (method !== "POST") return sendError(res, 405, "BAD_REQUEST", "method not allowed");
-      // 显式 client 未绑定 → 409（不创建、不回落其他列的引擎）
+      // #51：显式 client 未绑定 → 409（不创建、不回落其他列的引擎）
       let ctx;
       try {
         ctx = resolvePanelContext(req);

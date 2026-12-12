@@ -1,6 +1,6 @@
-// 计划协议（/api/plan 沙箱 + /plan 改写 + 内置 plan 命令）单测
+// v1.6 计划协议（docs/design/v1.6-plan-protocol.md §2）单测
 //
-// 口径：
+// 口径（任务卡 v16-plan-api）：
 //   1) GET /api/plan：正常读取（相对/绝对）、title 提取、不存在 → exists:false、
 //      越界（..、junction 逃逸）→ 403 PLAN_PATH_FORBIDDEN、非法扩展名 → 403、>2MiB → 413 PLAN_TOO_LARGE；
 //   2) /plan 改写："/plan"、"/plan 做个 X" 改写；"/plan做X"（无空格）与普通消息**不改写**；
@@ -276,7 +276,7 @@ test.after(async () => {
       });
     });
   }
-  if (fixture?.root) await fsp.rm(fixture.root, { recursive: true, force: true }).catch(() => {});
+  if (fixture?.root) await fsp.rm(fixture.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }).catch(() => {});
 });
 
 test("GET /api/plan：正常读取（相对/绝对/三处白名单）+ title + 不存在", { timeout: 60000 }, async () => {

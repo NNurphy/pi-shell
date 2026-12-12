@@ -128,6 +128,6 @@ test("createSessionTitleReader：读文件头取首条 user；缓存按 mtime+si
     assert.equal(await reader.title(file, "abcdefghij"), "第三句标题");
     assert.equal(await reader.title(path.join(dir, "nope.jsonl"), "abcdefghij"), "abcdefgh");
   } finally {
-    await fsp.rm(dir, { recursive: true, force: true });
+    await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
   }
 });

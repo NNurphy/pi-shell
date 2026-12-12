@@ -1,6 +1,6 @@
 // S2b 接线层单测：SSE 尾巴回放（真实桥 + 假 pi RPC CLI，不 spawn 真 pi、不占 7788、不碰真实会话）
 //
-// 覆盖（对应验收项 1/2/3/4）：
+// 覆盖（对应任务卡 DoD 1/2/3/4）：
 //   1) 每个数据帧带 `id: <seq>`；`?since=` 与 `Last-Event-ID` 都能命中（后者在截断用例里验）
 //   2) resume 帧在数据帧之前（含 {from,to,truncated}）；回放 seq 严格递增、无重复
 //   3) message_end 是落盘点：缓冲归零、baseSeq = 该帧 seq，再连不重放已落盘内容
@@ -63,15 +63,31 @@ rl.on("line", (line) => {
       delta("u2");
       return;
     case "get_commands":
-      reply(msg, { commands: [] });
       // 第二波：客户端此时已断开 → 只能靠尾巴缓冲回放
+      // 必须先写事件再回 response：桥按行顺序处理，response 一回来 HTTP 200 就返回；
+      // 反过来的话测试拿到 200 时缓冲可能还没填完（u8 会变成实时帧），造成 flake。
       for (const text of ["u3", "u4", "u5", "u6", "u7", "u8"]) delta(text);
+      reply(msg, { commands: [] });
       return;
     default:
       return reply(msg, {});
   }
 });
 `;
+
+
+/** Windows 上夹具目录可能被刚退出的孙进程短暂占用（EBUSY / EPERM）：重试 + 兜底忽略，不影响断言强度。 */
+async function rmFixture(dir) {
+  for (let i = 0; i < 6; i++) {
+    try {
+      await fsp.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      return;
+    } catch (err) {
+      if (i === 5) return; // 临时目录残留不影响判据
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+}
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -177,7 +193,7 @@ async function startBridge(tag, extraEnv = {}) {
       });
       if (child.exitCode === null) child.kill("SIGKILL");
     }
-    await fsp.rm(fixture.root, { recursive: true, force: true });
+    await rmFixture(fixture.root);
   };
   return { port, child, fixture, stop, stderr: () => stderrText };
 }

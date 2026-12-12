@@ -29,7 +29,7 @@ window.fetch = (input, init = {}) => {
 };
 
 /**
- * 右上角面板请求统一出口 —— 显式携带「当前活动列」的 X-Pi-Shell-Client。
+ * #51：右上角面板请求统一出口 —— 显式携带「当前活动列」的 X-Pi-Shell-Client。
  * 禁止面板代码裸 fetch（全局 fetch 虽然也会标注，但活动列可能在 await 期间切换）；
  * 409 ENGINE_NOT_BOUND 由调用方渲染友好提示 + 重试。
  */
@@ -113,6 +113,7 @@ const els = {
   panelAction: $("panel-action"),
   toast: $("toast"),
   extStatus: $("ext-status"),
+  modelsHint: $("models-hint"),
   modal: $("modal"),
   picker: $("project-picker"),
   pickerList: $("picker-list"),
@@ -306,7 +307,7 @@ if (els.openMenu) {
   });
 }
 
-// ---------- Changes 计数：文件数 + 行数（N +X −Y） ----------
+// ---------- Changes 计数（B8.1）：文件数 + 行数（N +X −Y） ----------
 // 数据源仍是只读的 /api/git/diff：status 给文件数（含未跟踪），stat 汇总行给插入/删除行数。
 // stat 不可用（非 git / 只改了未跟踪文件 / 解析失败）→ 隐藏行数块，退回纯文件数，不编数字。
 
@@ -428,12 +429,42 @@ function toast(text, type = "info") {
 // ---------- 全局 JSON 请求（列表/面板/重启这类「外壳」操作按当前列的引擎走） ----------
 // 列内请求另有一套带列标识的实现（column.js），不要混用。
 
+// #71：控制类请求一律带超时。桥卡死时 fetch 默认没有超时 → 按钮点了永远没反应，
+// 用户只能靠杀页签；现在超时就给一句能直接执行的话（托盘 / 桌面快捷方式）。
+const CONTROL_TIMEOUT_MS = 15000;
+// 会话接管/切换真会慢（桥侧 switch_session 到 60s），这两类走长超时，不算「桥卡死」
+const CONTROL_SLOW_RE = /^\/api\/session\/(open|new|fork|clone)\b/;
+const CONTROL_SLOW_TIMEOUT_MS = 65000;
+const BRIDGE_TIMEOUT_TEXT = "桥无响应，请用托盘或桌面快捷方式重启";
+
+/** 带超时的 fetch：abort 时抛一个带明确文案的错误（code=BRIDGE_TIMEOUT） */
+async function fetchWithTimeout(url, init = {}, ms = CONTROL_TIMEOUT_MS) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try {
+    return await fetch(url, { ...init, signal: ctl.signal });
+  } catch (err) {
+    if (ctl.signal.aborted) {
+      const timeout = new Error(`${BRIDGE_TIMEOUT_TEXT}（${Math.round(ms / 1000)}s 无响应）`);
+      timeout.code = "BRIDGE_TIMEOUT";
+      throw timeout;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function timeoutFor(url) {
+  return CONTROL_SLOW_RE.test(String(url || "")) ? CONTROL_SLOW_TIMEOUT_MS : CONTROL_TIMEOUT_MS;
+}
+
 async function postJson(url, body) {
-  const res = await fetch(url, {
+  const res = await fetchWithTimeout(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  }, timeoutFor(url));
   let data = null;
   try {
     data = await res.json();
@@ -449,7 +480,7 @@ async function postJson(url, body) {
 
 /** B-12：DELETE（会话删除）。错误码/状态照 POST 同一套口径，供 showNotice 显示 code + message */
 async function deleteJson(url) {
-  const res = await fetch(url, { method: "DELETE", cache: "no-store" });
+  const res = await fetchWithTimeout(url, { method: "DELETE", cache: "no-store" }, timeoutFor(url));
   let data = null;
   try {
     data = await res.json();
@@ -476,7 +507,7 @@ const list = createSessionList({
   onOpen: (session) => activeColumn()?.requestOpen(session),
   // B-12：删除（移到 backups/deleted-sessions，可撤销）
   onDelete: (session) => requestDeleteSession(session),
-  // 自定义标题（桥侧 sidecar 持久化；title 为空 = 清空恢复默认首行摘要）
+  // #49：自定义标题（桥侧 sidecar 持久化；title 为空 = 清空恢复默认首行摘要）
   onRename: async (session, title) => {
     try {
       const data = await postJson("/api/sessions/title", { file: session.path, title });
@@ -493,7 +524,7 @@ const list = createSessionList({
       throw err;
     }
   },
-  // 目录缺失的旧分组 → 行内「重定位」（把该组会话迁到改名后的目录）
+  // #62：目录缺失的旧分组 → 行内「重定位」（把该组会话迁到改名后的目录）
   onRelocate: (group) => {
     void requestRelocate({ oldCwd: group?.cwd || "", col: activeColumn() });
   },
@@ -530,7 +561,7 @@ async function requestDeleteSession(session) {
 
 els.reload.addEventListener("click", () => list.load());
 
-// 切回页面 / 窗口重获焦点时静默刷新一次（项目目录改名/删除、外部新增会话都能自己出来）
+// #62：切回页面 / 窗口重获焦点时静默刷新一次（项目目录改名/删除、外部新增会话都能自己出来）
 // 节流：距上次加载 < 5s 不刷；加载中不刷；行内重命名输入中不刷（list.load 自己会再拦一次）。
 const AUTO_REFRESH_MIN_MS = 5000;
 let autoRefreshAt = 0;
@@ -591,6 +622,18 @@ let modelClientId = null; // 下拉里当前装的是哪一列的候选清单（
 
 const sessionViews = new Map(); // clientId → 最近一次 session/view（切列先用缓存回填，不闪上一列）
 const modelsByClient = new Map(); // clientId → 候选模型数组（按列缓存；⟳ 才失效）
+// #65：本列模型表是不是「旧表」（引擎还在启动）。stale 时模型照常可选，顶栏一行轻提示；
+// 引擎就绪后自动刷新一次（不做定时轮询）。
+const modelsStaleByClient = new Map(); // clientId → { stale, warming, engineState }
+const modelsAutoRefreshInflight = new Set(); // clientId → 已为这次 stale 在刷（防连发）
+// #70：空表 + stale/warming = 表还在热（pi 1.9.1 启动初期会短暂返回 []）。
+// 这期间显示「加载中」并自动退避重试（1s→2s→4s…上限 30s），拿到非空即停。
+const modelsWarmingByClient = new Set(); // clientId → 空表且 warming/stale
+const modelRetryByClient = new Map(); // clientId → { timer, delay, startedAt }
+const MODEL_RETRY_START_MS = 1000;
+const MODEL_RETRY_MAX_MS = 30000;
+const MODEL_RETRY_CAP_MS = 8000;
+const MODELS_STALE_TEXT = "引擎启动中…（显示上次模型表）";
 const headerSync = { timers: new Map(), inflight: new Map(), again: new Set(), fetchedAt: new Map() };
 const warnedUnavailable = new Set(); // `${clientId}\n${model}`：同一列同一模型只提示一次
 
@@ -633,7 +676,7 @@ function measureScrollbarGutter() {
 
 /**
  * 移动端「文件」直达按钮：桌面必须带 hidden（顶栏可见入口计数只统计
- * header.bar > button:not([hidden])，桌面保留它会把顶栏入口从 8 个顶到 9 个）。
+ * header.bar > button:not([hidden])，桌面保留它会把 E8 的 8 个入口顶到 9）。
  */
 function syncMobileFiles() {
   if (!els.mbFiles) return;
@@ -647,7 +690,7 @@ window.addEventListener("resize", () => {
   measureScrollbarGutter();
   syncMobileFiles();
   paintMobileHead();
-  // 行高随断点变（--row-session-h 在 ≤768px 更大）→ 重算行表，否则触控按钮会溢出卡片
+  // #57：行高随断点变（--row-session-h 在 ≤768px 更大）→ 重算行表，否则触控按钮会溢出卡片
   list.relayout?.();
 });
 
@@ -740,13 +783,16 @@ function renderModelOptions(clientId) {
     return;
   }
   if (models.length === 0) {
-    // 空态：保留 dataset.current，不把占位项当成当前模型
+    // 空态：保留 dataset.current，不把占位项当成当前模型。
+    // #70：空表但 warming（刚起/表还在热）→ 说「加载中」，不说「未检测到已配置的模型」（后者是终态）。
+    const warming = modelsWarmingByClient.has(clientId);
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = MODEL_EMPTY_TEXT;
+    opt.textContent = warming ? MODEL_LOADING_TEXT : MODEL_EMPTY_TEXT;
     opt.disabled = true;
     els.model.appendChild(opt);
-    els.model.dataset.empty = "1";
+    if (warming) els.model.dataset.loading = "1";
+    else els.model.dataset.empty = "1";
     modelCount = 0;
     return;
   }
@@ -892,6 +938,20 @@ async function runHeaderSync(col) {
   }
 }
 
+/** #65：顶栏一行轻提示——本列模型表是「引擎启动中」时拿到的旧表（模型仍可选，不挡操作） */
+function paintModelsHint(col = activeColumn()) {
+  if (!els.modelsHint) return;
+  const info = col ? modelsStaleByClient.get(col.clientId) : null;
+  const list = col ? modelsByClient.get(col.clientId) : null;
+  // #70：空表时不说「显示上次模型表」（没有表可显示）；那种情况由下拉里的「加载中」表达
+  const stale = info?.stale === true && Array.isArray(list) && list.length > 0;
+  els.modelsHint.textContent = stale ? MODELS_STALE_TEXT : "";
+  els.modelsHint.title = stale
+    ? `引擎还在启动（state=${info?.engineState ?? "starting"}）：当前显示的是上次成功的模型表，启动完成后会自动刷新`
+    : "";
+  els.modelsHint.hidden = !stale;
+}
+
 /** 模型候选按 client 取 + 缓存（切列不会串清单） */
 async function loadModels(col = activeColumn(), { refresh = false } = {}) {
   if (!col) return;
@@ -900,17 +960,87 @@ async function loadModels(col = activeColumn(), { refresh = false } = {}) {
     if (col === activeColumn()) {
       if (modelClientId !== clientId) renderModelOptions(clientId);
       else if (pendingModel) applyModelToSelect(pendingModel);
+      paintModelsHint(col);
     }
     return;
   }
   try {
     const data = await (await fetch(`/api/models?client=${encodeURIComponent(clientId)}`, { cache: "no-store" })).json();
     if (col.clientId !== clientId) return;
-    modelsByClient.set(clientId, Array.isArray(data?.models) ? data.models : []);
-    if (col === activeColumn()) renderModelOptions(clientId);
+    const list = Array.isArray(data?.models) ? data.models : [];
+    // #65：引擎没就绪时桥也是 200（stale:true + 上次清单），这里只记状态、照常渲染
+    // #70：空表 + stale/warming = 表还在热（不是「就绪的 0 个模型」）→ 显示加载中 + 自动重试
+    const stale = data?.stale === true;
+    const warming = data?.warming === true;
+    modelsByClient.set(clientId, list);
+    modelsStaleByClient.set(clientId, { stale, warming, engineState: data?.engineState ?? null });
+    const waiting = list.length === 0 && (stale || warming);
+    if (waiting) {
+      modelsWarmingByClient.add(clientId);
+      scheduleModelsRetry(col);
+    } else {
+      modelsWarmingByClient.delete(clientId);
+      clearModelsRetry(clientId);
+    }
+    if (col === activeColumn()) {
+      renderModelOptions(clientId);
+      paintModelsHint(col);
+    }
   } catch (err) {
     console.warn("loadModels failed", err);
+    if (modelsWarmingByClient.has(clientId)) scheduleModelsRetry(col);
   }
+}
+
+/** 停掉本列的模型表自动重试（拿到非空 / 离开本列 / 手动 ⟳ 时都要清计时器） */
+function clearModelsRetry(clientId) {
+  const state = modelRetryByClient.get(clientId);
+  if (!state) return;
+  clearTimeout(state.timer);
+  modelRetryByClient.delete(clientId);
+}
+
+/** #70：空表退避重试（1s/2s/4s/8s…，30s 封顶；拿到非空即停，不轮询） */
+function scheduleModelsRetry(col) {
+  const clientId = col?.clientId;
+  if (!clientId) return;
+  let state = modelRetryByClient.get(clientId);
+  if (!state) {
+    state = { timer: null, delay: MODEL_RETRY_START_MS, startedAt: Date.now() };
+    modelRetryByClient.set(clientId, state);
+  }
+  if (state.timer) return;
+  if (Date.now() - state.startedAt > MODEL_RETRY_MAX_MS) {
+    // 超过上限：不再重试，把状态落成终态（显示「未检测到已配置的模型」而不是永远「加载中」）
+    modelsWarmingByClient.delete(clientId);
+    if (col === activeColumn() && modelClientId === clientId) renderModelOptions(clientId);
+    return;
+  }
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    if (col.clientId !== clientId) {
+      modelRetryByClient.delete(clientId); // 换号/释放：旧计时器作废
+      return;
+    }
+    state.delay = Math.min(state.delay * 2, MODEL_RETRY_CAP_MS);
+    void loadModels(col, { refresh: true });
+  }, state.delay);
+}
+
+/**
+ * #65/#70：引擎就绪后自动刷新一次模型表（不用定时轮询）。
+ * columnUpdated / 健康轮询都会走到这里；条件 = 本列曾 stale，或本列空表仍在 warming。
+ */
+function maybeRefreshStaleModels(col) {
+  if (!col || !(col === activeColumn())) return;
+  const info = modelsStaleByClient.get(col.clientId);
+  const warming = modelsWarmingByClient.has(col.clientId);
+  if (!info?.stale && !warming) return;
+  if (modelsAutoRefreshInflight.has(col.clientId)) return;
+  const state = col.state;
+  if (state === "starting" || state === "not_started" || state === "crashed" || state === "failed" || state === "stopping") return;
+  modelsAutoRefreshInflight.add(col.clientId);
+  loadModels(col, { refresh: true }).finally(() => modelsAutoRefreshInflight.delete(col.clientId));
 }
 
 async function loadThinkingLevels() {
@@ -934,17 +1064,34 @@ async function loadThinkingLevels() {
   }
 }
 
-// 「⟳」重新检测已配置的模型：清桥侧缓存 + 重读 auth.json（不重启 pi）
+// 「⟳」重新检测已配置的模型：清桥侧缓存 + 重读凭据（不重启 pi 本身）。
+// #66：引擎表过期时——本列空闲 → 桥自动重启本列引擎一次并回新表；本列忙 → 提示跑完再点。
 els.reloadModels.addEventListener("click", async () => {
   if (els.reloadModels.disabled) return;
   els.reloadModels.disabled = true;
   try {
+    const col = activeColumn();
     const data = await postJson("/api/models/reload", {});
     modelsByClient.clear(); // 凭据变了：所有列的候选清单都失效
-    await loadModels(activeColumn(), { refresh: true });
-    toast(`已刷新（${data?.models ?? modelCount} 个可用）`);
-    if (data?.needsEngineRestart) {
+    modelsStaleByClient.clear();
+    modelsAutoRefreshInflight.clear();
+    // #70：手动 ⟳ 重新开始一轮等待（清掉旧计时器，别让两套重试叠在一起）
+    modelsWarmingByClient.clear();
+    for (const id of [...modelRetryByClient.keys()]) clearModelsRetry(id);
+    await loadModels(col, { refresh: true });
+    if (data?.busy) {
+      toast("本列正在跑，跑完再点 ⟳", "warning");
+      showNotice("本列正在跑，跑完再点 ⟳");
+    } else if (data?.restarted) {
+      toast("模型表已更新（本列引擎已自动重启）");
+      showNotice("模型表已更新（本列引擎已自动重启）");
+    } else if (data?.stale) {
+      // 引擎还在起：照常显示上次表，等它就绪后自动刷新一次
+      toast(MODELS_STALE_TEXT);
+    } else if (data?.needsEngineRestart) {
       showNotice("模型表已变，点头部「重启」生效");
+    } else {
+      toast(`已刷新（${data?.models ?? modelCount} 个可用）`);
     }
   } catch (err) {
     showNotice(`刷新模型失败：${err.message}`, true);
@@ -1137,7 +1284,7 @@ async function submitExt(id, payload, col = activeColumn()) {
   }
 }
 
-// ---------- 新会话 · 双轨目录选择（最近项目 ↔ 内置目录浏览器） ----------
+// ---------- A1/#50：新会话 · 双轨目录选择（最近项目 ↔ 内置目录浏览器） ----------
 // 列表来源：/api/sessions 各分组 cwd（去重，最近使用优先）+ localStorage 最近 5 个。
 // 轨道 A：本机 Windows 原生文件夹窗口（仅 nativePickerAvailable 时显示）；
 // 轨道 B：/api/fs/dirs 内置浏览器（手机/远程可用，单击子目录直接进入）。
@@ -1196,7 +1343,7 @@ function rememberDir(dir) {
 
 /**
  * 候选目录：会话分组里的 cwd（按最近会话时间倒序）+ 最近用过的目录（去重）。
- * `exclude` 里的目录（重定位时的原失效目录）与 `cwdMissing` 分组一律剔除 ——
+ * #62：`exclude` 里的目录（重定位时的原失效目录）与 `cwdMissing` 分组一律剔除 ——
  * 迁到一个同样不存在的目录没有意义。
  */
 function projectDirCandidates({ exclude = [] } = {}) {
@@ -1241,7 +1388,7 @@ function pickerFocusFooter() {
   const main = pkEl("pkConfirm");
   const browse = state.view === "browse";
   if (main) {
-    // 重定位 = 把会话迁到选定目录，确认文案与「新建会话」区分开
+    // #62：重定位 = 把会话迁到选定目录，确认文案与「新建会话」区分开
     main.textContent = state.mode === "relocate" ? "迁移到此目录" : browse ? "在此目录新建" : "新建会话";
     main.disabled = browse ? !state.browsePath : !state.selectedCwd;
   }
@@ -1487,7 +1634,7 @@ function parentDir(dir) {
 
 /**
  * 重定位模式：自动向上找「最近的现存祖先目录」，直接把内置浏览器打开到那里
- * （例：C:\projects\demo-v1 → 打开 C:\projects，改名后的目录就在列表里）。
+ * （例：C:\Code\app-v3.0.3 → 打开 C:\Code，改名后的目录就在列表里）。
  * 逐级调 /api/fs/dirs?path=...，第一个能打开的目录即为落点；系统文件夹窗口按钮照旧可用。
  */
 async function pickerLocateAncestor(state, fromDir) {
@@ -1509,7 +1656,7 @@ async function pickerLocateAncestor(state, fromDir) {
  * 打开弹层；resolve(true) = 已在选定目录建好新会话（或完成重定位），resolve(false) = 取消。
  * @param {object} col 该列
  * @param {{mode?:string, oldCwd?:string|null, sessionPath?:string|null}} [opts]
- *        mode="relocate"：标题/提示/确认文案换成重定位口径，候选剔除失效目录，
+ *        mode="relocate"（#62）：标题/提示/确认文案换成重定位口径，候选剔除失效目录，
  *        默认打开到原目录最近现存祖先（原「新会话」行为一字不改）
  */
 function pickProjectDir(col, opts = {}) {
@@ -1646,7 +1793,7 @@ async function submitPicker(overrideCwd) {
 }
 
 /**
- * 重定位确认：POST /api/sessions/relocate → 记最近目录 / 关弹窗 / 刷新列表并展开新分组 /
+ * #62 重定位确认：POST /api/sessions/relocate → 记最近目录 / 关弹窗 / 刷新列表并展开新分组 /
  * 正在看被迁文件的列立刻重开（实时接管）/ toast 汇报。
  */
 async function relocateInto(cwd) {
@@ -1803,8 +1950,14 @@ async function restartBridge() {
 
   try {
     await postJson("/api/restart");
-  } catch {
-    // 桥可能在响应写完前就 exit(75)：这不算失败，下面的 health 輪询才是判据
+  } catch (err) {
+    // 桥可能在响应写完前就 exit(75)：这不算失败，下面的 health 輪询才是判据。
+    // #71：但「桥卡死」（15s 无响应）是另一回事 —— 明确让人去托盘/快捷方式，不让人白等 32s。
+    if (err?.code === "BRIDGE_TIMEOUT") {
+      setRestartText("桥无响应，请用托盘或桌面快捷方式重启", `${err.message}。桥进程可能已经卡死（睡眠恢复/死锁），无法自己完成重启。`, "error");
+      els.restartClose.hidden = false;
+      return;
+    }
   }
 
   const deadline = Date.now() + 32000;
@@ -1841,9 +1994,9 @@ els.restartClose.addEventListener("click", () => {
   els.restartOverlay.hidden = true;
 });
 
-// ---------- 斜杠命令（v1.3.0）：数据层在这里，面板 DOM/交互在每列内（column.js） ----------
+// ---------- 斜杠命令（v1.6）：数据层在这里，面板 DOM/交互在每列内（column.js） ----------
 // 为什么拆开：命令数据是全局的（/api/commands），面板必须作用于「触发它的那一列」的输入框。
-// 旧实现（居中模态 #palette）已删除：选中即发送、× 与 ⋯ 菜单项从未绑定事件。
+// 旧实现（居中模态 #palette）已删除：选中即发送、× 与 ⋯ 菜单项从未绑定事件（需求稿 1.1 #1/#2/#3）。
 
 let commandCache = [];
 let commandInflight = null;
@@ -2022,7 +2175,13 @@ function renderMcpList(col, state) {
   if (sub) {
     const ruleHit = state?.rules?.length ? ` · cwd 规则 ${state.rules.length} 条` : "";
     const def = state?.default?.length ? `默认 ${state.default.join("+")}` : "默认不带";
-    sub.textContent = `列 ${columns.indexOf(col) + 1} · ${def}${ruleHit} · 已启用 ${current.size} 项`;
+    // #63：本项目是否已经记住名单（记住空名单 = 「全关」，与「未记住」区分展示）
+    const project = state?.project;
+    const remembered = project?.remembered === true;
+    const memory = remembered
+      ? `本项目已记住：${Array.isArray(project.servers) && project.servers.length ? project.servers.join(" + ") : "全关"}`
+      : "本项目未记住（跟随默认/规则）";
+    sub.textContent = `列 ${columns.indexOf(col) + 1} · ${def}${ruleHit} · 已启用 ${current.size} 项 · ${memory}`;
   }
 }
 
@@ -2066,11 +2225,11 @@ async function toggleMcpServer(col, name, on) {
   for (const input of list?.querySelectorAll(".mcp-switch") ?? []) input.disabled = true;
   setMcpStatus("正在重启本列引擎…");
   try {
-    const res = await fetch("/api/engine/restart", {
+    const res = await fetchWithTimeout("/api/engine/restart", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Pi-Shell-Client": col.clientId },
-      body: JSON.stringify({ client: col.clientId, mcp: desired }),
-    });
+      body: JSON.stringify({ client: col.clientId, mcp: desired, persist: true }),
+    }, CONTROL_TIMEOUT_MS);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error?.message || data?.error || `HTTP ${res.status}`);
     col.mcp = Array.isArray(data?.mcp) ? [...data.mcp] : desired;
@@ -2139,7 +2298,7 @@ els.panelClose.addEventListener("click", () => {
   if (typeof openPanelKind !== "undefined") openPanelKind = null;
 });
 
-// ---------- 面板上下文跟随（防串台） ----------
+// ---------- #51 面板上下文跟随（防串台） ----------
 // 面板打开时记下「哪一列 + 哪个会话 + 哪个 cwd」，活动列/会话/cwd 一变就自动重取。
 let openPanelKind = null; // tree | files | diff | changes
 let panelSigAtOpen = "";
@@ -3118,7 +3277,7 @@ function renderTreeView(tree, leafId) {
   }
 }
 
-// ---------- 树面板三档（默认「仅我的消息」；「全部原始节点」保留既有主干/折叠/分页） ----------
+// ---------- #52 树面板三档（默认「仅我的消息」；「全部原始节点」保留既有主干/折叠/分页） ----------
 
 let treePanelCache = null; // { data, mode }
 const TREE_MODES = [
@@ -3414,7 +3573,7 @@ function renderFilteredTree(tree, leafId, mode) {
 
 async function openTree() {
   openPanel("会话树", { actionLabel: "克隆当前会话", onAction: cloneSession });
-  // 树面板内容区改为「档位条常驻 + 树列表内部滚动」的 flex 列（其余面板移除该类）
+  // #54：树面板内容区改为「档位条常驻 + 树列表内部滚动」的 flex 列（其余面板移除该类）
   els.panelBody.classList.add("is-tree");
   markPanelOpen("tree");
   try {
@@ -3473,7 +3632,7 @@ async function refreshAfterBranch(sessionFile) {
 // 本次只修「点左侧会话列表切会话」的确认，这里行为保持不变（仅注释说明）。
 els.openTree.addEventListener("click", () => openTree());
 
-// ---------- 文件面板（T-17 / 列表与单槽预览各自独立滚动）----------
+// ---------- 文件面板（T-17 / #53：列表与单槽预览各自独立滚动）----------
 
 let fileCwd = "";
 let filePanelState = null; // { wrap, listBox, previewBox, activePath }
@@ -3602,7 +3761,7 @@ function fmtBytes(n) {
   return n < 1024 ? `${n}B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)}KB` : `${(n / 1024 / 1024).toFixed(1)}MB`;
 }
 
-/** 409 ENGINE_NOT_BOUND = 当前列还没绑定活动引擎（不是崩溃，也不是别的列的数据） */
+/** #51：409 ENGINE_NOT_BOUND = 当前列还没绑定活动引擎（不是崩溃，也不是别的列的数据） */
 function panelErrorText(err, prefix) {
   if (err?.status === 409 && (err?.code === "ENGINE_NOT_BOUND" || /ENGINE_NOT_BOUND/.test(String(err?.code || "")))) {
     return "当前列正在连接或未绑定会话";
@@ -3724,7 +3883,7 @@ async function previewFile(filePath) {
 }
 
 /**
- * v1.3.0 计划卡片「查看源文件」：复用既有文件面板，定位到该计划文件。
+ * v1.6 计划卡片「查看源文件」（口径 4）：复用既有文件面板，定位到该计划文件。
  * rel 是相对引擎 cwd 的路径（/api/file 的沙箱口径）；打开失败返回 false，由卡片降级为「复制路径 + toast」。
  */
 async function openPlanSource(rel, abs) {
@@ -4155,7 +4314,7 @@ els.openDiff.addEventListener("click", () => openDiff());
 // 列内状态（会话流/Composer/滚动/SSE）在 column.js；这里只管：建/关列、活动列、窄屏降级、
 // 顶栏与列头跟随活动列、键盘归属。
 
-// 上限 2 列（三列已取消）。所有列数入口（顶栏 / setColumnCount / addColumn / 恢复）
+// #56：上限 2 列（三列已取消）。所有列数入口（顶栏 / setColumnCount / addColumn / 恢复）
 // 都经 1..MAX_COLUMNS 钳制，遗留的「3」会被静默钳回 2 并给出明确上限提示。
 const MAX_COLUMNS = 2;
 const NARROW_MAX = 900; // ≤900px：只显示当前列 + 列切换器（后台列继续收事件）
@@ -4216,21 +4375,21 @@ const shell = {
   syncHeaderFromSession: (col, opts) => syncHeaderFromSession(col, opts),
   // A1：新会话前先选项目目录（弹层归外壳，POST 归列 → 只影响本列引擎）
   pickCwd: (col) => pickProjectDir(col),
-  // 目录缺失时的重定位入口（列内「重定位目录…」/ 侧栏徽标共用同一套弹层）
+  // #62：目录缺失时的重定位入口（列内「重定位目录…」/ 侧栏徽标共用同一套弹层）
   relocateCwd: (req) => requestRelocate(req),
-  // v1.3.0 斜杠命令：命令数据一处取（每列面板共用），见 loadCommands()
+  // v1.6 斜杠命令：命令数据一处取（每列面板共用），见 loadCommands()
   loadCommands,
   commandsCached: () => commandCache,
   // P0：前端兜底恢复模型被引擎拒绝（404/400）→ 顶栏标「该模型不可用」+ 提示（不静默退回默认）
   modelUnavailable: (col, model, err) => reportModelUnavailable(col, model, err),
-  // v1.3.0 计划卡片「查看源文件」：复用文件面板（返回 false = 卡片降级为复制路径）
+  // v1.6 计划卡片「查看源文件」：复用文件面板（返回 false = 卡片降级为复制路径）
   openPlanSource: (rel, abs) => openPlanSource(rel, abs),
 };
 
 function setActive(col) {
   if (!col || col.key === activeKey) return;
   activeKey = col.key;
-  // v1.3.0：切换列 → 其他列的命令面板关闭（面板只作用于触发它的那一列）
+  // v1.6：切换列 → 其他列的命令面板关闭（面板只作用于触发它的那一列）
   for (const other of columns) if (other !== col) other.closeCommandPanel({ focus: false });
   maybeApplyLayout(); // 活动列变了：窄屏下可见列要跟着换
   syncHeaderFromSession(col, { delay: 0 });
@@ -4258,6 +4417,9 @@ function columnUpdated(c) {
   els.state.title = STATE_LABELS[active.state] ?? active.state;
   // 顶栏按需状态（设计 §3.5）：idle 只留 6px 绿点，其余态浮语义胶囊；CSS 靠这个 data 属性切换
   document.body.dataset.engine = active.state;
+  // #65：模型表若是「引擎启动中」拿到的旧表 → 一行轻提示；引擎就绪后自动刷新一次（不轮询）
+  paintModelsHint(active);
+  maybeRefreshStaleModels(active);
   const hardBlocked = ["not_started", "starting", "failed", "stopping"].includes(active.state);
   els.newSession.disabled = hardBlocked;
   els.newSession.setAttribute("aria-disabled", hardBlocked || active.state !== "idle" ? "true" : "false");
@@ -4269,6 +4431,7 @@ function columnUpdated(c) {
   applyThinkingToSelect(active.thinkingLevel);
   const ext = active.extStatus || "";
   els.extStatus.textContent = ext;
+  els.extStatus.title = ext;
   els.extStatus.hidden = !ext;
 
   active.paintHead(columnIndex(active));
@@ -4539,7 +4702,7 @@ window.__piShellNewSession = () => activeColumn()?.newSession();
 
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
-    // 选目录弹层开着时，Esc 分层退出（编辑态 → 最近项目 → 关弹层），不中止回答
+    // A1/#50：选目录弹层开着时，Esc 分层退出（编辑态 → 最近项目 → 关弹层），不中止回答
     if (pickerState) {
       ev.preventDefault();
       handlePickerEscape();
@@ -4564,14 +4727,14 @@ document.addEventListener("keydown", (ev) => {
       els.toggleSidebar?.focus();
       return;
     }
-    // v1.3.0：斜杠命令面板开着时，Esc 只关面板（焦点回输入框，不中止回答）
+    // v1.6：斜杠命令面板开着时，Esc 只关面板（焦点回输入框，不中止回答）
     const colWithPanel = columns.find((c) => c.commandPanelOpen());
     if (colWithPanel) {
       ev.preventDefault();
       colWithPanel.closeCommandPanel();
       return;
     }
-    // 右侧面板 Esc 分层关闭（文件预览 → 面板本身），不误触中止
+    // #53/#51：右侧面板 Esc 分层关闭（文件预览 → 面板本身），不误触中止
     if (!els.panel.hidden) {
       ev.preventDefault();
       if (filePreviewVisible()) closeFilePreview();
@@ -4589,7 +4752,7 @@ document.addEventListener("keydown", (ev) => {
   }
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
     ev.preventDefault();
-    activeColumn()?.toggleCommandPanel(); // v1.3.0：行内面板（等价入口，已开则关）
+    activeColumn()?.toggleCommandPanel(); // v1.6：行内面板（等价入口，已开则关）
     return;
   }
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "u") {
@@ -4598,7 +4761,7 @@ document.addEventListener("keydown", (ev) => {
   }
 });
 
-// ---------- v1.3.0：点面板外关闭斜杠命令面板 ----------
+// ---------- v1.6：点面板外关闭斜杠命令面板 ----------
 // 面板与 composer 卡片是同一组控件（点输入框/发送按钮不算面板外）；其他任何地方都算。
 document.addEventListener("mousedown", (ev) => {
   for (const col of columns) {
@@ -4783,9 +4946,9 @@ window.__piShell = {
     return { sessionId: data?.sessionId ?? null, entries: data?.entries?.length ?? 0 };
   },
   collapseState: getCollapseState,
-  // v1.3.0：旧的居中模态入口名保留（外部脚本/扩展可能还在调），行为 = 活动列的行内面板 toggle
+  // v1.6：旧的居中模态入口名保留（验收脚本/扩展可能还在调），行为 = 活动列的行内面板 toggle
   togglePalette: () => activeColumn()?.toggleCommandPanel(),
-  // B1/T6：调试入口强制重同步顶栏（与用户切列/开会话走的同一个入口）
+  // B1/T6：验收脚本强制重同步顶栏（与用户切列/开会话走的同一个入口）
   syncHeader: (opts) => syncHeaderFromSession(activeColumn(), { delay: 0, force: true, ...(opts || {}) }),
   get sessionView() {
     const col = activeColumn();
@@ -4795,11 +4958,19 @@ window.__piShell = {
     return modelClientId;
   },
   ext: (frame) => activeColumn()?.handleExtRequest(frame),
-  // 调试入口：把一帧 SSE 事件注入当前列（PIX-3 合成嵌套/失败工具行，避免依赖模型行为）
+  // 验收脚本：把一帧 SSE 事件注入当前列（PIX-3 合成嵌套/失败工具行，避免依赖模型行为）
   applyFrame: (frame) => activeColumn()?.applyFrame?.(frame),
   reconnect: () => activeColumn()?.manualRetry(),
+  /** #71 验收/排障：本列看门狗只读状态（默认阈值 45s、静默多久、点火次数、顶栏文案） */
+  get watchdog() {
+    return activeColumn()?.watchdogDebugState?.() ?? null;
+  },
+  /** #71 验收/排障：把看门狗阈值改小（证据脚本不必真等 45s；默认值由单测锁定） */
+  setWatchdogIdleMs: (ms) => activeColumn()?.setWatchdogIdleMs?.(ms) ?? null,
+  /** #71 验收/排障：走「重试」同一个入口（先探桥、再恢复本列引擎） */
+  recoverColumn: (opts) => activeColumn()?.recover?.(opts) ?? null,
   /**
-   * 调试/排障：断开本列 SSE。autoRetry=false 时不排退避（用于让桥真的回收空闲引擎，
+   * P0 验收/排障：断开本列 SSE。autoRetry=false 时不排退避（用于让桥真的回收空闲引擎，
    * 然后由 reconnect() 走真实重连路径）。与 forceDisconnect 同一个用户语义，只多了「不自动重连」。
    */
   dropConnection: ({ autoRetry = true } = {}) => {
@@ -4809,7 +4980,7 @@ window.__piShell = {
     if (autoRetry) col.scheduleReconnect();
     return true;
   },
-  /** 调试/排障：本列的重连恢复状态（会话身份 / 记住的模型与思考级别 / notice） */
+  /** P0 验收/排障：本列的重连恢复状态（会话身份 / 记住的模型与思考级别 / notice） */
   get reconnectState() {
     return activeColumn()?.restoreDebug?.() ?? null;
   },
@@ -4882,7 +5053,7 @@ window.__piShell = {
   get searchHits() {
     return Number(els.search.dataset.hits ?? -1);
   },
-  // N1-b：调试入口打开资源面板（与 ⋯ → 资源 同一入口）
+  // N1-b：验收脚本打开资源面板（与 ⋯ → 资源 同一入口）
   openResources: () => resourcesPanel.open(),
   closeResources: () => resourcesPanel.close(),
 };

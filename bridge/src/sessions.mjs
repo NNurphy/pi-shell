@@ -2,7 +2,7 @@
 // 职责（03 §7）：扫 PI_SHELL_SESSIONS_DIR/*/ ，取 header + 首条 user（≤64 条/64KB）+ 末条 message（≤120 字），
 // 以 {mtimeMs,size} 为缓存键。**不写任何文件**，也不整份读入内存（小文件一次读完，大文件只读头/尾）。
 //
-// 容错口径（2026-11-05 定值）：
+// 容错口径（Murphy 2026-11-05 定值）：
 // - 无 user 消息 → title 回退为 sessionId 前 8 位
 // - status 只由桥传入的当前 sessionId 判定 attached，其余 unknown
 // - 文件/目录读失败 → 该项 status=unknown，并把原因放进 warnings[]，不整体 500
@@ -212,7 +212,7 @@ export class SessionIndex {
     // 缓存清理：只保留本次扫描到的文件
     for (const key of this.cache.keys()) if (!seen.has(key)) this.cache.delete(key);
 
-    // cwd 磁盘存在性（项目目录改名/移动后，旧分组必须能被识别为失效）
+    // #62：cwd 磁盘存在性（项目目录改名/移动后，旧分组必须能被识别为失效）
     const marked = await this._markCwdMissing(groups);
 
     const filtered = q
@@ -227,7 +227,7 @@ export class SessionIndex {
   }
 
   /**
-   * 给每个分组/会话标 `cwdMissing`（目录不存在或不是目录 → true）。
+   * #62：给每个分组/会话标 `cwdMissing`（目录不存在或不是目录 → true）。
    * 只对**绝对路径** cwd 判（相对/空值无法判定，一律 false）；单次 list() 内按平台规范化键缓存，
    * 同一 cwd 只 stat 一次（并行）。分组与会话都标：`AGENT 会话` 跨目录板块、扁平目录也要准确。
    */
@@ -332,7 +332,7 @@ export class SessionIndex {
     return { groups };
   }
 
-  /** 读取失败不抛出，降级为 status=unknown 的条目 + warning（项目定值：不整体 500） */
+  /** 读取失败不抛出，降级为 status=unknown 的条目 + warning（Murphy 定值：不整体 500） */
   async _summarizeSafe(filePath, { dirName, currentSessionId, relPath = "" }) {
     try {
       const summary = await this._summarize(filePath, { dirName, currentSessionId });
@@ -368,7 +368,7 @@ export class SessionIndex {
    * 分类是**每次列表都重算**的（工具窗口集合会变），但桥侧 sidecar 一旦记录就以记录为准。
    */
   /**
-   * 给会话摘要补自定义标题。
+   * 给会话摘要补自定义标题（#49）。
    * - `defaultTitle`：自动摘要（首条 user / sessionId 前 8 位）——原 `title` 字节不变
    * - `customTitle`：用户自定义（未命名 → null）
    * - `title`：`customTitle || defaultTitle`（无自定义时与原值 100% 一致，零破坏既有断言/前端）
@@ -446,7 +446,7 @@ export class SessionIndex {
           if (title) break;
         }
       }
-      if (!title) title = String(sessionId).slice(0, 8); // 项目定值：无 user 消息 → sessionId 前 8 位
+      if (!title) title = String(sessionId).slice(0, 8); // Murphy 定值：无 user 消息 → sessionId 前 8 位
 
       // 末条 message
       let last = null;
@@ -501,7 +501,7 @@ function groupOrigin(sessions) {
 
 function matches(s, q) {
   const needle = q.toLowerCase();
-  // 自定义标题与默认摘要都参与搜索（改名后搜旧关键词仍应命中）；顺带匹配项目/文件名。
+  // #49：自定义标题与默认摘要都参与搜索（改名后搜旧关键词仍应命中）；顺带匹配项目/文件名。
   return [s.title, s.customTitle, s.defaultTitle, s.lastSnippet, s.cwd, s.path]
     .some((value) => String(value || "").toLowerCase().includes(needle));
 }

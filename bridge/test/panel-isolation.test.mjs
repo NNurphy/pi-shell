@@ -1,4 +1,4 @@
-// 多列面板彻底隔离单测（根治「一列点开树/文件却看到另一个项目内容」）
+// #51 多列面板彻底隔离单测（根治「pi-shell 会话点开树/文件却看到 b-quant 内容」）
 //
 // 场景：两列各自绑定不同项目的引擎（proj-a / proj-b），前端每列带自己的 X-Pi-Shell-Client。
 // 判据：每个面板只读端点都必须**只**返回该列项目的真相；显式 client 未绑定时必须明确报错
@@ -46,7 +46,7 @@ async function claim(client) {
 test.before(async () => {
   fixture = createFixture("pi-shell-panel");
   projA = makeProject(fixture, "proj-pi-shell", { git: true });
-  projB = makeProject(fixture, "proj-backend");
+  projB = makeProject(fixture, "proj-b-quant");
   fs.writeFileSync(path.join(projA, "a-only.txt"), "A 项目专属内容\n", "utf8");
   fs.writeFileSync(path.join(projB, "b-only.txt"), "B 项目专属内容\n", "utf8");
   fs.writeFileSync(path.join(projA, "plan.md"), "# 计划 A\n\n只在 A 项目里\n", "utf8");
@@ -88,7 +88,7 @@ test("GET /api/files：每列只列自己项目的文件，且带 cwd/projectNam
   const b = await api("/api/files", { client: "col-b" });
   assert.equal(b.status, 200, `col-b files：${b.text.slice(0, 300)}`);
   assert.equal(resolved(b.json?.cwd), resolved(projB));
-  assert.equal(b.json?.projectName, "proj-backend");
+  assert.equal(b.json?.projectName, "proj-b-quant");
   const bNames = (b.json?.entries ?? []).map((e) => e.name);
   assert.ok(bNames.includes("b-only.txt"), `col-b 应看到 b-only.txt：${bNames}`);
   assert.equal(bNames.includes("a-only.txt"), false, `col-b 不得看到 A 项目文件：${bNames}`);
@@ -151,7 +151,7 @@ test("GET /api/turn-changes：按本列 cwd 返回", async () => {
   const b = await api("/api/turn-changes", { client: "col-b" });
   assert.equal(b.status, 200, `col-b turn-changes：${b.text.slice(0, 300)}`);
   assert.equal(resolved(b.json?.cwd), resolved(projB));
-  assert.equal(b.json?.projectName, "proj-backend");
+  assert.equal(b.json?.projectName, "proj-b-quant");
 });
 
 test("GET /api/session/tree 与 GET /api/stats：每列拿到自己的树与统计（附 cwd/projectName）", async () => {
@@ -164,7 +164,7 @@ test("GET /api/session/tree 与 GET /api/stats：每列拿到自己的树与统�
   const treeB = await api("/api/session/tree", { client: "col-b" });
   assert.equal(treeB.status, 200, `col-b tree：${treeB.text.slice(0, 300)}`);
   assert.equal(resolved(treeB.json?.cwd), resolved(projB));
-  assert.equal(treeB.json?.projectName, "proj-backend");
+  assert.equal(treeB.json?.projectName, "proj-b-quant");
 
   const statsA = await api("/api/stats", { client: "col-a" });
   assert.equal(statsA.status, 200, `col-a stats：${statsA.text.slice(0, 300)}`);

@@ -195,7 +195,7 @@ export function createResourcesPanel({ getColumns, getActive, confirm, toast, re
       const res = await fetch("/api/engine/restart", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ client, mcp: [] }),
+        body: JSON.stringify({ client, mcp: [], persist: false }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
@@ -205,7 +205,8 @@ export function createResourcesPanel({ getColumns, getActive, confirm, toast, re
         col.manualRetry?.(); // 引擎换了子进程：重新接事件流
       }
       setStatus("");
-      toast("已关闭该引擎的 MCP（会话不变）", "info");
+      // 决策 A（#63）：关 MCP 只为省内存，不写项目记忆 —— 下次该 cwd 新开会话仍按记忆/规则/默认带回来
+      toast("已关闭该引擎的 MCP（会话不变）（本项目记忆不变）", "info");
     } catch (err) {
       setStatus(`关闭 MCP 失败：${err.message}`, "error");
       toast("关闭 MCP 失败", "error");

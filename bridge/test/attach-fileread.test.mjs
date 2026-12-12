@@ -1,7 +1,7 @@
-// 接管/重连的初始 entries 走文件直读（与会话体积解耦）
+// PLAN §2 #45：接管/重连的初始 entries 走文件直读（与会话体积解耦）
 //
 // 为什么要这组用例：`get_entries` 的 RPC 响应是「一行装下全部 entries」，被 JSONL 单行上限约束
-// （framing.mjs；PI_SHELL_MAX_LINE_BYTES 可调小）。大会话（单个历史会话 8.7MiB、87% 是 base64 图片）
+// （framing.mjs；PI_SHELL_MAX_LINE_BYTES 可调小）。大会话（boss-assist 8.7MiB、87% 是 base64 图片）
 // 超限就整行丢弃 → 30s 超时 → 接管失败，而「只读浏览」因为直读文件始终能看。
 //
 // 证明手法（比「跑一遍能过」强）：假 pi 的 `get_entries` **一律回 success:false**，并把收到的命令
@@ -11,7 +11,7 @@
 // 矩阵：
 //   1) open（view + 后台接管）→ entries 来自文件（条数/leafId 正确），日志 entriesVia=file，命令日志无 get_entries
 //   2) 二次 open = 复用路径（S4 权威重载走它）→ attach=attached，entries 仍来自文件
-//   3) 断线重连（release → claim，恢复路径）→ engine_restored，仍无 get_entries
+//   3) 断线重连（release → claim，v1.5.1 恢复路径）→ engine_restored，仍无 get_entries
 //   4) 全程：无 pi_request_timeout / 无 pi_line_skipped overlong / 无 session_attach_failed
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -78,7 +78,7 @@ rl.on("line", (line) => {
       sessionId = header.id || path.basename(file).replace(/[.]jsonl$/i, "");
       return reply(msg, { cancelled: false });
     }
-    // 接管/重连不该再调它 —— 一律失败（谁依赖它就立刻红，不留 30s 超时的含糊）
+    // #45：接管/重连不该再调它 —— 一律失败（谁依赖它就立刻红，不留 30s 超时的含糊）
     case "get_entries":
       return fail(msg, "get_entries must not be called on attach/reconnect path");
     default:
@@ -151,7 +151,7 @@ function buildFixture() {
   return { root, agentDir, home, project, sessionsDir, sessionFile, sessionId, leafId: "e3", mcpShellConfig };
 }
 
-test("接管/重连的初始 entries 走文件直读（get_entries 全量 RPC 调用即失败）", { timeout: 150000 }, async () => {
+test("#45 接管/重连的初始 entries 走文件直读（get_entries 全量 RPC 调用即失败）", { timeout: 150000 }, async () => {
   const fixture = buildFixture();
   const PORT = await freePort();
   const logFile = path.join(fixture.root, "logs", "bridge.log");
@@ -264,7 +264,7 @@ test("接管/重连的初始 entries 走文件直读（get_entries 全量 RPC �
     assert.ok(reused.ok, "应记 session_open_reused");
     assert.match(reused.line, /entriesVia=file/, "复用路径日志应标明 entries 来自文件直读");
 
-    // ── 3) 断线重连（恢复路径）：release → claim → engine_restored
+    // ── 3) 断线重连（v1.5.1 恢复路径）：release → claim → engine_restored
     const released = await api("/api/engine/release", { method: "POST", body: { client: "col-a" } });
     assert.equal(released.status, 200, `release 应 200：${released.text.slice(0, 300)}`);
     assert.equal(released.json?.released, true, "应真的释放了一条引擎");
@@ -304,6 +304,6 @@ test("接管/重连的初始 entries 走文件直读（get_entries 全量 RPC �
         } catch {}
       }
     }
-    await fsp.rm(fixture.root, { recursive: true, force: true });
+    await fsp.rm(fixture.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
   }
 });

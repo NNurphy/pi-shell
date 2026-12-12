@@ -4,7 +4,7 @@
 
 | 项 | 事实 |
 |---|---|
-| Agent | 官方 pi `1.5.0`（2026-11-02 升级完成，`pi -p` 哨兵实测通过） |
+| Agent | 官方 pi `1.9.1`（2026-12-11 由 1.5.0 升级；RPC 命令标题 diff 实测为空、桥用到的命令响应字段一致） |
 | 平台 | Windows 11，Node `v24.14.0`，npm `11.9.0` |
 | 配置 | `~/.pi/agent`（settings、models、auth、extensions、skills、prompt templates、sessions） |
 | 扩展 | 你自己装在 `~/.pi/agent/extensions` 的那批（本项目不自带、也不新装：扩展/技能/提示词模板由你的配置决定） |
@@ -26,7 +26,7 @@
 
 **必须成立的三条（缺一即失败）**
 
-- G-1 底层是用户主目录 `~/.pi/agent` 下**已安装的官方 pi 1.5.0**，不新装引擎
+- G-1 底层是用户主目录 `~/.pi/agent` 下**已安装的官方 pi 1.9.1**，不新装引擎
 - G-2 现有扩展的注入与命令在壳里**原样生效**（验收见 A-02 / A-05）
 - G-3 卸载 = 删掉 `~/pi-shell` 整个目录 + 删除桌面快捷方式（一个 `.lnk`，可选功能）；pi 侧无项目残留（pi 自身运行期会更新 `settings.json` / `models-store.json` / `state/`，不属本项目写入）
 

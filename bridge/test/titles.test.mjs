@@ -1,6 +1,6 @@
-// 会话自定义标题单测
+// #49 会话自定义标题单测
 //
-// 覆盖：
+// 覆盖（任务卡 v17-backend §1）：
 //   1) TitleStore 单元：增 / 改 / 清空恢复默认 / 原子写 / 重启重载 / 120 字上限 / 损坏 JSON 安全降级
 //   2) 键口径：与 origins/sessions 的 sidecar 键一致（统一 '/'、去 './'、Windows 大小写无关）
 //   3) 桥接口：POST|PATCH /api/sessions/title 的 200 / 400 / 403 / 404；GET /api/sessions 的
@@ -33,7 +33,7 @@ async function tmpDir(name) {
 }
 
 test.after(async () => {
-  for (const dir of TMP.splice(0)) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  for (const dir of TMP.splice(0)) await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }).catch(() => {});
 });
 
 // ---------- 单元：键口径 ----------

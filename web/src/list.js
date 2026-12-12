@@ -146,7 +146,7 @@ export function createSessionList({ root, onOpen, onDelete, onRename, onRelocate
       badge.title = "--session-dir 扁平目录（按 header.cwd 分组）";
       node.appendChild(badge);
     }
-    // 项目目录改名/移动后 → 旧分组明确标「目录缺失」，并给一个行内重定位入口
+    // #62：项目目录改名/移动后 → 旧分组明确标「目录缺失」，并给一个行内重定位入口
     if (row.group.cwdMissing === true) {
       node.dataset.cwdMissing = "true";
       node.classList.add("cwd-missing");
@@ -204,7 +204,7 @@ export function createSessionList({ root, onOpen, onDelete, onRename, onRelocate
     title.title = s.customTitle ? `${s.customTitle}（自定义标题）` : s.title || "(无标题)";
     titleLine.appendChild(title);
 
-    // 行内重命名（铅笔按钮 / 双击标题 / F2）。编辑态原位替换标题，不弹窗、不改行高。
+    // #49：行内重命名（铅笔按钮 / 双击标题 / F2）。编辑态原位替换标题，不弹窗、不改行高。
     const titleInput = el("input", "s-title-input");
     titleInput.type = "text";
     titleInput.maxLength = 120;
@@ -290,14 +290,14 @@ export function createSessionList({ root, onOpen, onDelete, onRename, onRelocate
     titleInput.addEventListener("blur", () => {
       titleLine.dataset.editing = "false";
     });
-    // AGENT 徽标放在标题与操作组之间 —— 标题 flex:1 1 auto + ellipsis 自然收缩，不与按钮重叠
+    // #57：AGENT 徽标放在标题与操作组之间 —— 标题 flex:1 1 auto + ellipsis 自然收缩，不与按钮重叠
     if (isAgent) {
       const badge = el("span", "origin-badge", "AGENT");
       badge.dataset.role = "origin-badge";
       badge.title = "由 PI AI / 派出的开发 Agent 发起";
       titleLine.appendChild(badge);
     }
-    // 重命名 + 删除收进同一个操作容器（先重命名后删除），共用一套尺寸 / 底色 / 显隐
+    // #57：重命名 + 删除收进同一个操作容器（先重命名后删除），共用一套尺寸 / 底色 / 显隐
     const actions = el("span", "session-actions");
     actions.dataset.role = "session-actions";
     if (onRename) {
@@ -336,7 +336,7 @@ export function createSessionList({ root, onOpen, onDelete, onRename, onRelocate
     const time = el("span", "session-time", fmtTime(s.updatedAt));
     time.dataset.field = "updatedAt";
     metaRow.appendChild(time);
-    // 会话自己的 cwd 没了（AGENT 跨目录板块 / 扁平目录也能看到）—— 已附着的除外
+    // #62：会话自己的 cwd 没了（AGENT 跨目录板块 / 扁平目录也能看到）—— 已附着的除外
     const cwdMissing = s.cwdMissing === true && s.status !== "attached";
     if (cwdMissing) {
       node.dataset.cwdMissing = "true";
@@ -498,7 +498,7 @@ export function createSessionList({ root, onOpen, onDelete, onRename, onRelocate
       model.currentId = sessionId;
       renderWindow();
     },
-    /** 外部同步标题（列头 / 重命名回调共用同一数据源） */
+    /** #49：外部同步标题（列头 / 重命名回调共用同一数据源） */
     updateTitle(sessionId, { title, customTitle, defaultTitle } = {}) {
       const pools = [model.agentSessions ?? [], ...(model.groups ?? []).map((g) => g.sessions ?? [])];
       for (const pool of pools) {

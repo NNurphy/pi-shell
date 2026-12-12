@@ -1,6 +1,6 @@
 // S2c：尾巴缓冲的作用域（哪些帧可以回放、哪个时刻必须清空）
 //
-// 为什么要这一层：尾巴回放把**引擎启动期**的 extension_ui_request(setStatus)
+// 为什么要这一层：v1.5 的 S2b 尾巴回放把**引擎启动期**的 extension_ui_request(setStatus)
 // 也补给了首个 SSE 连接 → 发版门禁 firstLoad B1/B4 回归（首屏常驻一个 ext-status 浮层）。
 // 这是「回放范围」的实现边界，不是测试口径。本文件钉住三条口径：
 //   1) 只有引擎处于 streaming（本轮已开始）时的帧才入缓冲：启动期帧一律不入、不回放；
@@ -83,11 +83,12 @@ rl.on("line", (line) => {
       delta("a2");
       return;
     case "get_commands":
-      reply(msg, { commands: [] });
       // 断线期间产生的内容帧 + 夹在中间的控制帧
+      // 先写事件再回 response：否则测试拿到 HTTP 200 时缓冲可能未填完，w2 会变成实时帧（flake）
       delta("w1");
       uiRequest("mid-notify", "notify", { message: "still working" });
       delta("w2");
+      reply(msg, { commands: [] });
       return;
     case "abort":
       streaming = false;
@@ -99,6 +100,20 @@ rl.on("line", (line) => {
   }
 });
 `;
+
+
+/** Windows 上夹具目录可能被刚退出的孙进程短暂占用（EBUSY / EPERM）：重试 + 兜底忽略，不影响断言强度。 */
+async function rmFixture(dir) {
+  for (let i = 0; i < 6; i++) {
+    try {
+      await fsp.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      return;
+    } catch (err) {
+      if (i === 5) return; // 临时目录残留不影响判据
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+}
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -243,7 +258,7 @@ async function startBridge(tag, extraEnv = {}, fixtureOpts = {}) {
       });
       if (child.exitCode === null) child.kill("SIGKILL");
     }
-    await fsp.rm(fixture.root, { recursive: true, force: true });
+    await rmFixture(fixture.root);
   };
   return { port, child, fixture, logFile, logText, stop };
 }

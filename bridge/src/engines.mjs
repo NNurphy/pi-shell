@@ -39,7 +39,7 @@ export class Engine {
     // S1：本轮 streaming 的开始时间（pin 的起点）。null = 当前不在流式中。
     this.streamStartedAt = null;
     // 在飞的桥侧异步操作（attach / 重连恢复的 switch_session 等）计数。
-    // 这些操作期间引擎看起来「idle 且无 SSE」，其实正在切换会话 —— 不许被空闲回收（v1.2.0）。
+    // 这些操作期间引擎看起来「idle 且无 SSE」，其实正在切换会话 —— 不许被空闲回收（v1.5.5）。
     this.busyOps = 0;
     // N1-a：同一 clientId 可能被复制标签页共用。标签页标识（每页随机、不持久化）用来
     // 识别「同一 client 来自不同标签」：记录 tabs，最新认领的 tab 拿到控制权，旧 tab 可被拒绝。
@@ -137,11 +137,15 @@ export class Engine {
   }
 
   health() {
+    const snap = this.rpc?.snapshot?.() ?? null;
     return {
       id: this.id,
       client: this.owner,
       tab: this.tab,
       state: this.state,
+      // #64：正在启动与已等时长（state 枚举不变，前端/脚本可以提前显示「引擎启动中」）
+      starting: snap?.starting === true,
+      startingMs: snap?.startingMs ?? 0,
       sessionFile: this.sessionFile,
       pid: this.pid,
       mcp: [...this.mcp],
@@ -334,7 +338,7 @@ export class EnginePool {
       if (engine.state === "stopping") continue;
       if (engine.pinned) continue; // 引导引擎常驻（单引擎兼容）
       // 在飞的 attach / 重连恢复：正在 switch_session，看起来 idle 却绝不能回收
-      // （v1.2.0 修：idleMs 短时会把恢复中的引擎 SIGTERM 掉 → engine_restore_failed PI_NOT_READY）
+      // （v1.5.5 修：idleMs 短时会把恢复中的引擎 SIGTERM 掉 → engine_restore_failed PI_NOT_READY）
       if (engine.busy) continue;
       if (engine.state === "streaming") {
         if (!this.pinExpired(engine, now)) continue; // 流式中不回收

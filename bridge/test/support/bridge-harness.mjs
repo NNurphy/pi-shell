@@ -1,6 +1,6 @@
 // 测试夹具（不是 *.test.mjs，不会被 `node --test test/*.test.mjs` 收集）
 //
-// 为什么抽出来：会话标题 / 目录选择 / 面板隔离三组单测都要「真桥 + 假 pi」，
+// 为什么抽出来：v1.7 的 titles / dir-browser / panel-isolation 三个单测都要「真桥 + 假 pi」，
 // 每个文件再抄一遍夹具既慢又容易跑偏（plan-api.test.mjs 里那份是它自己的口径，不动它）。
 
 import fs from "node:fs";

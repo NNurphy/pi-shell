@@ -16,7 +16,15 @@ const RESTART_DELAYS_MS = [1000, 2000, 4000]; // 03 §3：1s/2s/4s
 const CRASH_WINDOW_MS = 5 * 60 * 1000; // 5 分钟内
 const MAX_CRASHES_IN_WINDOW = 3; // ≤3 次，超限转 failed，不做无限守护
 const KILL_GRACE_MS = 2000; // SIGTERM → 2s → SIGKILL
-export const HANDSHAKE_TIMEOUT_MS = 15000; // 握手 15s 无应答 → 按崩溃处理（固定超时，不随活跃度延长）
+export const STOP_GRACE_MS = 8000; // 关机宽限：先关 stdin（礼貌下班），grace 内自己退出就不发任何信号
+const STOP_HARD_EXTRA_MS = 1500; // 硬上限 = stopGraceMs + KILL_GRACE_MS + 1500（既有行为保持）
+export const HANDSHAKE_TIMEOUT_MS = 15000; // 单次握手 15s 无应答（固定窗口，不随活跃度延长）→ 慢启动重试，**不判死**
+export const HANDSHAKE_DEADLINE_MS = 120000; // 握手总截止（硬上限）：到点仍无应答才按崩溃处理
+export const HANDSHAKE_RETRY_MS = 2000; // 慢启动期间每 2s 重发一次 get_state
+// #64 判死契约：**崩溃的唯一依据是子进程 close/exit**，不是「15 秒没说话」。
+// 事故背景：agy 扩展在 provider 注册时同步跑 `agy models`（联网 13–26s），裸 pi 只要 1.2s；
+// 旧逻辑 15s 固定超时即 kill → close → 计一次崩溃 → 重试时又起一个 `agy models`（并发拖到 26s）
+// → 4 次后 crash-limit 永久 failed。用户看到的就是「壳子启动不了」。
 export const REQUEST_TIMEOUT_MS = 30000; // 静默超时窗口：30s 无任何 pi 活动才算超时（不重发）
 export const MAX_REQUEST_TIMEOUT_MS = 3600000; // 绝对上限安全网（1h）：只防永久死锁，不当故障探测器
 
@@ -25,6 +33,42 @@ const INTERACTIVE_UI_METHODS = new Set(["select", "confirm", "input", "editor"])
 // 迟到对账表：有界 + TTL，按插入顺序淘汰最旧项
 const TIMED_OUT_MAX = 64;
 const TIMED_OUT_TTL_MS = 15 * 60 * 1000;
+
+/**
+ * 解析 PI_SHELL_STOP_GRACE_MS：正整数毫秒 → 用之；空/非法/≤0 → STOP_GRACE_MS（非法记 warn）。
+ * 纯函数、不读 env——index.mjs 启动时读 env 调这里是唯一入口（与 framing.mjs 的
+ * parseMaxLineBytes / resolveHandshakeDeadlineMs 同一口径）。
+ * @param {string|undefined|null} raw 环境变量原始值
+ * @param {(level:string,event:string,fields?:object)=>void} [log]
+ * @returns {number} 毫秒
+ */
+export function parseStopGraceMs(raw, log) {
+  const text = String(raw ?? "").trim();
+  if (text && /^\d+$/.test(text)) {
+    const value = Number(text);
+    if (Number.isSafeInteger(value) && value > 0) return value;
+  }
+  if (text) {
+    log?.("warn", "pi_stop_grace_invalid", { raw: text, fallbackMs: STOP_GRACE_MS });
+  }
+  return STOP_GRACE_MS;
+}
+
+/**
+ * 握手总截止（env PI_SHELL_HANDSHAKE_DEADLINE_MS 可覆盖）：非法值回退默认并 warn。
+ * @param {string|undefined} raw 原始 env 值
+ * @param {(level:string,event:string,fields?:object)=>void} [log]
+ */
+export function resolveHandshakeDeadlineMs(raw, log) {
+  const text = raw == null ? "" : String(raw).trim();
+  if (!text) return HANDSHAKE_DEADLINE_MS;
+  const value = Number(text);
+  if (!Number.isFinite(value) || value <= 0) {
+    log?.("warn", "pi_handshake_deadline_invalid", { raw: text, fallbackMs: HANDSHAKE_DEADLINE_MS });
+    return HANDSHAKE_DEADLINE_MS;
+  }
+  return Math.floor(value);
+}
 
 /** 带错误码的 Error（03 §5 的 code 语义由上层映射到 HTTP） */
 export function rpcError(code, message) {
@@ -79,6 +123,10 @@ export class PiRpc extends EventEmitter {
    * @param {number} [opts.maxLineBytes]  单行上限（默认 32MiB，见 framing.mjs；桥层经 PI_SHELL_MAX_LINE_BYTES 覆盖后显式传入）
    * @param {number} [opts.requestTimeoutMs] 静默超时窗口（默认 30s：只有完全无 pi 活动才算超时）
    * @param {number} [opts.maxRequestTimeoutMs] 绝对上限安全网（默认 1h）
+   * @param {number} [opts.handshakeTimeoutMs] 单次握手窗口（默认 15s；单测注入用）
+   * @param {number} [opts.handshakeRetryMs] 慢启动重发间隔（默认 2s；单测注入用）
+   * @param {number} [opts.handshakeDeadlineMs] 握手总截止（默认 120s，env PI_SHELL_HANDSHAKE_DEADLINE_MS 可覆盖）
+   * @param {number} [opts.stopGraceMs] 关机宽限（默认 8s，非法值回退默认；桥层经 PI_SHELL_STOP_GRACE_MS 覆盖后显式传入）
    * @param {(level:string, event:string, fields?:object)=>void} opts.log
    */
   constructor(opts) {
@@ -90,6 +138,9 @@ export class PiRpc extends EventEmitter {
     this.childPid = null;
     this.stopping = false;
     this.failed = false;
+    // 关机宽限：只认正整数毫秒，其余（含 undefined/NaN/≤0）回退默认
+    this.stopGraceMs =
+      Number.isFinite(opts.stopGraceMs) && opts.stopGraceMs > 0 ? Math.floor(opts.stopGraceMs) : STOP_GRACE_MS;
     this.restartTimer = null;
     this.crashTimes = [];
     this.spawnCount = 0;
@@ -98,6 +149,15 @@ export class PiRpc extends EventEmitter {
     this.maxRequestTimeoutMs = opts.maxRequestTimeoutMs ?? MAX_REQUEST_TIMEOUT_MS;
     this.lastActivityAt = null; // 最近一次 pi 活动（stdout / 解析后的 JSON-RPC 记录）
     this.lastActivitySource = null; // 活动来源（stdout / record:<type> / response:<command>）
+    // #64 握手（慢启动不判死）：单次窗口 / 重试间隔 / 总截止都可注入（单测按比例压缩时间）
+    this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
+    this.handshakeRetryMs = opts.handshakeRetryMs ?? HANDSHAKE_RETRY_MS;
+    this.handshakeDeadlineMs =
+      opts.handshakeDeadlineMs ?? resolveHandshakeDeadlineMs(process.env.PI_SHELL_HANDSHAKE_DEADLINE_MS, this.log);
+    this.handshakeStartedAt = null; // 本轮 spawn 的时刻（startingMs 的起点）
+    this.handshakeAttempts = 0; // 已发出的 get_state 次数（排障：1 = 一次就起）
+    this._handshakeDone = false;
+    this._handshakeRetryTimer = null;
 
     this._decoder = null;
     this._pending = new Map(); // id → {resolve, reject, type, at, timeoutMs, maxTimeoutMs, fixedTimeout, silentTimer, maxTimer}
@@ -108,8 +168,19 @@ export class PiRpc extends EventEmitter {
     this._writing = false;
   }
 
+  /**
+   * 引擎快照。`starting` / `startingMs` 供 /api/health 与 /api/engines/stats 暴露「正在启动、已等多久」；
+   * state 枚举保持原样（不塞新值，既有映射不受影响）。
+   */
   snapshot() {
-    return { pid: this.childPid, state: this.state };
+    const starting = this.state === "starting";
+    return {
+      pid: this.childPid,
+      state: this.state,
+      starting,
+      startingMs: starting && this.handshakeStartedAt ? Math.max(0, Date.now() - this.handshakeStartedAt) : 0,
+      handshakeDeadlineMs: this.handshakeDeadlineMs,
+    };
   }
 
   /** PI_SHELL_EXTRA_ARGS：JSON 字符串数组优先（支持含空格路径），非 JSON 退化为空白切分 */
@@ -163,6 +234,11 @@ export class PiRpc extends EventEmitter {
     const args = this.args();
     this._setState("starting", { via: "spawn" });
     this.spawnCount += 1;
+    // #64：本轮启动计时 + 握手状态复位（startingMs 从 spawn 算起，含扩展加载那段慢启动）
+    this.handshakeStartedAt = Date.now();
+    this.handshakeAttempts = 0;
+    this._handshakeDone = false;
+    this._clearHandshakeRetry();
     const child = spawn(process.execPath, [this.opts.cliPath, ...args], {
       cwd: this.opts.workspaceCwd,
       env: this.env(),
@@ -410,23 +486,104 @@ export class PiRpc extends EventEmitter {
     return entry;
   }
 
+  _clearHandshakeRetry() {
+    if (this._handshakeRetryTimer) {
+      clearTimeout(this._handshakeRetryTimer);
+      this._handshakeRetryTimer = null;
+    }
+  }
+
+  /**
+   * 握手（#64）：单次固定 15s 窗口；超时但子进程活着 → 日志 + 每 2s 重发，直到总截止。
+   * 判死的唯一依据是子进程 close/exit（见 _onClose）；总截止到点才主动 kill。
+   */
   _handshake() {
-    this.log("info", "pi_handshake_sent", { pid: this.childPid });
-    // 握手走固定超时：子进程刚启动就假死不能被 stdout 噪声无限延后
-    this.request("get_state", {}, { timeoutMs: HANDSHAKE_TIMEOUT_MS, fixedTimeout: true })
-      .then((data) => {
-        this.lastGetState = data ?? {};
-        const isStreaming = this.lastGetState.isStreaming === true;
-        this._setState(isStreaming ? "streaming" : "idle", {
-          via: "get_state",
-          isStreaming,
-          sessionId: this.lastGetState.sessionId,
+    if (this._handshakeDone || this.failed || this.stopping) return;
+    if (!this.child) return;
+    this._clearHandshakeRetry();
+    this.handshakeAttempts += 1;
+    const attempt = this.handshakeAttempts;
+    this.log("info", "pi_handshake_sent", { pid: this.childPid, attempt });
+    // 握手走固定超时：子进程刚启动就假死不能被 stdout 噪声无限延后（重试间隔与总截止才是延展手段）
+    this.request("get_state", {}, { timeoutMs: this.handshakeTimeoutMs, fixedTimeout: true })
+      .then((data) => this._onHandshakeOk(data, "response"))
+      .catch((err) => this._onHandshakeError(err, attempt));
+  }
+
+  /** 握手成功（含迟到应答）：记状态 + 转 idle/streaming；幂等（重试/迟到重复到达只认第一次） */
+  _onHandshakeOk(data, via) {
+    if (this._handshakeDone) return;
+    if (!this.child) return; // 子进程已换/已死：上一轮的应答不得覆盖新引擎
+    this._handshakeDone = true;
+    this._clearHandshakeRetry();
+    const elapsedMs = this.handshakeStartedAt ? Date.now() - this.handshakeStartedAt : null;
+    this.log(elapsedMs != null && elapsedMs > this.handshakeTimeoutMs ? "warn" : "info", "pi_handshake_ok", {
+      pid: this.childPid,
+      via,
+      attempt: this.handshakeAttempts,
+      elapsedMs,
+      slow: elapsedMs != null && elapsedMs > this.handshakeTimeoutMs,
+    });
+    this.noteGetState(data ?? {});
+  }
+
+  /** 握手失败分类：超时 → 重试（到总截止才 kill）；其它（PI_NOT_READY / PI_ERROR）→ 按崩溃处理 */
+  _onHandshakeError(err, attempt) {
+    if (this._handshakeDone || this.failed || this.stopping) return;
+    if (!this.child) return; // 子进程已经没了：close 路径负责崩溃计数
+    const code = err?.code;
+    const elapsedMs = this.handshakeStartedAt ? Date.now() - this.handshakeStartedAt : 0;
+    if (code === "TIMEOUT") {
+      if (elapsedMs >= this.handshakeDeadlineMs) {
+        this.log("error", "pi_handshake_deadline", {
+          pid: this.childPid,
+          attempt,
+          elapsedMs,
+          deadlineMs: this.handshakeDeadlineMs,
         });
-      })
-      .catch((err) => {
-        this.log("error", "pi_handshake_failed", { pid: this.childPid, code: err?.code, reason: err?.message });
-        this._killChild(`handshake-${err?.code || "error"}`); // close 后按崩溃处理
+        this._killChild("handshake-deadline"); // close 后按崩溃处理（既有逻辑）
+        return;
+      }
+      this.log("warn", "pi_handshake_slow", {
+        pid: this.childPid,
+        attempt,
+        elapsedMs,
+        deadlineMs: this.handshakeDeadlineMs,
+        retryInMs: this.handshakeRetryMs,
       });
+      this._scheduleHandshakeRetry();
+      return;
+    }
+    this.log("error", "pi_handshake_failed", {
+      pid: this.childPid,
+      attempt,
+      code,
+      reason: err?.message,
+      elapsedMs,
+    });
+    this._killChild(`handshake-${code || "error"}`);
+  }
+
+  /** 慢启动重发（总截止是硬上限：不因 stdout 噪声续命，也不因重发而无上限） */
+  _scheduleHandshakeRetry() {
+    this._clearHandshakeRetry();
+    this._handshakeRetryTimer = setTimeout(() => {
+      this._handshakeRetryTimer = null;
+      if (this._handshakeDone || this.failed || this.stopping || !this.child) return;
+      const elapsedMs = this.handshakeStartedAt ? Date.now() - this.handshakeStartedAt : 0;
+      if (elapsedMs >= this.handshakeDeadlineMs) {
+        this.log("error", "pi_handshake_deadline", {
+          pid: this.childPid,
+          attempt: this.handshakeAttempts,
+          elapsedMs,
+          deadlineMs: this.handshakeDeadlineMs,
+        });
+        this._killChild("handshake-deadline");
+        return;
+      }
+      this._handshake();
+    }, this.handshakeRetryMs);
+    this._handshakeRetryTimer.unref?.();
   }
 
   /**
@@ -497,7 +654,11 @@ export class PiRpc extends EventEmitter {
           success,
           lateMs,
         });
-        if (late.type === "get_state" && success) this.noteGetState(record.data);
+        if (late.type === "get_state" && success) {
+          // #64：握手的迟到应答同样要采纳（先转 idle/streaming，再对账）——绝不在它到达前把引擎杀了
+          if (!this._handshakeDone && this.state === "starting") this._onHandshakeOk(record.data, "late");
+          else this.noteGetState(record.data);
+        }
         if (late.type === "prompt" && success && record.data?.disposition) {
           this.notePromptDisposition(record.data.disposition);
         }
@@ -542,6 +703,7 @@ export class PiRpc extends EventEmitter {
 
   _onClose(code, signal) {
     const pid = this.childPid;
+    this._clearHandshakeRetry(); // 子进程已走：慢启动重发没有意义
     this.child = null;
     this.childPid = null;
     this._decoder?.reset();
@@ -612,9 +774,26 @@ export class PiRpc extends EventEmitter {
     this.emit("state", { from: prev, to: next, ...(fields || {}) });
   }
 
-  /** 优雅停止：不再重启；SIGTERM → 2s → SIGKILL。返回 Promise 在子进程退出或超时后 resolve。 */
+  /** 礼貌下班：关 stdin（EOF）。pi 1.8+ 会先把手里的活干完再退出；失败只记日志，不影响后续信号路径 */
+  _closeChildStdin(child, reason) {
+    const stdin = child.stdin;
+    if (!stdin || stdin.writable === false) return;
+    try {
+      stdin.end();
+      this.log("info", "pi_stop_stdin_closed", { pid: child.pid, reason });
+    } catch (err) {
+      // EPIPE 等：子进程已经没了，后续 close 正常到达，无需额外处理
+      this.log("warn", "pi_stop_stdin_error", { pid: child.pid, reason: err?.message || String(err) });
+    }
+  }
+
+  /**
+   * 优雅停止：不再重启。三段式：关 stdin → grace 内没退才 SIGTERM → 2s 后 SIGKILL。
+   * 返回 Promise 在子进程退出或硬上限（stopGraceMs + 2s + 1.5s）后 resolve。
+   */
   async stop(reason = "shutdown") {
     this.stopping = true;
+    this._clearHandshakeRetry();
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
@@ -626,25 +805,45 @@ export class PiRpc extends EventEmitter {
     }
     await new Promise((resolve) => {
       const child = this.child;
+      const graceMs = this.stopGraceMs;
+      let sigtermTimer = null;
+      let sigkillTimer = null;
+      let hardTimer = null;
+      const clearAll = () => {
+        clearTimeout(sigtermTimer);
+        clearTimeout(sigkillTimer);
+        clearTimeout(hardTimer);
+      };
       const done = () => {
-        clearTimeout(grace);
-        clearTimeout(hard);
+        clearAll();
         resolve();
       };
-      const grace = setTimeout(() => {
-        if (this.child === child) {
+      // 1) 礼貌下班：关 stdin，让 pi 把会话落盘 / token 刷新做完自己退；不等信号
+      this._closeChildStdin(child, reason);
+      // 2) grace 到期仍活着才 SIGTERM；再给 KILL_GRACE_MS，还没走才 SIGKILL
+      sigtermTimer = setTimeout(() => {
+        if (this.child !== child) return;
+        this.log("info", "pi_stop_sigterm", { pid: child.pid, reason, graceMs });
+        try {
+          child.kill("SIGTERM");
+        } catch (err) {
+          this.log("warn", "pi_kill_sigterm_failed", { pid: child.pid, reason: err?.message });
+        }
+        sigkillTimer = setTimeout(() => {
+          if (this.child !== child) return;
           this.log("warn", "pi_kill_sigkill", { pid: child.pid, reason: "shutdown grace expired" });
           try {
             child.kill("SIGKILL");
-          } catch {}
-        }
-      }, KILL_GRACE_MS);
-      const hard = setTimeout(() => {
+          } catch (err) {
+            this.log("warn", "pi_kill_sigkill_failed", { pid: child.pid, reason: err?.message });
+          }
+        }, KILL_GRACE_MS);
+      }, graceMs);
+      hardTimer = setTimeout(() => {
         this.log("warn", "pi_stop_timeout", { pid: child.pid });
         resolve();
-      }, KILL_GRACE_MS + 1500);
+      }, graceMs + KILL_GRACE_MS + STOP_HARD_EXTRA_MS);
       child.once("close", done);
-      this._killChild(reason);
     });
   }
 }

@@ -23,7 +23,7 @@ function newRoot() {
   return root;
 }
 test.after(() => {
-  for (const root of ROOTS) fs.rmSync(root, { recursive: true, force: true });
+  for (const root of ROOTS) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 const SESSIONS_ROOT = path.join("C:", "Users", "user", ".pi", "agent", "sessions");

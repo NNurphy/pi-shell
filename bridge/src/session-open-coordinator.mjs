@@ -1,9 +1,9 @@
 // pi-shell bridge · 接管连发合并（attach-coalesce）
 //
-// 背景：一次快速连续切换会让同一引擎连收 3 次 POST /api/session/open（目标 3 条不同会话）
-// → 3 次 `switch_session` 在 pi 侧**串行**执行，每次 4–6s（与会话大小基本无关）
-// → 最后一次的 `session_attached ms` 里装的是排队时间。
-// 前两次的结果按 token 被丢弃，**但 RPC 已经发出去、必须等它跑完** —— 白等的时间就是这里来的。
+// 事故（2026-11-30）：一次用户操作让同一引擎连收 3 次 POST /api/session/open
+// （09:26:26.231 / .808 / 27.703，目标 3 条不同会话）→ 3 次 `switch_session` 在 pi 侧**串行**执行，
+// 每次 4–6s（与会话大小基本无关）→ 最后一次的 `session_attached ms=11452` 里装的是排队时间。
+// 前两次的结果按 token 被丢弃，**但 RPC 已经发出去、必须等它跑完** —— 白等的 10s 就是这里来的。
 //
 // 为什么令牌（attachToken）不够：它只丢弃**结果**，拦不住**已经发出的切换**。要省时间必须在
 // 「发出 switch_session」之前就合并。
@@ -17,7 +17,7 @@
 //     最终落地会话由 SSE `session_attached` 广播给前端。
 //   - `flush(engine)`：把还在沉降窗口里的目标**立刻**派发并等它落定。调用方是「会排在 pi 串行队列里
 //     的前台命令」（目前是 prompt）—— 否则 120ms 沉降窗口期间发出的 prompt 会落到**旧会话**上，
-//     紧接着那次切换又把它 resetStream 掉。
+//     紧接着那次切换又把它 resetStream 掉（bgUi A8 的孤儿接管就是这么红起来的）。
 //
 // 关于 settleMs（为什么不是「固定延迟偷懒」）：单次 open 的 HTTP 响应**完全不经过这里**
 // （读文件先回，接管是后台动作），沉降窗口只推迟「派发切换」这一拍，代价是接管完成时间
@@ -49,7 +49,7 @@ export function resolveSettleMs(raw, { log = null } = {}) {
  *
  * 用法（index.mjs）：
  *   const decision = coordinator.open(engine, sessionPath);
- *   // decision.action === "active"     → 本次请求派发这次切换（响应沿用既有的 attach:"pending"）
+ *   // decision.action === "active"     → 本次请求派发这次切换（响应沿用今天的 attach:"pending"）
  *   // decision.action === "superseded" → 已并入别人那一次（响应 attach:"superseded"）
  *   coordinator.idle(engine) // 没有在飞/排队 → 可以走「已附着同一会话」的快路径
  */

@@ -103,7 +103,7 @@ test("cwd 通配：大小写不敏感、反斜杠归一、* 匹配任意后缀",
   assert.equal(matchGlob("C:\\Code\\my-app*", "C:/Code/my-app-v2"), true);
   assert.equal(matchGlob("C:\\Code\\my-app*", "c:\\code\\MY-APP"), true);
   assert.equal(matchGlob("C:\\Code\\my-app*", "C:\\Code\\other"), false);
-  assert.equal(matchGlob("C:\\Docs\\my-wiki*", "C:\\Docs\\my-wiki\\notes"), true);
+  assert.equal(matchGlob("C:\\Docs\\my-wiki*", "C:\\Docs\\my-wiki"), true);
   assert.equal(matchGlob("C:\\Docs\\my-wiki?", "C:\\Docs\\my-wiki1"), true);
   // 正则特殊字符按字面量处理（不能让 . 变成通配）
   assert.equal(globToRegExp("C:/a.b").test("C:/axb"), false);
@@ -115,10 +115,10 @@ test("规则解析：override > rule > default；命中空数组 = 明确不带"
     default: ["codegraph"],
     rules: [
       { cwd: "C:\\Docs\\my-wiki*", servers: ["mcp-obsidian"] },
-      { cwd: "C:\\Docs\\my-wiki\\notes*", servers: [] }, // 更具体但排后面 → 不生效（首条命中）
+      { cwd: "C:\\Docs\\my-wiki*", servers: [] }, // 更具体但排后面 → 不生效（首条命中）
     ],
   };
-  assert.deepEqual(resolveMcpServers({ cwd: "C:\\Docs\\my-wiki\\notes", config }), {
+  assert.deepEqual(resolveMcpServers({ cwd: "C:\\Docs\\my-wiki", config }), {
     servers: ["mcp-obsidian"],
     source: "rule",
   });

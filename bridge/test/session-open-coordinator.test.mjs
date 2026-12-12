@@ -1,6 +1,6 @@
 // attach-coalesce：接管连发合并（SessionOpenCoordinator 单测）
 //
-// 背景：同一引擎在一次快速连续切换中连收 3 次 open → 3 次 switch_session 在 pi 侧串行（各 4–6s），
+// 事故（2026-11-30）：同一引擎一次用户操作连收 3 次 open → 3 次 switch_session 在 pi 侧串行（各 4–6s），
 // 最后一次的 session_attached ms 里装的是排队时间。令牌只丢结果、拦不住已发出的切换，
 // 因此合并必须发生在「派发 switch_session」之前。
 //
@@ -181,8 +181,8 @@ test("resolveSettleMs：缺省/非法回落 120，0 保留（关闭沉降），�
   assert.equal(warns[0].event, "attach_settle_clamped");
 });
 // ---- flush()：prompt 之类的「作用于当前会话」的命令必须排在切换之后 ----
-// 问题：沉降窗口期间到达的 prompt 会落到**旧会话**上，紧接着的 switch_session
-// 又把它 resetStream 掉 → 那一轮的输出整段消失。
+// 事故（2026-12-01 门禁 bgUi A8）：沉降窗口期间到达的 prompt 落到**旧会话**上，紧接着的
+// switch_session 又把它 resetStream 掉 → 那一轮的输出整段消失（孤儿接管用例因此红）。
 test("flush：还在沉降窗口里的目标被立刻派发（不等满窗口），并在落定后放行", async () => {
   const runner = makeRunner();
   const c = new SessionOpenCoordinator({ runAttach: runner.runAttach, settleMs: 10000 }); // 故意设很长

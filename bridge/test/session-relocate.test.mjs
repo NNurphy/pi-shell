@@ -1,4 +1,4 @@
-// 目录改名/移动后的会话识别（cwdMissing）与重定位迁移（atomic + 备份 + 防护）
+// #62 单测：目录改名/移动后的会话识别（cwdMissing）与重定位迁移（atomic + 备份 + 防护）
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -18,7 +18,7 @@ function newRoot(tag = "relocate") {
   return root;
 }
 test.after(async () => {
-  for (const root of ROOTS) await fsp.rm(root, { recursive: true, force: true });
+  for (const root of ROOTS) await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 
 const header = (id, cwd) => JSON.stringify({ type: "session", version: 3, id, timestamp: 1762300000000, cwd });
@@ -44,10 +44,10 @@ async function writeSession(file, { id = "sess-1", cwd, body = "正文🙂 keep 
 // ---------- encodeSessionDirName ----------
 
 test("encodeSessionDirName：与 pi 1.5.0 getDefaultSessionDirPath 规则一致", () => {
-  assert.equal(encodeSessionDirName("C:\\projects\\demo"), "--C--projects-demo--");
-  assert.equal(encodeSessionDirName("C:\\projects\\demo\\"), "--C--projects-demo--");
-  assert.equal(encodeSessionDirName("C:/projects/demo-two"), "--C--projects-demo-two--");
-  if (process.platform !== "win32") assert.equal(encodeSessionDirName("/home/demo/proj"), "--home-demo-proj--");
+  assert.equal(encodeSessionDirName("C:\\Users\\user\\pi-shell"), "--C--Users-user-pi-shell--");
+  assert.equal(encodeSessionDirName("C:\\Users\\user\\pi-shell\\"), "--C--Users-user-pi-shell--");
+  assert.equal(encodeSessionDirName("C:/Users/user/demo"), "--C--Users-user-demo--");
+  if (process.platform !== "win32") assert.equal(encodeSessionDirName("/home/user/proj"), "--home-user-proj--");
 });
 
 // ---------- SessionIndex.cwdMissing ----------
@@ -122,7 +122,7 @@ test("relocate：整组按 oldCwd 迁移 → 只改 header.cwd，正文逐字节
   const base = newRoot("relocate-ok");
   const sessions = path.join(base, "sessions");
   const backupRoot = path.join(base, "backups", "relocated-sessions");
-  const oldCwd = path.join(base, "demo-v1");
+  const oldCwd = path.join(base, "demo-fen-v3.0.3");
   const newCwd = path.join(base, "demo");
   await fsp.mkdir(newCwd, { recursive: true });
 
@@ -382,8 +382,8 @@ const bridgeState = { fixture: null, bridge: null, api: null };
 test.before(async () => {
   const { createFixture, makeProject, makeSession, startBridge } = await import("./support/bridge-harness.mjs");
   const fixture = createFixture("pi-shell-relocate-api");
-  const projOld = makeProject(fixture, "acme-legacy-v3");
-  const projNew = makeProject(fixture, "acme");
+  const projOld = makeProject(fixture, "bizstock-fen-v3.0.3");
+  const projNew = makeProject(fixture, "bizstock");
   const session = makeSession(fixture, { cwd: projOld, sessionId: "sess-relocate-api", prompt: "迁移这条会话" });
 
   // sidecar 预置：来源分类 + 最后打开的会话记忆（桥启动时 loadSync）
@@ -445,7 +445,7 @@ test.after(async () => {
     } catch {
       continue;
     }
-    if (files.some((f) => f.includes(marker))) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    if (files.some((f) => f.includes(marker))) await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }).catch(() => {});
   }
 });
 
