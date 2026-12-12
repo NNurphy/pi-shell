@@ -782,4 +782,4 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 | 引擎不回收 | `bridge/test/idle-off.test.mjs`(14) + `scripts/evidence/idle-off-api.mjs` | 全绿；13/13 |
 | 模型表只读磁盘 | `bridge/test/models-disk.test.mjs`(10) + `scripts/evidence/models-disk-api.mjs` | 全绿；9/9 |
 
-门禁：FULL `gate-20261212095002517-5296.json` **20/22**（`unit` 400/400）+ `origin` / `sessionHeader` 各 **3 连 11/11** → `merge-check` PASS；`#80` / `#81` 两张治理卡按 maintainer 2026-12-12 决定留 targeted 证据（见 `CHANGELOG.md` v1.5.0 的豁免说明）。
+门禁：FULL `gate-<runId>.json` **20/22**（`unit` 400/400）+ `origin` / `sessionHeader` 各 **3 连 11/11** → `merge-check` PASS；`#80` / `#81` 两张治理卡按 maintainer 2026-12-12 决定留 targeted 证据（见 `CHANGELOG.md` v1.5.0 的豁免说明）。
