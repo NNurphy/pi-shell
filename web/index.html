@@ -59,7 +59,9 @@
       <!-- 引擎状态：空闲态只有 6px 绿点（#state 文本视觉隐藏，仅给读屏/证据脚本），
            非空闲态才浮现语义胶囊（运行中 / 启动中 / 异常 / 已断开）。 -->
       <span id="state" class="state" data-state="not_started" title="引擎状态">not_started</span>
-      <span id="engines" class="engines" title="已认领的 pi 引擎" hidden></span>
+      <!-- #87：引擎入口从纯文本变成按钮 —— 点击展开轻量下拉浮层（已关标签页排最前，可一键清理）。
+           仍保留 id=engines + class=engines，textContent 仍只写「引擎 N/M」（E8 顶栏可见入口计数口径不变）。 -->
+      <button id="engines" class="engines engines-btn" type="button" aria-haspopup="true" aria-expanded="false" title="已认领的 pi 引擎（点击查看/释放）" hidden></button>
 
       <span class="grow"></span>
 
@@ -316,6 +318,7 @@
         <p id="resources-sub" class="mcp-sub">—</p>
         <div class="resources-actions">
           <button id="resources-keep-active" type="button" title="释放其它列的引擎，只保留当前列（会话文件保留）">只留当前列</button>
+          <button id="resources-clean-detached" type="button" title="释放所有「标签页已关闭 · 后台闲置」的引擎（会话文件保留）">清理已关标签页（0）</button>
           <button id="resources-refresh" type="button" title="重新读取 /api/engines/stats">全部刷新</button>
         </div>
         <div id="resources-list" class="resources-list"></div>

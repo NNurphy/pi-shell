@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node: ≥22.19](https://img.shields.io/badge/node-%E2%89%A522.19-green.svg)](https://nodejs.org)
-[![Tests: 422/422](https://img.shields.io/badge/tests-422%2F422-brightgreen.svg)](bridge/test)
+[![Tests: 449/449](https://img.shields.io/badge/tests-449%2F449-brightgreen.svg)](bridge/test)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-success.svg)](bridge/package.json)
 [![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-tested-informational.svg)](#常见问题)
 
@@ -142,7 +142,14 @@ scripts\start-pi-shell.cmd
 
 **安全边界**：手机流量只走 tailnet 加密通道，不出公网；pi-shell 默认只绑 `127.0.0.1`，`0.0.0.0` 监听被直接拒绝（除非显式设置 `PI_SHELL_ALLOW_LAN=1`）。
 
-## 本版要点（1.5.0）
+## 本版要点（1.5.1）
+
+- **顶栏「引擎 N/4」点击管理与满池引导**：点击顶栏「引擎 N/4」直接展开下拉浮层，已关闭标签页且闲置的引擎排在最前、支持一键清理；4/4 满池再开新会话时弹窗引导「释放并继续」，释放后立即重认领、不再干等。
+- **ile:/// 链接短标签与预览/复制**：自动解码 %20 与保留 #L... 行号收成文件名短标签（悬停显示完整本地路径）；点击工作区内文件直接在右侧面板预览，工作区外则自动复制本地路径。
+- **Windows 任务运行防休眠（允许熄屏锁屏）**：池内有引擎正在生成或启动时自动阻止系统休眠（不传 ES_DISPLAY_REQUIRED，屏幕照常可熄灭与锁屏），空闲后去抖释放、零残留进程；顶栏悬停与托盘提示同步显示状态，可用 PI_SHELL_WAKE_LOCK=0 关闭。
+- **/reload 结果卡可关闭并自动消失**：所有命令结果卡右上角新增 × 关闭按钮；/reload 重启结果卡约 6 秒后自动收起（悬停暂停倒计时）。
+
+### 1.5.0 核心能力
 
 - **pi 原生 26 条命令可用**：输入 `/` 后命令面板顶部是「内置命令」组，行尾标「直通 / 壳内 / 重启生效 / 需外部 / 不移植」，25/26 可执行；`/llama` 不移植并给出终端入口。
 - **通知浮层 v2**：贴在你输入框上方，`×` / 点卡片 / `Esc` 三路关闭，不再压住发送按钮；同屏最多 3 条，多的排队。
@@ -162,7 +169,7 @@ scripts\start-pi-shell.cmd
 ## 常用命令
 
 ```bash
-cd bridge && npm test                  # 单测：422/422（纯夹具会话与临时目录）
+cd bridge && npm test                  # 单测：449/449（纯夹具会话与临时目录）
 node scripts/rotate-logs.mjs --dry-run # 查看日志占用（去掉 --dry-run 才落盘）
 ```
 
@@ -234,8 +241,8 @@ node scripts/rotate-logs.mjs --dry-run # 查看日志占用（去掉 --dry-run �
 | **这个版本有什么** | [`CHANGELOG.md`](CHANGELOG.md)、[`RELEASE-NOTES.md`](RELEASE-NOTES.md)、[`docs/WHATS-NEW.md`](docs/WHATS-NEW.md) |
 | **视觉系统** | [`docs/DESIGN-SYSTEM.md`](docs/DESIGN-SYSTEM.md) |
 | **契约与实测事实** | [`docs/03-design.md`](docs/03-design.md) |
-| **断言“真跑过”** | [`bridge/test/`](bridge/test)（单测全部用夹具会话，`cd bridge && npm test` 应 **422/422**） |
-| **坏了怎么退** | 停进程 → 删 clone 目录 → 重新 `git clone` → `cd bridge && npm test`（应 422/422） |
+| **断言“真跑过”** | [`bridge/test/`](bridge/test)（单测全部用夹具会话，`cd bridge && npm test` 应 **449/449**） |
+| **坏了怎么退** | 停进程 → 删 clone 目录 → 重新 `git clone` → `cd bridge && npm test`（应 449/449） |
 
 ## 反馈
 

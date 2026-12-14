@@ -7,29 +7,29 @@
 //   · 底部：共 N 个引擎 · 合计 X MB · 上限 4
 //
 // 数据源是桥侧的 GET /api/engines/stats（RSS 已含 pi + MCP 子进程整棵树，桥侧 5s 缓存）。
+//
+// #87：行排序 / 标题 / 状态标 / 释放动作与顶栏下拉浮层、满池引导弹窗共用 engines-ui.js，
+// 三处口径一致（已关标签页排最前、当前页排最后）。既有选择器与语义保持不变：
+// #resources-panel / #resources-list tr[data-client] / .res-release / .res-mcp-off /
+// #resources-keep-active / #resources-refresh，释放后本地列仍调 col.markReleased(...)。
+
+import {
+  cleanableRows,
+  engineDisplayTitle,
+  engineStatusLabel,
+  fmtMb,
+  fmtSpan,
+  projectShortName,
+  releaseEngineRows,
+  sortEngineRows,
+} from "./engines-ui.js";
 
 const $ = (id) => document.getElementById(id);
-
-function fmtMb(mb) {
-  if (mb == null || !Number.isFinite(Number(mb))) return "—";
-  const n = Number(mb);
-  return `${n >= 100 ? Math.round(n) : Math.round(n * 10) / 10}MB`;
-}
 
 function fmtIdle(sec) {
   const n = Number(sec);
   if (!Number.isFinite(n) || n < 0) return "—";
   return `${Math.round(n)}s`;
-}
-
-// #80：占用时长（从引擎创建算起）—— 用户判断「要不要关掉前面的列」的依据
-function fmtSpan(sec) {
-  const n = Number(sec);
-  if (!Number.isFinite(n) || n < 0) return null;
-  if (n < 60) return `${Math.round(n)} 秒`;
-  const m = Math.round(n / 60);
-  if (m < 60) return `${m} 分钟`;
-  return `${Math.round(m / 60)} 小时`;
 }
 
 function el(tag, className = "", text = null) {
@@ -56,6 +56,7 @@ export function createResourcesPanel({ getColumns, getActive, confirm, toast, re
   const closeBtn = $("resources-close");
   const refreshBtn = $("resources-refresh");
   const keepBtn = $("resources-keep-active");
+  const cleanBtn = $("resources-clean-detached");
   const openBtn = $("open-resources");
 
   const state = { open: false, rows: [], stats: null, busy: false };
@@ -71,7 +72,7 @@ export function createResourcesPanel({ getColumns, getActive, confirm, toast, re
 
   function setBusy(busy) {
     state.busy = busy;
-    for (const btn of [keepBtn, refreshBtn]) if (btn) btn.disabled = busy;
+    for (const btn of [keepBtn, refreshBtn, cleanBtn]) if (btn) btn.disabled = busy;
     for (const tr of listEl?.querySelectorAll("tr[data-client]") ?? []) {
       const row = state.rows.find((item) => item.client === tr.dataset.client);
       const release = tr.querySelector(".res-release");
@@ -79,6 +80,16 @@ export function createResourcesPanel({ getColumns, getActive, confirm, toast, re
       if (release) release.disabled = busy;
       if (mcpOff) mcpOff.disabled = busy || !(row?.mcp?.length > 0);
     }
+    paintCleanButton();
+  }
+
+  /** #87：一键清理已关标签页（sseCount=0 且非流式）—— 没有可清理项时显示 0 并禁用 */
+  function paintCleanButton() {
+    if (!cleanBtn) return;
+    const count = cleanableRows(state.rows).length;
+    cleanBtn.textContent = `清理已关标签页（${count}）`;
+    cleanBtn.dataset.count = String(count);
+    cleanBtn.disabled = state.busy || count === 0;
   }
 
   function paintSummary() {
@@ -115,22 +126,31 @@ export function createResourcesPanel({ getColumns, getActive, confirm, toast, re
     const tbody = el("tbody");
 
     const active = getActive();
-    for (const row of state.rows) {
+    const locals = (getColumns() || []).map((col) => col.clientId).filter(Boolean);
+    for (const row of sortEngineRows(state.rows, { localClients: locals })) {
       const tr = el("tr");
       tr.dataset.client = row.client;
       if (active && row.client === active.clientId) tr.dataset.current = "1";
 
       const col = localColumn(row.client);
-      const title = row.sessionTitle || col?.title || String(row.sessionId || "").slice(0, 8) || "（新会话）";
+      const title = engineDisplayTitle(row, col);
       const model = col?.model || "—";
 
-      // #80：副信息——已占用时长 + 被回收过的次数（>0 才显示）
+      // #80/#87：副信息——项目短名 · 连接状态（标签页已关 / 当前页 / 其它标签页）· 已占用时长 · 回收次数
       const titleCell = cell(title, "res-title");
+      if (row.isCustomTitle) titleCell.dataset.custom = "1";
       const meta = [];
+      const proj = projectShortName(row.cwd);
+      if (proj !== "—") meta.push(proj);
+      meta.push(engineStatusLabel(row, { localClients: locals, activeClient: active?.clientId ?? null }));
       const span = fmtSpan(row.ageSec);
       if (span) meta.push(`已占用 ${span}`);
       if (Number(row.recycleCount) > 0) meta.push(`回收 ${row.recycleCount} 次`);
-      if (meta.length) titleCell.appendChild(el("span", "res-title-sub", meta.join(" · ")));
+      if (meta.length) {
+        const sub = el("span", "res-title-sub", meta.join(" · "));
+        if (row.cwd) sub.title = String(row.cwd);
+        titleCell.appendChild(sub);
+      }
       tr.appendChild(titleCell);
       tr.appendChild(cell(model, "res-model"));
       tr.appendChild(cell(row.state || "—", "res-state"));
@@ -170,6 +190,7 @@ export function createResourcesPanel({ getColumns, getActive, confirm, toast, re
     state.rows = Array.isArray(data.engines) ? data.engines : [];
     paintRows();
     paintSummary();
+    paintCleanButton();
     return data;
   }
 
@@ -188,23 +209,36 @@ export function createResourcesPanel({ getColumns, getActive, confirm, toast, re
 
   async function releaseClient(client) {
     if (state.busy) return;
+    const row = state.rows.find((item) => item.client === client) || { client };
     setBusy(true);
     setStatus("正在释放引擎…");
     try {
-      const res = await fetch("/api/engine/release", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ client }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
-      const col = localColumn(client);
-      if (col) col.markReleased?.("已释放（重新打开会话可恢复）");
+      // #87：释放 = engines-ui.js 唯一实现（markReleased + 跨标签页广播 + 刷新计数）
+      await releaseEngineRows([row], { getColumns, confirm, toast, refreshHealth });
       setStatus("");
-      toast(data.released === false ? "引擎已不在运行" : "已释放引擎", "info");
     } catch (err) {
       setStatus(`释放失败：${err.message}`, "error");
       toast("释放引擎失败", "error");
+    } finally {
+      setBusy(false);
+      refreshHealth?.();
+      await refresh();
+    }
+  }
+
+  /** #87：一键清理已关标签页（sseCount=0 且非流式）—— 不弹确认（这些引擎没人连着） */
+  async function cleanDetached() {
+    if (state.busy) return;
+    const targets = cleanableRows(sortEngineRows(state.rows, { localClients: (getColumns() || []).map((c) => c.clientId) }));
+    if (!targets.length) return;
+    setBusy(true);
+    setStatus(`正在清理 ${targets.length} 个已关标签页的引擎…`);
+    try {
+      const done = await releaseEngineRows(targets, { getColumns, confirm, toast, refreshHealth });
+      setStatus(done ? `已清理 ${done} 个已关标签页的引擎` : "");
+    } catch (err) {
+      setStatus(`清理失败：${err.message}`, "error");
+      toast("清理已关标签页失败", "error");
     } finally {
       setBusy(false);
       refreshHealth?.();
@@ -260,19 +294,10 @@ export function createResourcesPanel({ getColumns, getActive, confirm, toast, re
     setBusy(true);
     setStatus("正在释放其它引擎…");
     try {
-      for (const row of others) {
-        const res = await fetch("/api/engine/release", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ client: row.client }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
-        const col = localColumn(row.client);
-        if (col) col.markReleased?.("已释放（重新打开会话可恢复）");
-      }
+      // #87：释放动作共用 engines-ui.js（markReleased + 跨标签页广播 + 刷新计数）
+      const done = await releaseEngineRows(others, { getColumns, confirm, toast, refreshHealth });
       setStatus("");
-      toast(`已释放 ${others.length} 个引擎，只保留当前列`, "info");
+      toast(`已释放 ${done} 个引擎，只保留当前列`, "info");
     } catch (err) {
       setStatus(`释放失败：${err.message}`, "error");
       toast("只留当前列失败", "error");
@@ -302,6 +327,7 @@ export function createResourcesPanel({ getColumns, getActive, confirm, toast, re
   closeBtn?.addEventListener("click", () => close());
   refreshBtn?.addEventListener("click", () => refresh());
   keepBtn?.addEventListener("click", () => keepOnlyActive());
+  cleanBtn?.addEventListener("click", () => cleanDetached());
   panel?.addEventListener("pointerdown", (ev) => {
     if (ev.target === panel) close();
   });

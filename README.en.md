@@ -8,7 +8,7 @@ English · **[简体中文](README.md)**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node: ≥22.19](https://img.shields.io/badge/node-%E2%89%A522.19-green.svg)](https://nodejs.org)
-[![Tests: 422/422](https://img.shields.io/badge/tests-422%2F422-brightgreen.svg)](bridge/test)
+[![Tests: 449/449](https://img.shields.io/badge/tests-449%2F449-brightgreen.svg)](bridge/test)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-success.svg)](bridge/package.json)
 [![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-tested-informational.svg)](#faq)
 
@@ -142,7 +142,14 @@ Prerequisite: install [Tailscale](https://tailscale.com) on both the computer an
 
 **Security boundary**: phone traffic stays on the encrypted tailnet, never the public internet; pi-shell binds `127.0.0.1` by default and refuses `0.0.0.0` unless `PI_SHELL_ALLOW_LAN=1` is set explicitly.
 
-## What's new in 1.5.0
+## What's new in 1.5.1
+
+- **Top-bar "Engines N/4" popover & full-pool guidance**: click the top-bar Engines N/4 pill to manage engines inline (closed-tab idle engines sort to the top with one-click cleanup); hitting the 4/4 pool limit opens a modal offering "Release & continue", with instant re-claim across tabs.
+- **Clean ile:/// links (preview in workspace, copy outside)**: decodes %20 and preserves #L... line anchors as short file-name pills (full local path in tooltip); clicking a file inside the current workspace previews it in the right drawer, while files outside copy their local path to the clipboard.
+- **Windows wake-lock while running tasks (screen-off & lock still allowed)**: while any engine is streaming, starting, or busy, Windows prevents system sleep without blocking display off or lock screen; releases cleanly after idle debounce or bridge exit (PI_SHELL_WAKE_LOCK=0 disables it). Status shows in the top-bar tooltip and Windows tray.
+- **/reload result card dismiss & auto-hide**: all command result cards now have a × close button, and /reload cards auto-dismiss after ~6 seconds (pausing on hover).
+
+### Core highlights from 1.5.0
 
 - **26 native pi commands work in the browser**: type `/` and the top group is "built-in commands", tagged "direct / in-shell / restart required / external / not ported" — 25/26 executable; `/llama` is not ported and points you to the terminal.
 - **Toast v2**: toasts sit above the composer and close via `×` / clicking the card / `Esc`; they no longer cover the send button; at most 3 on screen, the rest queue.
@@ -162,7 +169,7 @@ Prerequisite: install [Tailscale](https://tailscale.com) on both the computer an
 ## Common commands
 
 ```bash
-cd bridge && npm test                  # unit tests: 422/422 (fixtures + temp dirs only)
+cd bridge && npm test                  # unit tests: 449/449 (fixtures + temp dirs only)
 node scripts/rotate-logs.mjs --dry-run # inspect log usage (drop --dry-run to apply)
 ```
 
@@ -234,8 +241,8 @@ Developed and tested on Windows 11 + Node 24; the bridge and frontend are plain 
 | **See what changed** | [`CHANGELOG.md`](CHANGELOG.md), [`RELEASE-NOTES.md`](RELEASE-NOTES.md), [`docs/WHATS-NEW.md`](docs/WHATS-NEW.md) |
 | **Visual system** | [`docs/DESIGN-SYSTEM.md`](docs/DESIGN-SYSTEM.md) |
 | **Contracts and measured facts** | [`docs/03-design.md`](docs/03-design.md) |
-| **Verify it really ran** | [`bridge/test/`](bridge/test) (`cd bridge && npm test` → **422/422**) |
-| **Roll back if broken** | stop processes → delete the clone → `git clone` again → `cd bridge && npm test` (422/422) |
+| **Verify it really ran** | [`bridge/test/`](bridge/test) (`cd bridge && npm test` → **449/449**) |
+| **Roll back if broken** | stop processes → delete the clone → `git clone` again → `cd bridge && npm test` (449/449) |
 
 ## Feedback
 

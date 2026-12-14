@@ -4,6 +4,67 @@
 
 const SAFE_HREF = /^(https?:\/\/|#|\/|\.\/|\.\.\/)/i;
 
+function safeDecode(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+/**
+ * #88：解析本地 `file:///` / `file://localhost/` URI：
+ *   - 还原 `%20` 等百分号编码为真实本地路径（Windows 盘符去掉前导 `/` 并转 `\`，POSIX 保留 `/`）；
+ *   - 生成短标签（文件名 + 可选 `#L...` 行号锚点）；非本机 `file://host/...` 返回 null。
+ */
+export function parseFileUri(uri) {
+  const raw = String(uri ?? "").trim();
+  const m = /^file:\/\/(?:localhost)?(\/[^\s<>()"'`]*)/i.exec(raw);
+  if (!m) return null;
+  let rest = m[1];
+  let fragment = "";
+  const hashIdx = rest.indexOf("#");
+  if (hashIdx >= 0) {
+    fragment = safeDecode(rest.slice(hashIdx));
+    rest = rest.slice(0, hashIdx);
+  }
+  const qIdx = rest.indexOf("?");
+  if (qIdx >= 0) rest = rest.slice(0, qIdx);
+  const decodedPath = safeDecode(rest);
+  if (!decodedPath || decodedPath === "/") return null;
+  const isDir = decodedPath.endsWith("/");
+  const win = /^\/([A-Za-z]:)(?:\/(.*))?$/.exec(decodedPath);
+  const localPath = win
+    ? `${win[1]}\\${(win[2] || "").replace(/\//g, "\\")}`
+    : decodedPath;
+  const trimmed = localPath.replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
+  const base = parts.length ? parts[parts.length - 1] : localPath;
+  const lineTag = /^#L\d+(?:-L?\d+)?$/i.test(fragment) ? fragment : "";
+  const shortName = isDir && base && !base.endsWith("/") ? `${base}/` : base || localPath;
+  return { href: raw, localPath, shortLabel: `${shortName}${lineTag}`, fragment };
+}
+
+/** #88：`[label](file:///...)` 的展示文案 —— 显式短标签保留（顺便解 `%20`），原始 URI 或完整路径收成短标签 */
+export function fileLinkDisplayLabel(label, parsed) {
+  const raw = String(label ?? "").trim();
+  if (!raw || /^file:\/\//i.test(raw)) return parsed.shortLabel;
+  const decoded = safeDecode(raw);
+  const norm = (s) => s.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  if (norm(decoded) === norm(parsed.localPath)) return parsed.shortLabel;
+  return decoded;
+}
+
+function makeFileLink(displayText, parsed) {
+  const a = el("a", "md-link md-file-link", displayText);
+  a.href = parsed.href;
+  a.title = parsed.localPath;
+  a.dataset.filePath = parsed.localPath;
+  if (parsed.fragment) a.dataset.fileFragment = parsed.fragment;
+  a.rel = "noreferrer noopener";
+  return a;
+}
+
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -11,7 +72,7 @@ function el(tag, className, text) {
   return node;
 }
 
-/** 行内：`code` / [text](url) / **bold** / *em* */
+/** 行内：`code` / [text](url) / file:/// / **bold** / *em* */
 export function renderInline(text, parent) {
   const out = parent;
   let i = 0;
@@ -35,10 +96,34 @@ export function renderInline(text, parent) {
         a.rel = "noreferrer noopener";
         out.appendChild(a);
       } else {
-        pushText(link[0]); // 不安全协议（javascript: 等）原样当文本
+        const file = parseFileUri(href);
+        if (file) {
+          out.appendChild(makeFileLink(fileLinkDisplayLabel(label, file), file));
+        } else {
+          pushText(link[0]); // 不安全协议（javascript: 等）原样当文本
+        }
       }
       i += link[0].length;
       continue;
+    }
+    const autoFile = /^<(file:\/\/(?:localhost)?\/[^>\s]+)>/i.exec(rest);
+    if (autoFile) {
+      const file = parseFileUri(autoFile[1]);
+      if (file) {
+        out.appendChild(makeFileLink(file.shortLabel, file));
+        i += autoFile[0].length;
+        continue;
+      }
+    }
+    const bareFile = /^(file:\/\/(?:localhost)?\/[^\s<>()"'`，。；：！？、（）《》「」『』【】]+)/i.exec(rest);
+    if (bareFile) {
+      const cleanUrl = bareFile[1].replace(/[.,;:!?]+$/, "");
+      const file = parseFileUri(cleanUrl);
+      if (file) {
+        out.appendChild(makeFileLink(file.shortLabel, file));
+        i += cleanUrl.length;
+        continue;
+      }
     }
     const bold = /^\*\*([^*]+)\*\*/.exec(rest);
     if (bold) {

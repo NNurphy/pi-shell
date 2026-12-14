@@ -189,11 +189,24 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   // ============================ 提示 / 接管状态 ============================
 
-  c.showNotice = (text, isError = false) => {
+  c.showNotice = (text, isError = false, action = null) => {
     if (!el.notice) return;
     el.notice.textContent = text || "";
     el.notice.dataset.kind = isError ? "error" : "info";
     el.notice.hidden = !text;
+    // #87：满池提示条带一个「选择释放引擎…」入口（其它路径调 showNotice 时 textContent 会自然清掉它）
+    if (text && action?.label && typeof action.onClick === "function") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "notice-action";
+      btn.dataset.role = "notice-action";
+      btn.textContent = action.label;
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        action.onClick();
+      });
+      el.notice.appendChild(btn);
+    }
   };
 
   c.setAttachState = (next, text = "", { cwdMissing = false } = {}) => {
@@ -280,6 +293,24 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   // ============================ 打开会话（两段式） ============================
 
+  /**
+   * #87：已释放列（markReleased → state="released"）任何「继续用引擎」的动作都先重认领。
+   * 满池失败时由 shell.claimEngine 弹「引擎池已满」引导弹窗，并把 resume 交给它：
+   * 用户点「释放并继续」→ 立即重跑这次动作（不等 3s 定时器）。
+   * @param {Function|null} [resume] 释放后要重做的动作（默认只重认领 + 接回流）
+   * @returns {Promise<boolean>} 引擎是否可用
+   */
+  async function ensureEngine(resume = null) {
+    if (!c.released) return true;
+    const ok = await shell.claimEngine?.(c, resume ?? (() => ensureEngine()));
+    if (!ok) return false;
+    c.released = false;
+    c.showNotice("");
+    c.paintStatus({ state: "idle" }); // released ≠ 正在运行：恢复可用态（后续帧/health 会校正真实 state）
+    c.connect();
+    return true;
+  }
+
   /** 会话列表点击的守卫：本列 streaming 时切会话会中止当前回合 → 先确认 */
   c.requestOpen = async (session) => {
     if (c.state !== "streaming") return c.openSession(session);
@@ -294,16 +325,8 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   c.openSession = async (session) => {
     // N1-b：本列引擎被释放后，重新打开会话 = 重新认领引擎（同 clientId）→ 恢复可发送
-    if (c.released) {
-      const ok = await shell.claimEngine?.(c);
-      if (!ok) {
-        c.showNotice("引擎未恢复：仍为已释放状态", true);
-        return;
-      }
-      c.released = false;
-      c.showNotice("");
-      c.connect();
-    }
+    // #87：仍遇满池失败 → 弹满池引导弹窗；「释放并继续」后立即重新执行这次打开（不等用户再点一次）
+    if (!(await ensureEngine(() => c.openSession(session)))) return;
     if (c.sessionId) shell.rememberScroll(c.sessionId, el.log.scrollTop);
     c.showNotice("");
     // 换到另一条会话：上一条的「已恢复」标记不再适用（同一条会话的重开保留它）
@@ -3025,6 +3048,8 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   const RESULT_MAX_CARDS = 20; // 列内最多保留的结果卡（长会话不无限堆）
   /** 列内结果卡（顺序 = 出现顺序）；重渲染后按此放回消息流末尾，切会话时清空 */
   const resultCards = [];
+  /** 结果卡的自动消失计时器（手动关闭 / 顶出 / 清空时必须一并清掉，否则关掉的卡还会被计时器再触发） */
+  const resultTimers = new Map();
 
   /** 重渲染（/reload / 重新接管）后把本会话结果卡接回消息流末尾；其他会话的卡丢掉 */
   function restoreResultCards(sessionId = null) {
@@ -3040,9 +3065,49 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     for (const card of resultCards) el.log.appendChild(card);
   }
 
+  /** 卸掉一张结果卡：清计时器 + 移出 resultCards（restoreResultCards 不会再复活）+ 摘 DOM */
+  function dismissResultCard(card) {
+    if (!card) return;
+    const timer = resultTimers.get(card);
+    if (timer) {
+      clearTimeout(timer.id);
+      resultTimers.delete(card);
+    }
+    const idx = resultCards.indexOf(card);
+    if (idx >= 0) resultCards.splice(idx, 1);
+    card.remove();
+  }
+
+  /** 起倒计时（autoDismissMs）：到期自动卸载这张卡 */
+  function startResultTimer(card, ms) {
+    const entry = { id: 0, left: ms, since: Date.now() };
+    resultTimers.set(card, entry);
+    entry.id = setTimeout(() => dismissResultCard(card), ms);
+  }
+
+  /** 悬停暂停：记下还剩多少毫秒 */
+  function pauseResultTimer(card) {
+    const entry = resultTimers.get(card);
+    if (!entry || !entry.id) return;
+    clearTimeout(entry.id);
+    entry.id = 0;
+    entry.left = Math.max(0, entry.left - (Date.now() - entry.since));
+  }
+
+  /** 移出恢复：按剩余时间续上（悬停阅读时不会突然消失） */
+  function resumeResultTimer(card) {
+    const entry = resultTimers.get(card);
+    if (!entry || entry.id) return;
+    entry.since = Date.now();
+    if (entry.left <= 0) {
+      dismissResultCard(card);
+      return;
+    }
+    entry.id = setTimeout(() => dismissResultCard(card), entry.left);
+  }
+
   function clearResultCards() {
-    for (const card of resultCards) card.remove();
-    resultCards.length = 0;
+    for (const card of [...resultCards]) dismissResultCard(card);
   }
 
   /** `/name` → name（卡片标题用） */
@@ -3129,7 +3194,8 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
    * @param {{name:string, kind?:string, rows?:Array<{k:string,v:string}>, text?:string, note?:string,
    *   copy?:string, path?:string, ok?:boolean, ms?:number,
    *   copyLabel?:string, sections?:Array<{title:string, lines:string[], open?:boolean}>,
-   *   actions?:Array<{label:string, role?:string, run:()=>void}>}} spec
+   *   actions?:Array<{label:string, role?:string, run:()=>void}>, autoDismissMs?:number}} spec
+   * 每张卡头部右侧始终有一颗手动关闭按钮（[data-role=cmd-result-close]）；给了 autoDismissMs 还会到期自动卸载。
    */
   function showResultCard(spec) {
     const {
@@ -3145,6 +3211,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       copyLabel = "复制",
       sections = [],
       actions: extraActions = [],
+      autoDismissMs = 0,
     } = spec;
     const card = document.createElement("div");
     card.className = "cmd-result";
@@ -3164,6 +3231,10 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     title.dataset.role = "cmd-result-title";
     title.textContent = `/${name}`;
     head.append(mark, title);
+    // 撑开弹性空隙：耗时贴右、关闭按钮永远在最右侧（右对齐不再靠 .cmd-res-dur 的 margin-left:auto）
+    const grow = document.createElement("span");
+    grow.className = "grow";
+    head.append(grow);
     const dur = fmtCmdElapsed(ms);
     if (dur) {
       const span = document.createElement("span");
@@ -3172,6 +3243,15 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       span.textContent = dur;
       head.append(span);
     }
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "cmd-res-close";
+    close.dataset.role = "cmd-result-close";
+    close.setAttribute("aria-label", "关闭");
+    close.title = "关闭";
+    close.textContent = "×";
+    close.addEventListener("click", () => dismissResultCard(card));
+    head.append(close);
     card.append(head);
 
     const body = document.createElement("div");
@@ -3261,10 +3341,16 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     }
     if (actions.childNodes.length) card.append(actions);
 
-    while (resultCards.length >= RESULT_MAX_CARDS) resultCards.shift()?.remove();
+    // 顶出最旧的卡：同样走 dismiss（顺手清掉它的自动消失计时器）
+    while (resultCards.length >= RESULT_MAX_CARDS) dismissResultCard(resultCards[0]);
     resultCards.push(card);
     ensureLiveContainer().appendChild(card);
     autoScrollIfPinned(true);
+    if (Number.isFinite(autoDismissMs) && autoDismissMs > 0) {
+      startResultTimer(card, autoDismissMs);
+      card.addEventListener("mouseenter", () => pauseResultTimer(card));
+      card.addEventListener("mouseleave", () => resumeResultTimer(card));
+    }
     return card;
   }
 
@@ -3330,6 +3416,8 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
           { k: "会话", v: c.sessionId ? String(c.sessionId).slice(0, 8) : c.sessionPath ? String(c.sessionPath).split(/[\\/]/).pop().replace(/\.jsonl$/i, "") : "（未落盘）" },
         ],
         note: "本列引擎已原地重启：会话 / 模型 / 思考级别 / MCP 名单全部保留（其它列不受影响）",
+        // #90：/reload 的「已完成」提示读一眼就够，6s 后自动消失（悬停暂停，也可随时点 × 关掉）
+        autoDismissMs: 6000,
       });
     }
     if (data?.action === "import") {
@@ -3909,6 +3997,8 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
    * 返回值：true = 已新建；false = 取消/失败（对话区原样保留）。
    */
   c.newSession = async () => {
+    // #87：已释放列 = 引擎没了（state="released"）—— 这不是「正在运行中」。先重认领再继续。
+    if (!(await ensureEngine(() => c.newSession()))) return false;
     if (c.state !== "idle") {
       c.showNotice("正在运行中：请先中止再新建会话", true);
       return false;
@@ -3924,6 +4014,9 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
    * 不落盘：发第一条消息才产生 .jsonl。
    */
   c.createSession = async (cwd) => {
+    // #87：兜底 —— 直接调 createSession（包括扩展/验收脚本/未来新入口）也不能跳过重认领，
+    // 否则 POST /api/session/new 会在没引擎的列上「看起来成功」。
+    if (!(await ensureEngine(() => c.createSession(cwd)))) return null;
     // B1/T6：切目录期间旧 cwd 还没被桥替换，SSE 帧先到的 refreshChanges 只能跳过（否则 403）
     c.cwdPending = true;
     try {
@@ -3975,7 +4068,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   /** 「回到新会话」：有内容时先确认（避免误触清空对话区） */
   c.brandHome = async () => {
-    if (c.state !== "idle") {
+    if (c.state !== "idle" && !c.released) {
       c.showNotice("正在运行中：请先中止再新建会话", true);
       return;
     }

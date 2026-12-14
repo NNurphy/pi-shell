@@ -7,9 +7,15 @@ import { getCollapseState } from "./render.js";
 import { hydrateIcons, xIcon } from "./icons.js";
 import { renderMarkdown } from "./markdown.js";
 import { createColumn, isModelNotFoundError } from "./column.js";
-import { createToaster } from "./toast.js";
+import { copyText, createToaster } from "./toast.js";
 import { createTabIdentity } from "./tab-identity.js";
 import { createResourcesPanel } from "./resources.js";
+import {
+  createCapacityModal,
+  createEnginesPopover,
+  onEngineReleased,
+  sortEngineRows,
+} from "./engines-ui.js";
 
 // N1-a：标签页身份（复制标签页会复制 sessionStorage → 启动时用 BroadcastChannel + localStorage
 // 心跳锁检测同 id 冲突并换新号）。**必须在任何 claim 之前 await 完成**。
@@ -920,6 +926,9 @@ function syncHeaderFromSession(col = activeColumn(), { delay = 100, force = fals
 
 async function runHeaderSync(col) {
   if (!col) return null;
+  // #87：已释放的列表没有引擎 → /api/session/view 必然 404；未认领的列去问也只会 503（甚至
+  // 在池子腾出时绕过引导自己建引擎）—— 两者都不打这一枪（避免控制台/日志污染）。
+  if (col.released || col.state === "released" || col.claimPending) return null;
   const clientId = col.clientId;
   const inflight = headerSync.inflight.get(clientId);
   if (inflight) {
@@ -1685,7 +1694,7 @@ function parentDir(dir) {
 
 /**
  * 重定位模式：自动向上找「最近的现存祖先目录」，直接把内置浏览器打开到那里
- * （例：C:\Projects\my-project-v3.0.3 → 打开 C:\Projects，改名后的目录就在列表里）。
+ * （例：C:\PythonProject\stock-quant-fen-v3.0.3 → 打开 C:\PythonProject，改名后的目录就在列表里）。
  * 逐级调 /api/fs/dirs?path=...，第一个能打开的目录即为落点；系统文件夹窗口按钮照旧可用。
  */
 async function pickerLocateAncestor(state, fromDir) {
@@ -2370,6 +2379,8 @@ function panelSignature() {
 }
 
 function markPanelOpen(kind) {
+  clearTimeout(panelRefreshTimer);
+  panelRefreshTimer = null;
   openPanelKind = kind;
   panelSigAtOpen = panelSignature();
 }
@@ -4699,6 +4710,47 @@ async function openPathInPanel(target) {
   }
 }
 
+/**
+ * #88：点击消息/预览里的 file:/// 链接：
+ *   - 工作区内：切到所属列（如需要）并在右侧文件面板直接预览（根目录/目录则打开目录列表）；
+ *   - 工作区外：不打会报 403 的文件面板，自动复制真实本地路径并 toast 提示。
+ */
+async function openFileLink(filePath, col = null) {
+  const raw = String(filePath || "").trim();
+  if (!raw) return false;
+  const targetCol = col || activeColumn();
+  const rel = relativeInside(targetCol?.cwd, raw);
+  if (rel !== null) {
+    if (targetCol && targetCol.key !== activeKey) setActive(targetCol);
+    const cleanRel = rel.replace(/\/+$/, "");
+    const isDir = cleanRel === "" || /[\\/]$/.test(raw);
+    openPanel("文件", {});
+    if (isDir) {
+      await openFiles(cleanRel);
+      return true;
+    }
+    await openFiles(pathDirname(cleanRel));
+    return (await previewFile(cleanRel)) === true;
+  }
+  const copied = await copyText(raw);
+  toast(
+    copied ? `工作区外路径，已复制：${raw}` : `工作区外路径，复制失败：${raw}`,
+    copied ? "info" : "error",
+  );
+  return copied;
+}
+
+document.addEventListener("click", (ev) => {
+  const a = ev.target?.closest?.("a.md-file-link");
+  if (!a) return;
+  ev.preventDefault();
+  const filePath = a.dataset.filePath || "";
+  if (!filePath) return;
+  const colRoot = a.closest?.("[data-col-key]");
+  const col = colRoot ? columns.find((c) => c.key === colRoot.dataset.colKey) ?? null : null;
+  void openFileLink(filePath, col);
+});
+
 const shell = {
   toast,
   confirm: confirmModal,
@@ -4716,7 +4768,8 @@ const shell = {
   recallScroll: (sessionId) => scrollMemory.get(sessionId),
   titleFor: (sessionId) => titleForSession(sessionId),
   // N1-b：资源面板释放本列引擎后，列内「重新打开会话」需要重新认领
-  claimEngine: (col) => claimEngineFor(col),
+  // #87：resume = 满池引导弹窗里「释放并继续」后要重跑的动作（列内 openSession/newSession）
+  claimEngine: (col, resume) => claimEngineFor(col, { resume }),
   onCwd: (col) => {
     if (col && col === activeColumn() && col.cwd) paintWsPath(col.cwd);
   },
@@ -4923,14 +4976,65 @@ function syncSplitButtons() {
 
 const claimInFlight = new WeakMap(); // 列 → 正在进行的 claim Promise（同一列只认领一次）
 
+// #87：满池引导弹窗 / 顶栏下拉浮层在文件后半段创建（依赖 confirm/toast/columns）；
+// 这里先放声明，让 claimEngineFor / 启动流程能直接引用（赋值发生在 startUi 之前）。
+let capacityModal = null;
+let enginesPopover = null;
+let awaitingEngine = false; // 首列因满池没认领到引擎：任一释放信号 → 立即重认领
+
+function openCapacityModal(opts = {}) {
+  if (!capacityModal) return Promise.resolve(false);
+  return capacityModal.open(opts);
+}
+
+/** #87：已释放的列重新把引擎拿回来（默认 resume：释放后只重认领 + 接回流） */
+async function reclaimColumn(col) {
+  if (!col) return false;
+  const ok = await claimEngineFor(col, { capacity: false });
+  if (!ok) return false;
+  col.released = false;
+  col.claimPending = false;
+  col.showNotice?.("");
+  col.paintStatus?.({ state: "idle" });
+  col.connect?.();
+  startUi();
+  return true;
+}
+
+/**
+ * #87：等引擎的标签页「立即」重认领（不等 3s 定时器）。
+ * 触发点：本页释放 / 跨标签页释放广播 / 页面重新可见或获得焦点 / health 看到位子空出来。
+ */
+async function retryAwaitingClaim(source = "") {
+  if (!awaitingEngine) return false;
+  const col = columns[0];
+  if (!col || col.released) {
+    awaitingEngine = false;
+    return false;
+  }
+  clearTimeout(claimRetryTimer);
+  claimRetryTimer = null;
+  const ok = await claimEngineFor(col, { capacity: false });
+  if (!ok) return false;
+  awaitingEngine = false;
+  col.released = false;
+  col.claimPending = false;
+  col.showNotice("");
+  col.connect();
+  startUi();
+  if (source) console.info(`[engine] reclaimed after ${source}`);
+  return true;
+}
+
 // Q6：一列=一个 clientId（base#cN）。claim 必须幂等 —— 启动、SSE 重连、列数调整都可能
 // 触发同一列的认领；并发两次 POST 会让桥建两个引擎（「2 个标签页却提示开太多」的根源）。
-async function claimEngineFor(col) {
+async function claimEngineFor(col, { resume = null, capacity = true } = {}) {
   const inflight = claimInFlight.get(col);
   if (inflight) return inflight;
   const task = (async () => {
     try {
       const data = await col.postJson("/api/engine/claim");
+      col.claimPending = false;
       if (col === activeColumn()) selfEngine = data?.engine ?? null;
       // 引擎给的真实 MCP 名单（默认空）→ 列头徽标
       if (Array.isArray(data?.mcp)) {
@@ -4940,7 +5044,18 @@ async function claimEngineFor(col) {
       return true;
     } catch (err) {
       const message = String(err.message || "引擎不可用").replace(/^PI_NOT_READY:\s*/, "");
-      col.showNotice(err.code === "PI_NOT_READY" ? `引擎已达上限：${message}` : `引擎不可用：${message}`, true);
+      const full = err.code === "PI_NOT_READY";
+      // #87：没引擎的列不再去打 /api/session/view（那会 503，甚至可能自己建一个引擎绕过引导）
+      col.claimPending = true;
+      // #87：「释放并继续」后要重跑的动作：调用方给的（openSession/newSession/addColumn）
+      // 优先，默认只重认领这一列 + 接回流。
+      const retry = typeof resume === "function" ? resume : () => reclaimColumn(col);
+      col.showNotice(
+        full ? `引擎已达上限：${message}` : `引擎不可用：${message}`,
+        true,
+        full ? { label: "选择释放引擎…", onClick: () => openCapacityModal({ resume: retry, force: true }) } : null,
+      );
+      if (full && capacity) void openCapacityModal({ resume: retry });
       return false;
     } finally {
       claimInFlight.delete(col);
@@ -4989,8 +5104,9 @@ async function addColumn() {
   const col = createColumnEntry();
   activeKey = col.key;
   maybeApplyLayout();
-  if (!(await claimEngineFor(col))) {
-    // 认领失败（引擎池满）：回滚这一列，不留下没有引擎的空列
+  if (!(await claimEngineFor(col, { resume: () => addColumn() }))) {
+    // 认领失败（引擎池满）：回滚这一列，不留下没有引擎的空列；
+    // #87：满池弹窗「释放并继续」后 resume = 重新跑一遍 addColumn（新建列并接着用）
     col.el.root.remove();
     columns.splice(columns.indexOf(col), 1);
     activeKey = activeColumn()?.key ?? null;
@@ -5149,6 +5265,7 @@ document.addEventListener("mousedown", (ev) => {
 
 let selfEngine = null; // 当前列认领到的引擎（health.engines 里的一条）
 let enginesSnapshot = [];
+let healthWakeLock = null; // #89：防休眠状态（来自 /api/health 的 wakeLock）
 let started = false;
 let claimRetryTimer = null;
 
@@ -5158,7 +5275,13 @@ function paintEngineCount() {
   const max = healthMaxEngines;
   els.stateEngines.textContent = count ? `引擎 ${count}${max ? `/${max}` : ""}` : "";
   els.stateEngines.hidden = count === 0;
-  els.stateEngines.title = count ? `已认领 pi 引擎 ${count}${max ? ` / 上限 ${max}` : ""}` : "";
+  // #87：满池给醒目提示色（下拉浮层里就是「释放/一键清理」的去处）
+  const full = count > 0 && max > 0 && count >= max;
+  if (full) els.stateEngines.dataset.full = "1";
+  else delete els.stateEngines.dataset.full;
+  els.stateEngines.title = count
+    ? `已认领 pi 引擎 ${count}${max ? ` / 上限 ${max}` : ""}${full ? " · 已满：点开可释放不用的引擎" : " · 点开查看/释放"}${healthWakeLock?.active ? " · 防休眠中（允许熄屏）" : ""}`
+    : "";
 }
 
 async function pollHealth() {
@@ -5167,6 +5290,7 @@ async function pollHealth() {
     const body = await res.json();
     enginesSnapshot = body.engines ?? [];
     healthMaxEngines = Number(body.maxEngines) || 0;
+    healthWakeLock = body.wakeLock ?? null;
     const pi = body.pi;
     // 顶栏元数据（pid/版本/工作区）来自「当前列」的引擎
     if (pi) {
@@ -5193,6 +5317,10 @@ async function pollHealth() {
       }
     }
     paintEngineCount();
+    // #87：池子腾出位子（其它标签页释放 / 空闲回收）→ 等引擎的标签页立即重认领，不等 3s 定时器
+    if (awaitingEngine && (!healthMaxEngines || enginesSnapshot.length < healthMaxEngines)) {
+      void retryAwaitingClaim("health");
+    }
     // Q6/P7：健康轮询（2s）兼作布局自愈时钟 —— 不靠 resize/matchMedia，
     // 后台/被节流的标签页也能在 2s 内把 data-cols 拉回真实视口宽度。
     maybeApplyLayout();
@@ -5231,11 +5359,13 @@ function startUi() {
 
 function scheduleClaimRetry() {
   clearTimeout(claimRetryTimer);
+  claimRetryTimer = null;
+  if (!awaitingEngine) return;
+  // 兜底：真正的「零盲等」靠释放信号（本页释放 / 广播 / 可见 / health）；这里是最后一道保险
   claimRetryTimer = setTimeout(async () => {
-    const col = columns[0];
-    if (!col || !(await claimEngineFor(col))) return scheduleClaimRetry();
-    col.connect();
-    startUi();
+    claimRetryTimer = null;
+    const ok = await retryAwaitingClaim("timer");
+    if (!ok && awaitingEngine) scheduleClaimRetry();
   }, 3000);
 }
 
@@ -5249,6 +5379,12 @@ NARROW_QUERY.addEventListener?.("change", () => maybeApplyLayout());
 document.addEventListener("visibilitychange", () => maybeApplyLayout());
 window.visualViewport?.addEventListener("resize", () => maybeApplyLayout());
 
+// #87：等引擎的标签页 —— 页面重新获得焦点/可见时立即重认领（不靠 3s 定时器）。
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") void retryAwaitingClaim("visible");
+});
+window.addEventListener("focus", () => void retryAwaitingClaim("focus"));
+
 // N1-b：资源面板（⋯ → 资源）；N1-a：心跳/广播发现冲突时换号并逐列重认领
 const resourcesPanel = createResourcesPanel({
   getColumns: () => columns,
@@ -5256,6 +5392,37 @@ const resourcesPanel = createResourcesPanel({
   confirm: confirmModal,
   toast,
   refreshHealth: () => pollHealth(),
+});
+
+// #87：三个入口共用同一套排序/标题/状态标/释放逻辑（engines-ui.js）。
+enginesPopover = createEnginesPopover({
+  button: els.stateEngines,
+  getColumns: () => columns,
+  getActive: () => activeColumn(),
+  confirm: confirmModal,
+  toast,
+  refreshHealth: () => pollHealth(),
+  openResources: () => resourcesPanel.open(),
+  onReleased: () => {
+    // 本页释放成功 → 立即唤醒等引擎的标签页（含本页自己）
+    void retryAwaitingClaim("local-release");
+  },
+});
+capacityModal = createCapacityModal({
+  getColumns: () => columns,
+  getActive: () => activeColumn(),
+  confirm: confirmModal,
+  toast,
+  refreshHealth: () => pollHealth(),
+  onReleased: () => {
+    void retryAwaitingClaim("capacity-release");
+    if (enginesPopover?.isOpen) void enginesPopover.load();
+  },
+});
+// 跨标签页释放广播 → 等引擎的标签页立即重认领（U5：< 1.5s，不等 3s 定时器）
+onEngineReleased(() => {
+  void retryAwaitingClaim("broadcast");
+  if (enginesPopover?.isOpen) void enginesPopover.load();
 });
 tabIdentity.onConflict((nextId) => {
   void handleTabClientChange(nextId);
@@ -5266,7 +5433,11 @@ tabIdentity.onConflict((nextId) => {
   activeKey = first.key;
   maybeApplyLayout();
   first.setAttachState("idle");
-  if (!(await claimEngineFor(first))) {
+  if (!(await claimEngineFor(first, { resume: () => retryAwaitingClaim("capacity") }))) {
+    // #87：满池 503 也要把界面起完整 —— 侧栏列表、图标、2s health 轮询、顶栏「引擎 N/M」下拉浮层
+    // 与满池引导弹窗全部可用（不半死、不白屏）；这里允许用户在未绑定引擎的欢迎态看到释放入口。
+    awaitingEngine = true;
+    startUi();
     scheduleClaimRetry();
     return;
   }
@@ -5314,6 +5485,12 @@ window.__piShell = {
   get engines() {
     return enginesSnapshot;
   },
+  /** #87 验收/排障：是否因满池在等引擎；打开顶栏浮层 / 满池引导弹窗 */
+  get awaitingEngine() {
+    return awaitingEngine;
+  },
+  openEnginesPopover: () => enginesPopover?.open(),
+  openCapacityModal: (opts) => openCapacityModal({ force: true, ...(opts || {}) }),
   get transcript() {
     return activeColumn()?.transcript ?? null;
   },

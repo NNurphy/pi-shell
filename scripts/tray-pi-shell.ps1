@@ -1,4 +1,4 @@
-﻿<#
+<#
   pi-shell · 托盘程序（v1.5.4 · PLAN §2 #43 卡 2；#71 恢复交互重做）
   ------------------------------------------------------------------
   双击桌面快捷方式（pi-shell.lnk 指向本脚本）后：
@@ -365,7 +365,7 @@ if ($body) {
 # 状态字段：ok / count / max / at / latencyMs / signalName / signalArg / signalSeq。
 # 注意：这一段代码运行在**另一个线程**，不要在里面碰 $script: 变量与 WinForms。
 $script:pollState = [hashtable]::Synchronized(@{
-  ok = $false; count = -1; max = -1; at = 0; latencyMs = 0;
+  ok = $false; count = -1; max = -1; wakeLock = $false; at = 0; latencyMs = 0;
   signalName = ''; signalArg = ''; signalSeq = 0; samples = 0;
 })
 
@@ -384,14 +384,15 @@ PLog 'poller running'
 while ($true) {
   try {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $ok = $false; $count = -1; $max = -1
+  $ok = $false; $count = -1; $max = -1; $wake = $false
   try {
     $resp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 1 "http://127.0.0.1:$Port/api/engines/stats"
     $j = $resp.Content | ConvertFrom-Json
     $count = [int]$j.count; $max = [int]$j.max; $ok = $true
+    if ($null -ne $j.wakeLock -and $j.wakeLock.active -eq $true) { $wake = $true }
   } catch { $ok = $false }
   $sw.Stop()
-  $state.ok = $ok; $state.count = $count; $state.max = $max
+  $state.ok = $ok; $state.count = $count; $state.max = $max; $state.wakeLock = $wake
   $state.latencyMs = [int]$sw.ElapsedMilliseconds
   $state.at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   $state.samples = [int]$state.samples + 1
@@ -566,12 +567,14 @@ $timer.Add_Tick({
       }
     }
 
-    # 10.2 图标 / 菜单文案（只读快照）
+    # 10.2 图标 / 菜单文案（只读快照；NotifyIcon.Text 硬上限 63 字符）
+    $wakeSuffix = if ($st.ok -and $st.wakeLock) { ' · 防休眠' } else { '' }
     $text = if ($script:pendingUntil -gt $now) { "pi-shell · $($script:pendingLabel)" }
-      elseif ($st.ok) { "pi-shell · 引擎 $($st.count)/$($st.max)" }
+      elseif ($st.ok) { "pi-shell · 引擎 $($st.count)/$($st.max)$wakeSuffix" }
       else { 'pi-shell · 已停止（重连中）' }
+    if ($text.Length -gt 63) { $text = $text.Substring(0, 63) }
     $info = if ($script:pendingUntil -gt $now) { $script:pendingLabel }
-      elseif ($st.ok) { "引擎 $($st.count)/$($st.max)" }
+      elseif ($st.ok) { "引擎 $($st.count)/$($st.max)$(if ($st.wakeLock) { ' · 防休眠中（允许熄屏）' } else { '' })" }
       else { '引擎 · 已停止（点「重启」恢复）' }
     if ($text -ne $script:lastIconText) {
       $script:notifyIcon.Text = $text

@@ -31,7 +31,7 @@ function barPercent(rec) {
 }
 
 /** 剪贴板：先走 navigator.clipboard，被拒/不可用时回退 execCommand（与既有复制路径同口径） */
-async function copyText(text) {
+export async function copyText(text) {
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text);

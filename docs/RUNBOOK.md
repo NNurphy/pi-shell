@@ -1,7 +1,7 @@
 # RUNBOOK · 运行 / 排障 / 升级 / 回滚
 
-> 适用范围：pi-shell **v1.5.0**（对外版本号）· Windows 11 + Node 24 + 官方 pi 1.9.1
-> 最后更新：2026-12-12
+> 适用范围：pi-shell **v1.5.1**（对外版本号）· Windows 11 + Node 24 + 官方 pi 1.9.1
+> 最后更新：2026-12-14
 > 维护者：pi-shell maintainers
 >
 > 本文只写公仓运行时（`bridge/`、`web/`、`scripts/`）能直接执行的内容。开发期的端到端套件与证据脚本不随公仓发布。
@@ -15,7 +15,7 @@
 | 启动（控制台） | `node bridge/src/index.mjs`，浏览器开 `http://127.0.0.1:7788` | 1–2s 就绪 |
 | 启动（Windows 守护） | `scripts\start-pi-shell.cmd`（崩溃自愈 1s/2s/4s，5 分钟最多 3 次） | 1–2s 就绪 |
 | 完全重启（Windows） | `scripts\restart-pi-shell.cmd`（连守护窗口一起换掉） | 3–8s |
-| 单元测试 | `cd bridge && npm test` | < 60s（**422 例**，纯夹具） |
+| 单元测试 | `cd bridge && npm test` | < 60s（**449 例**，纯夹具） |
 | 日志占用检查 | `node scripts/rotate-logs.mjs --dry-run` | < 1s |
 | 日志整理 | `node scripts/rotate-logs.mjs`（默认 5MB × 保留 5 份） | < 1s |
 | 手机访问自检 | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\tailscale-setup.ps1` | < 5s（只读） |
@@ -78,7 +78,7 @@
 1. 停桥（关窗口 / `Ctrl+C` / 结束 node 进程）。
 2. 在 clone 目录 `git pull`。
 3. 重新启动；浏览器刷新一次。
-4. 升级后跑一次 `cd bridge && npm test`（应 422/422）。
+4. 升级后跑一次 `cd bridge && npm test`（应 449/449）。
 
 桥无状态；`~/.pi/agent` 不动。升级 pi 本身用 `pi update`。
 
@@ -93,7 +93,7 @@
    git clone --branch <上一个可用 tag> https://github.com/NNurphy/pi-shell
    ```
 
-3. `cd bridge && npm test`（应 422/422）。
+3. `cd bridge && npm test`（应 449/449）。
 4. 重新启动；浏览器刷新。
 5. `~/.pi/agent` 无需恢复（pi-shell 不写；pi 自身写 `settings.json` / `models-store.json` / `state/` / `sessions/` / `logs/`）。
 

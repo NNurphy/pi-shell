@@ -70,6 +70,7 @@ import { appendWithRotation, resolveLogLimits, rotateIfNeededAsync, DEFAULT_ROTA
 import { resolveProjectDir, sameProjectDir } from "./project-dir.mjs";
 import { buildSessionView, pickReadEngine, pickSessionEngine } from "./session-view.mjs";
 import { createProcessSnapshotProvider, createSessionTitleReader } from "./engine-stats.mjs";
+import { createWakeLockManager } from "./wake-lock.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE_ROOT = path.resolve(HERE, "..");
@@ -413,6 +414,7 @@ function createRpc(engine, cwd) {
   engine.extra?.extStatuses?.clear();
   instance.on("state", ({ from, to, pid }) => {
     noteEngineState(engine, to); // S1：streaming 记起点 / idle 时 touch（pin 与 linger）
+    syncWakeLock();
     log("info", "health_state_changed", { engine: engine.id, from, to, pid: pid ?? null });
     broadcast(engine, { type: "bridge_state", pi: piHealth(engine), from, to, session: sessionInfo(engine) });
   });
@@ -530,8 +532,15 @@ const pool = new EnginePool({
     attachCoordinator.forget(engine); // 引擎离池：连带丢掉排队目标/沉降计时器（防泄漏）
     engine.extra?.extStatuses?.clear(); // #70：引擎释放 → 旧灯不能再补给下一个连接
     disposeMcpShim(engine);
+    syncWakeLock();
   },
 });
+
+// #89：任务运行防休眠（仅 streaming/starting/busy 时阻止系统休眠，允许熄屏锁屏）
+const wakeLock = createWakeLockManager({ log });
+function syncWakeLock() {
+  return wakeLock.sync(pool.list());
+}
 
 // #80：启动时记一次回收策略（never 默认 / 显式 PI_SHELL_IDLE_MS 才 timed），便于事后审计
 log("info", "engine_idle_policy", {
@@ -666,6 +675,11 @@ async function buildEngineStats() {
     engines.map(async (engine) => {
       const sessionId = engine.sessionId;
       const snap = engine.rpc?.snapshot?.() ?? null;
+      // #87：刚 attach / 恢复中的引擎 rpc.lastGetState 可能还没到 → 用 claim 占位文件兜底，
+      // 否则资源列表这行既拿不到自定义标题，也匹配不到归属。
+      const sessionFile = engine.sessionFile ?? engine.claimedSessionFile ?? null;
+      // #49 同源：自定义标题（sessions-titles.json）优先，未命名才回落 .jsonl 首条消息摘要。
+      const customTitle = sessionFile ? titleStore.get(titleKeyOf(sessionFile)) : null;
       return {
         client: engine.owner ?? engine.id,
         id: engine.id,
@@ -675,7 +689,12 @@ async function buildEngineStats() {
         starting: snap?.starting === true,
         startingMs: snap?.startingMs ?? 0,
         sessionId: sessionId ?? null,
-        sessionTitle: await sessionTitles.title(engine.sessionFile, sessionId),
+        sessionTitle: customTitle ?? (await sessionTitles.title(sessionFile, sessionId)),
+        isCustomTitle: !!customTitle,
+        // #87：前端据此区分「标签页已关闭 · 后台闲置」(0) 与「打开中」(>0)
+        sseCount: engine.sseCount(),
+        // #87：项目短名/完整路径（浮层与资源面板共用，不用前端再猜）
+        cwd: engine.extra?.cwd ?? null,
         mcp: [...engine.mcp],
         piPid: engine.pid,
         rssMB: rss.get(engine.pid) ?? null,
@@ -694,7 +713,7 @@ async function buildEngineStats() {
     }),
   );
   const totalRssMB = Math.round(rows.reduce((sum, row) => sum + (row.rssMB ?? 0), 0) * 10) / 10;
-  return { ok: true, at: now, engines: rows, count: rows.length, max: MAX_ENGINES, totalRssMB };
+  return { ok: true, at: now, engines: rows, count: rows.length, max: MAX_ENGINES, totalRssMB, wakeLock: wakeLock.status() };
 }
 
 /** POST /api/engine/release {client}：用户主动释放一个引擎（资源面板「释放」） */
@@ -721,6 +740,7 @@ async function handleEngineRelease(req, res, headerClient) {
 
 // 桥退出时清掉所有 shim（进程被 kill 时 Windows 可能留目录，下次启动兜底）
 process.on("exit", () => {
+  wakeLock.disposeSync();
   for (const engine of pool.list()) disposeMcpShim(engine);
   // 会话记忆：exit 回调里不能 await，同步原子写一次，别丢最后 200ms 的刷新
   lastSessionByClient.flushSync();
@@ -868,6 +888,7 @@ const engineSweep = setInterval(() => {
   try {
     const removed = pool.sweep();
     if (removed.length) log("info", "engine_swept", { ids: removed, remaining: pool.size });
+    syncWakeLock();
   } catch (err) {
     log("warn", "engine_sweep_failed", { reason: err?.message });
   }
@@ -1137,6 +1158,7 @@ function healthBody(clientId) {
     engines: withEngineActivity(pool.snapshot()),
     engineCount: pool.size,
     maxEngines: MAX_ENGINES,
+    wakeLock: wakeLock.status(),
     mcp: {
       default: [...mcpShell.config.default],
       rules: mcpShell.config.rules.length,
@@ -2729,6 +2751,7 @@ async function attachSession(engine, sessionPath, { cancelledByPrecheck = false,
   const phases = { switchMs: 0, stateMs: 0, cwdMs: 0, leafMs: 0 };
   // v1.5.5：接管期间引擎看起来 idle 且可能没有 SSE → 标记 busy，防止 idle-sweep 把 switch_session 杀掉
   engine.beginBusy();
+  syncWakeLock();
   try {
     // 「离开旧会话」的这一刻就把尾巴清掉：此后产生的帧属于新会话（包括切换过程中已经开跑的那一轮，
     // 它是新会话的画面，不能丢）。放在 switch 之后清会把这份「本轮已开始」的头几帧也抹掉（bgUi A8）。
@@ -2779,6 +2802,7 @@ async function attachSession(engine, sessionPath, { cancelledByPrecheck = false,
     return { landed: null };
   } finally {
     engine.endBusy();
+    syncWakeLock();
   }
 }
 
@@ -3661,10 +3685,12 @@ async function restoreEngineSession(engine, clientId, memory) {
   // 否则 idleMs 短时 idle-sweep 会把正在 switch_session 的引擎 SIGTERM 掉，
   // 恢复只能以 engine_restore_failed PI_NOT_READY 收场（claim 已回 200，客户端等不到 engine_restored）。
   engine.beginBusy();
+  syncWakeLock();
   try {
     await restoreEngineSessionInner(engine, clientId, memory);
   } finally {
     engine.endBusy();
+    syncWakeLock();
   }
 }
 
@@ -4499,6 +4525,9 @@ async function shutdown(signal) {
   } catch (err) {
     log("warn", "shutdown_pi_stop_failed", { reason: err?.message });
   }
+  try {
+    await wakeLock.dispose();
+  } catch {}
   let pending = servers.length;
   for (const srv of servers) {
     srv.close(() => {

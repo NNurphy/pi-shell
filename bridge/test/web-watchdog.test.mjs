@@ -1,10 +1,11 @@
-// #71 B1 单测：SSE 看门狗判据（纯函数 + 可注入时钟，不需要浏览器/桥）
+// #71 B1 / #86 单测：SSE 看门狗判据（纯函数 + 可注入时钟，不需要浏览器/桥）
 //
-// 事故口径见 web/src/watchdog.js 文件头。这里只锁三件事：
-//   W1 阈值：streaming + 45s 无数据帧才算静默超时；44s 不算，非 streaming 永不算；
-//   W2 控制帧不算数据帧（bridge_state / resume / turn_changes …），只有数据帧能消警；
-//   W3 恢复冷却：首次判定立刻 due，冷却期内不再 due，冷却过后仍静默 → 再 due 一次（重试），
+// 事故口径见 web/src/watchdog.js 文件头。这里锁四件事：
+//   W1 阈值：streaming + 45s 无数据帧才算本地静默超时；44s 不算，非 streaming 永不算；
+//   W2 控制帧不算数据帧（bridge_state / resume / turn_changes / engine_health …），只有数据帧能消警；
+//   W3 冷却：首次判定立刻 due，冷却期内不再 due，冷却过后仍静默 → 再 due 一次（重试），
 //      数据帧到达即回到非静默。
+//   W4 #86 evaluateTransport：三个分支（重连 / 交给桥 / 不动），输入全部是桥给的事实。
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -16,6 +17,8 @@ import {
   silenceSince,
   evaluateSilence,
   createWatchdog,
+  evaluateTransport,
+  BRIDGE_SILENT_MS,
 } from "../../web/src/watchdog.js";
 
 const T0 = 1_700_000_000_000;
@@ -84,4 +87,42 @@ test("W3 冷却：首次立即 due → 冷却期不 due → 冷却后仍静默�
   const resumed = wd.evaluate(stream());
   assert.equal(resumed.silent, false);
   assert.equal(resumed.silentMs, 1000);
+});
+
+// ---------------- #86：传输层判据（引擎死活由桥判定，前端只判「该不该重连」）----------------
+
+test("W4a 分支1 重连：桥说引擎在干活（silentMs 新鲜）但这条 SSE 静默 >45s → needReconnect", () => {
+  assert.equal(BRIDGE_SILENT_MS, 90000);
+  const v = evaluateTransport({ streamingFromHealth: true, bridgeSilentMs: 12000, sseSilentMs: 45001 });
+  assert.equal(v.mode, "reconnect");
+  assert.equal(v.needReconnect, true);
+  assert.equal(v.reason, "sse-silent");
+  // 刚好 45s 还不算（严格大于阈值，与 W1a 的 >= 口径分开：这里是「这条连接」的判据）
+  assert.equal(evaluateTransport({ streamingFromHealth: true, bridgeSilentMs: 12000, sseSilentMs: 45000 }).needReconnect, false);
+  // 引擎刚动过但这条连接也刚有帧 → 什么都不做
+  assert.equal(evaluateTransport({ streamingFromHealth: true, bridgeSilentMs: 12000, sseSilentMs: 1000 }).mode, "none");
+});
+
+test("W4b 分支2 交给桥：桥说引擎 >=90s 没动 → needReconnect=false（前端不得自己判死）", () => {
+  const v = evaluateTransport({ streamingFromHealth: true, bridgeSilentMs: 90000, sseSilentMs: 200000 });
+  assert.equal(v.mode, "bridge");
+  assert.equal(v.needReconnect, false);
+  assert.equal(v.reason, "bridge-silent");
+  assert.equal(evaluateTransport({ streamingFromHealth: true, bridgeSilentMs: 89999, sseSilentMs: 200000 }).mode, "reconnect");
+});
+
+test("W4c 分支3 不动：本列非 streaming（这一轮结束了），或桥的事实缺失 → 一律不动作", () => {
+  assert.equal(evaluateTransport({ streamingFromHealth: false, bridgeSilentMs: 999999, sseSilentMs: 999999 }).mode, "none");
+  assert.equal(evaluateTransport({ streamingFromHealth: false, bridgeSilentMs: 0, sseSilentMs: 999999 }).needReconnect, false);
+  // 拿不到桥的活动事实（引擎行还没到）→ 不猜
+  const unknown = evaluateTransport({ streamingFromHealth: true, bridgeSilentMs: null, sseSilentMs: 999999 });
+  assert.equal(unknown.mode, "none");
+  assert.equal(unknown.reason, "bridge-unknown");
+  assert.equal(unknown.needReconnect, false);
+  assert.equal(evaluateTransport({}).mode, "none");
+});
+
+test("W4d engine_health 是桥的结论帧，不算数据帧（不能靠它清掉静默计时）", () => {
+  assert.equal(CONTROL_FRAME_TYPES.has("engine_health"), true);
+  assert.equal(isDataFrame({ type: "engine_health", verdict: "stalled" }), false);
 });

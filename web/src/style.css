@@ -294,6 +294,222 @@ button {
   white-space: nowrap;
 }
 
+/* #87：顶栏「引擎 N/M」从纯文本变按钮（1 步直达下拉浮层）；满池时用 danger 提示色 */
+.engines-btn {
+  height: 22px;
+  padding: 0 var(--sp-2);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  font-family: var(--font-ui);
+  cursor: pointer;
+}
+.engines-btn:hover,
+.engines-btn[aria-expanded="true"] {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+.engines-btn[data-full="1"] {
+  color: var(--danger);
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+/* ---- #87：引擎下拉浮层（锚定 #engines 下方；点外部 / Esc 关闭） ---- */
+.engines-popover {
+  position: fixed;
+  z-index: 40;
+  width: min(360px, 92vw);
+  max-height: min(60vh, 480px);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-4);
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  box-shadow: var(--e2);
+  overflow: auto;
+}
+.ep-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+.ep-count {
+  font: 600 var(--fs-label) / var(--lh-label) var(--font-ui);
+  color: var(--ink);
+}
+.ep-clean,
+.ep-detail,
+.capacity-clean,
+.capacity-later,
+.capacity-close,
+.engine-row-action {
+  height: 26px;
+  padding: 0 var(--sp-3);
+  font: var(--fs-micro) / 1 var(--font-ui);
+  color: var(--ink-2);
+  background: transparent;
+  border: 1px solid var(--line-control);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+}
+.ep-clean:hover:not(:disabled),
+.ep-detail:hover:not(:disabled),
+.capacity-clean:hover:not(:disabled),
+.capacity-later:hover:not(:disabled),
+.capacity-close:hover,
+.engine-row-action:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+.ep-clean:disabled,
+.capacity-clean:disabled,
+.engine-row-action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.ep-list,
+.capacity-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.engine-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+}
+.engine-row-main {
+  min-width: 0;
+}
+.engine-row-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: var(--fs-label) / var(--lh-label) var(--font-ui);
+  color: var(--ink);
+}
+.engine-row-title[data-custom="1"] {
+  font-weight: 600;
+}
+.engine-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--sp-2);
+  font: var(--fs-micro) / var(--lh-micro) var(--font-mono);
+  color: var(--ink-3);
+}
+.engine-row-sep {
+  color: var(--line-control);
+}
+.engine-row-proj {
+  color: var(--ink-2);
+}
+.engine-row-rss {
+  font: var(--fs-micro) / var(--lh-micro) var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.engine-row-action {
+  color: var(--danger);
+  border-color: var(--danger);
+  white-space: nowrap;
+}
+.engine-row-action:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.ep-status,
+.capacity-status {
+  margin: 0;
+  font: var(--fs-micro) / var(--lh-micro) var(--font-ui);
+  color: var(--ink-3);
+}
+.ep-status[data-kind="error"],
+.capacity-status[data-kind="error"] {
+  color: var(--danger);
+}
+.ep-empty {
+  padding: var(--sp-2) var(--sp-3);
+  font: var(--fs-micro) / var(--lh-micro) var(--font-ui);
+  color: var(--ink-3);
+}
+.ep-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--line);
+}
+
+/* ---- #87：满池就地引导弹窗 ---- */
+.capacity-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--scrim);
+}
+.capacity-box {
+  width: min(520px, 92vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-6);
+  background: var(--canvas);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  box-shadow: var(--e2);
+  overflow: auto;
+}
+.capacity-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+}
+.capacity-title {
+  margin: 0;
+  font: 600 var(--fs-h2) / var(--lh-h2) var(--font-ui);
+  color: var(--ink);
+}
+.capacity-head .grow,
+.capacity-head h2 {
+  flex: 1;
+}
+.capacity-close {
+  margin-left: auto;
+}
+.capacity-lead {
+  margin: 0;
+  font: var(--fs-sm) / var(--lh-sm) var(--font-ui);
+  color: var(--ink-2);
+}
+.capacity-actions {
+  display: flex;
+  justify-content: flex-start;
+}
+.capacity-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--line);
+}
+
 /* quiet 按钮：无边框，hover 出底 */
 .qbtn {
   height: 28px;
@@ -1528,6 +1744,21 @@ button {
   background: var(--danger-soft);
   border-left: 2px solid var(--danger);
 }
+/* #87：满池提示条里的「选择释放引擎…」入口（仅 claim 失败时由 JS 动态挂上） */
+.notice-action {
+  margin-left: var(--sp-3);
+  height: 22px;
+  padding: 0 var(--sp-3);
+  font: var(--fs-micro) / 1 var(--font-ui);
+  color: var(--danger);
+  background: transparent;
+  border: 1px solid var(--danger);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+}
+.notice-action:hover {
+  background: var(--surface-2);
+}
 
 /* ============================== Composer ============================== */
 
@@ -2655,12 +2886,42 @@ button {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.cmd-res-head .grow {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 .cmd-res-dur {
   flex: 0 0 auto;
-  margin-left: auto;
   font: var(--fs-micro) / 1 var(--font-mono);
   color: var(--ink-3);
   font-variant-numeric: tabular-nums;
+}
+/* #90：结果卡手动关闭（透明底无边框，hover/focus 才亮；触屏按 22px → 移动端放大到 40px） */
+.cmd-res-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-3);
+  font: var(--fs-sm) / 1 var(--font-ui);
+  cursor: pointer;
+}
+.cmd-res-close:hover,
+.cmd-res-close:focus-visible {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+@media (max-width: 820px) {
+  .cmd-res-close {
+    width: 40px;
+    height: 40px;
+  }
 }
 .cmd-res-body {
   margin-top: var(--sp-3);

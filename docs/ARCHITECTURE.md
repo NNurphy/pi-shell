@@ -1,7 +1,7 @@
 # ARCHITECTURE · 架构与代码地图
 
-> 适用范围：**pi-shell v1.5.0**（bridge + 原生 ESM 前端，运行于本机官方 pi 1.9.1）
-> 最后更新：2026-12-12（1.5.0 生效；26 条内置命令接管 + 通知/扩展交互 v2 + 引擎默认不自动回收 + 模型表只读磁盘，§21）
+> 适用范围：**pi-shell v1.5.1**（bridge + 原生 ESM 前端，运行于本机官方 pi 1.9.1）
+> 最后更新：2026-12-14（1.5.1 生效；顶栏引擎浮层/满池引导/释放零盲等 + `file:///` 链接解析 + 任务运行 Windows 防休眠 + `/reload` 结果卡可关闭/自动消失，§22）
 > 维护者：开发 Agent（下一任）
 >
 > **维护约定**：每次小版本发版（`x.Y.0`）必须更新本文的版本号与新增机制小节（见 `docs/RUNBOOK.md` §3）。
@@ -35,13 +35,14 @@ v1.0.x 的"每个浏览器标签页一个引擎"仍成立（一个标签页默�
 │   column.js  一列的全套状态：会话流 / Composer / 滚动 / SSE / 列表打开 / 本轮改动 / 列头          │
 │   list.js    会话列表：cwd 分组 + AGENT 板块 + 虚拟化 + 内存过滤                                  │
 │   render.js  条目 → DOM：thinking/工具折叠、工具耗时与嵌套、图片                                    │
-│   markdown.js / stream.js  MD 子集渲染 / 流式增量状态                                             │
+│   markdown.js / stream.js  MD 子集渲染（含 `file:///` 短标签解析） / 流式增量状态                    │
 └──▲────────────────────────┬──────────────────────────────┬──────────────────────────────────────┘
    │ ① SSE（每列一条）        │ ② HTTP /api/*（带 X-Pi-Shell-Client） │ ③ 静态 /src/*（CSP 在响应头）
    │ GET /api/events?client=  │                                       │
 ┌──┴────────────────────────▼───────────────────────────────────────▼──────────────────────────────┐
 │ bridge（Node ESM，零依赖）                                                                        │
 │   index.mjs       路由 / 静态 / SSE 广播 / 会话打开两段式编排 / 引擎重启 / 本轮改动接线 / 日志       │
+│   wake-lock.mjs   Windows 任务运行防休眠（ES_SYSTEM_REQUIRED，严禁 ES_DISPLAY_REQUIRED，stdin EOF 释放） │
 │   engines.mjs     引擎池：getOrCreate · own(claim) · release · sweep(never|timed) · sessionOwner(409) │
 │   rpc.mjs         spawn(process.execPath, cli.js) + JSONL 请求配对 + 崩溃退避重启                    │
 │   framing.mjs     只按 \n 切分 + 半行缓冲 + 32MiB 单行上限                                          │
@@ -783,3 +784,27 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 | 模型表只读磁盘 | `bridge/test/models-disk.test.mjs`(10) + `scripts/evidence/models-disk-api.mjs` | 全绿；9/9 |
 
 门禁：FULL `gate-<runId>.json` **20/22**（`unit` 400/400）+ `origin` / `sessionHeader` 各 **3 连 11/11** → `merge-check` PASS；`#80` / `#81` 两张治理卡按 maintainer 2026-12-12 决定留 targeted 证据（见 `CHANGELOG.md` v1.5.0 的豁免说明）。
+
+## 22. 资源交互优化 · ile:/// 解析 · 任务防休眠 · 结果卡收口（v1.5.1）
+
+### 22.1 引擎资源入口统一与释放零盲等
+
+- **桥侧观测**（ridge/src/index.mjs）：/api/engines/stats 优先取 	itleStore 自定义标题（回落 .jsonl 首条摘要），sessionFile 兜底取 claimedSessionFile，并增量返回 isCustomTitle、sseCount、cwd。
+- **统一纯函数与动作**（web/src/engines-ui.js）：顶栏 #engines 浮层、满池引导 #capacity-modal 与「资源」面板共用同一套排序（  标签页已关且非流式 → 1 其它标签页/后台流式 → 2 当前页列）与释放广播（BroadcastChannel("pi-shell-engines") + localStorage 兜底）。
+- **零盲等唤醒**：释放后立即清除本地阻塞并触发重认领（本页释放 / 跨标签页广播 / 页面切回可见 / health 看到空位）；已释放列发起新会话/打开会话前先 claim，不再误报忙碌或请求 404 的 session/view。
+
+### 22.2 ile:/// 链接短标签与双向路由
+
+- web/src/markdown.js 新增 parseFileUri() 与 ileLinkDisplayLabel()：解析 ile:/// 与 ile://localhost/，解码 %20 等百分号编码（Windows 路径去掉盘符前 / 并转 \），保留 #L... 行号锚点，收成文件名短标签并把解码后的真实路径写入 	itle 与 dataset.filePath。
+- web/src/main.js 拦截 .md-file-link 点击：命中当前列工作区内的相对路径 → 打开右侧文件面板并调用 previewFile() 原位预览；工作区外路径 → 调用 copyText() 复制真实本地路径并 toast 提示。
+
+### 22.3 Windows 任务运行防休眠
+
+- 模块：ridge/src/wake-lock.mjs（零第三方依赖），仅在 process.platform === "win32" 且未设 PI_SHELL_WAKE_LOCK=0 时启用。
+- **激活条件**：countActiveEngines() 仅统计 streaming / starting / usy 引擎，**idlePolicy=never 的闲置引擎不占锁**。
+- **零孤儿与省电边界**：按需拉起单个隐藏 PowerShell 进程，调用 SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED = 0x80000001)，**严禁传 ES_DISPLAY_REQUIRED（ x00000002）** 以允许熄屏锁屏；辅助进程阻塞在 [Console]::In.ReadLine()，桥空闲去抖（PI_SHELL_WAKE_LOCK_DELAY_MS 默认 5000ms）或桥崩溃/被杀造成 stdin EOF 时，在 inally 中调用 SetThreadExecutionState(0x80000000) 并退出。
+- **可见性**：/api/health 与 /api/engines/stats 增量返回 wakeLock 快照；web/src/main.js 的 #engines.title 与 scripts/tray-pi-shell.ps1（遵守 NotifyIcon.Text 63 字符上限）展示防休眠状态。
+
+### 22.4 命令结果卡关闭与自动消失
+
+- web/src/column.js showResultCard()：所有 .cmd-result 头部右侧固定渲染关闭按钮 [data-role=cmd-result-close]，点击通过 dismissResultCard() 清理计时器、移出 esultCards 并移除 DOM；支持 utoDismissMs（mouseenter 暂停、mouseleave 按剩余时间恢复），/reload（ction==="restart"）传入 6000ms。

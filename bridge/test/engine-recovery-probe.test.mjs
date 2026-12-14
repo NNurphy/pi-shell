@@ -133,6 +133,18 @@ test("假活引擎：连接时探活超时 → 只换这一列子进程并广播
     const muted = await waitFor(async () => ({ ok: readLog(fixture.fakeLog).includes('"event":"muted"') }), { ms: 8000, step: 50 });
     assert.equal(muted.ok, true, "假引擎未进入 mute 状态");
 
+    // #86：/api/health 的每列行要带引擎活动事实（前端判据的唯一输入，只翻译不推断）
+    const rowA = (await healthOf(port))?.engines?.[0];
+    assert.ok(rowA, "health.engines 缺行");
+    assert.equal(typeof rowA.lastActivityAt, "number", `lastActivityAt 应为 ms 数：${JSON.stringify(rowA)}`);
+    assert.equal(typeof rowA.silentMs, "number", `silentMs 应为数：${JSON.stringify(rowA)}`);
+    assert.equal(typeof rowA.pending, "number", `pending 应为数：${JSON.stringify(rowA)}`);
+    assert.ok(rowA.silentMs >= 0 && rowA.lastActivityAt > 0, `活动字段取值不合理：${JSON.stringify(rowA)}`);
+    await sleep(1200);
+    const rowB = (await healthOf(port))?.engines?.[0];
+    assert.ok(rowB.silentMs > rowA.silentMs, `silentMs 应随时间增长（${rowA.silentMs} → ${rowB.silentMs}）`);
+    assert.equal(rowB.lastActivityAt, rowA.lastActivityAt, "没有新活动时 lastActivityAt 不应变");
+
     // 连接建立 → 5s 探活超时 → 换掉这一列子进程
     sse = openSse(port);
     const restarted = await waitFor(
@@ -178,6 +190,20 @@ test("假活引擎：连接时探活超时 → 只换这一列子进程并广播
       { ms: 15000, step: 100 },
     );
     assert.equal(stateFrame.ok, true, `SSE 未收到新 pid 的 bridge_state（收到 pid=${stateFrame.pid}，期望 ${healed.pid}）`);
+
+    // #86：桥在判定那一刻把结论原样播给页面（事件驱动，不是定时帧）
+    const stalled = sse.frames.find((f) => f?.type === "engine_health" && f?.verdict === "stalled");
+    assert.ok(stalled, `SSE 未收到 engine_health/stalled（帧：${JSON.stringify(sse.frames.filter((f) => f?.type === "engine_health"))}）`);
+    assert.equal(stalled.pid, pid0, "stalled 帧要带被重启的旧 pid");
+    assert.equal(typeof stalled.silentMs, "number", `stalled.silentMs 应为数：${JSON.stringify(stalled)}`);
+    assert.ok(typeof stalled.state === "string" && stalled.state.length > 0, `stalled.state 应为判活那一刻的状态字符串：${JSON.stringify(stalled)}`);
+    assert.equal(typeof stalled.at, "number", "stalled.at 应为 ms 时间戳");
+    const recoveredFrame = sse.frames.find((f) => f?.type === "engine_health" && f?.verdict === "recovered");
+    assert.ok(recoveredFrame, "SSE 未收到 engine_health/recovered");
+    assert.equal(recoveredFrame.pid, healed.pid, "recovered 帧要带新 pid");
+    const healthAfter = (await healthOf(port))?.engines?.[0];
+    assert.ok(healthAfter?.pending === 0 || Number.isInteger(healthAfter?.pending), `pending 应为整数：${JSON.stringify(healthAfter)}`);
+    assert.ok(healthAfter.lastActivityAt > 0 && healthAfter.silentMs < 10000, `新引擎的活动应新鲜：${JSON.stringify(healthAfter)}`);
 
     // 恢复后的引擎能真的答话：/api/models 有表（表非空 = 引擎在回应 get_available_models）
     const models = await (await fetch(`http://127.0.0.1:${port}/api/models`, { cache: "no-store" })).json();
