@@ -212,9 +212,9 @@ test("sessionOwner：大小写不敏感 + 排除自己 + 认领中的占位也�
   const a = pool.getOrCreate("a");
   const b = pool.getOrCreate("b");
   a.rpc.lastGetState.sessionFile = "C:\\work\\user\\sessions\\One.JSONL";
-  assert.equal(pool.sessionOwner("C:/work/user/sessions/one.jsonl"), a);
+  assert.equal(pool.sessionOwner("c:/work/user/sessions/one.jsonl"), a);
   assert.equal(pool.sessionOwner("C:\\work\\user\\sessions\\one.jsonl", { except: "a" }), null);
-  assert.equal(pool.sessionOwner("C:\\work\\user\\SESSIONS\\ONE.JSONL", { except: b.id }), a);
+  assert.equal(pool.sessionOwner("C:\\WORK\\USER\\SESSIONS\\ONE.JSONL", { except: b.id }), a);
 
   b.extra.claim = "C:\\tmp\\claim.jsonl"; // attach 还没完成的占位
   assert.equal(pool.sessionOwner("C:/tmp/CLAIM.jsonl"), b);

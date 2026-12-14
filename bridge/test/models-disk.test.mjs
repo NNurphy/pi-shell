@@ -41,7 +41,7 @@ function writeDiskFixture(dir, { extraStore = {} } = {}) {
     deepseek: {
       models: [
         {
-          id: "deepseek-chat",
+          id: "deepseek-flash",
           name: "DeepSeek V4.1 Flash",
           provider: "deepseek",
           reasoning: true,
@@ -108,9 +108,9 @@ test("C1 listDiskModels：只输出有凭据的 provider（loaded 默认 false +
 
   const usable = listDiskModels({ agentDir: dir });
   assert.deepEqual([...new Set(usable.map((m) => m.provider))], ["deepseek"], "只留有凭据的 provider");
-  assert.deepEqual(usable.map((m) => m.id), ["deepseek-chat", "deepseek-v4-pro"]);
+  assert.deepEqual(usable.map((m) => m.id), ["deepseek-flash", "deepseek-v4-pro"]);
 
-  const flash = usable.find((m) => m.id === "deepseek-chat");
+  const flash = usable.find((m) => m.id === "deepseek-flash");
   assert.equal(flash.name, "DeepSeek V4.1 Flash");
   assert.equal(flash.reasoning, true);
   assert.equal(flash.contextWindow, 1000000);
@@ -140,7 +140,7 @@ test("C1b 文件缺失 / 解析失败 → 空数组 + warn（不抛，端点照�
   assert.ok(events.some((e) => e.event === "models_store_unreadable"), "坏 JSON 要打 warn models_store_unreadable");
 
   // 端点：磁盘空 + 引擎就绪 → 仍然 200（warming=true，前端退避重试）
-  const engine = fakeEngine({ state: "idle", models: [{ provider: "deepseek", id: "deepseek-chat" }] });
+  const engine = fakeEngine({ state: "idle", models: [{ provider: "deepseek", id: "deepseek-flash" }] });
   const { sent, send } = collect();
   const body = await respondModels(engine, { listDisk: diskOf(empty, true), fetchModels: (t) => t.rpc.request("get_available_models"), send, ...noRetry });
   assert.equal(sent[0].status, 200);
@@ -156,7 +156,7 @@ test("C2 引擎 not-ready → /api/models 200 + 磁盘清单 + 全部 loaded:fal
   invalidateModelsConfig();
 
   for (const state of ["not_started", "starting", "crashed", "failed", "stopping"]) {
-    const engine = fakeEngine({ state, models: [{ provider: "deepseek", id: "deepseek-chat" }] });
+    const engine = fakeEngine({ state, models: [{ provider: "deepseek", id: "deepseek-flash" }] });
     const { sent, send } = collect();
     const body = await respondModels(engine, {
       listDisk: diskOf(dir, false),
@@ -200,7 +200,7 @@ test("C2b 引擎 ready 且表里有 2 个 → 这 2 个 loaded:true，其余 loa
   const engine = fakeEngine({
     state: "idle",
     models: [
-      { provider: "deepseek", id: "deepseek-chat", name: "DeepSeek V4.1 Flash" },
+      { provider: "deepseek", id: "deepseek-flash", name: "DeepSeek V4.1 Flash" },
       { provider: "deepseek", id: "deepseek-v4-pro" },
     ],
   });
@@ -213,7 +213,7 @@ test("C2b 引擎 ready 且表里有 2 个 → 这 2 个 loaded:true，其余 loa
   });
   assert.equal(sent[0].status, 200);
   assert.deepEqual(body.models.map((m) => `${m.id}:${m.loaded}`), [
-    "deepseek-chat:true",
+    "deepseek-flash:true",
     "deepseek-v4-pro:true",
     "claude-fable-5:false",
   ]);
@@ -262,7 +262,7 @@ test("C3 ⟳（/api/models/reload）重启桩计数 = 0（核心）+ added/remov
   invalidateModelsConfig();
 
   const restartCalls = { n: 0 };
-  const engine = fakeEngine({ state: "idle", models: [{ provider: "deepseek", id: "deepseek-chat" }] });
+  const engine = fakeEngine({ state: "idle", models: [{ provider: "deepseek", id: "deepseek-flash" }] });
   // 故意把一个 restartEngine 塞进 deps：编排里没有这条依赖 → 必须一次都不被调用
   const deps = {
     listDisk: diskOf(dir, false),
@@ -280,7 +280,7 @@ test("C3 ⟳（/api/models/reload）重启桩计数 = 0（核心）+ added/remov
   assert.equal(first.added, 2, "第一次重读：磁盘 2 个全是新增");
   assert.equal(first.removed, 0);
   assert.equal(first.needsEngineRestart, false, "provider 在引擎表里 → 纯判定 false");
-  assert.deepEqual(first.models.map((m) => `${m.id}:${m.loaded}`), ["deepseek-chat:true", "deepseek-v4-pro:false"]);
+  assert.deepEqual(first.models.map((m) => `${m.id}:${m.loaded}`), ["deepseek-flash:true", "deepseek-v4-pro:false"]);
 
   // 第二次：磁盘没变 → added/removed 都为 0（不重复计数）
   const second = await reloadModels(engine, deps);
@@ -291,7 +291,7 @@ test("C3 ⟳（/api/models/reload）重启桩计数 = 0（核心）+ added/remov
   // 磁盘删掉一个 deepseek 模型 + 加一个新模型 → removed=1 / added=1
   writeDiskFixture(dir, {});
   const store = JSON.parse(fs.readFileSync(path.join(dir, "models-store.json"), "utf8"));
-  store.deepseek.models = [{ id: "deepseek-chat", name: "DeepSeek V4.1 Flash", provider: "deepseek" }];
+  store.deepseek.models = [{ id: "deepseek-flash", name: "DeepSeek V4.1 Flash", provider: "deepseek" }];
   store.deepseek.models.push({ id: "deepseek-v5", name: "DeepSeek V5", provider: "deepseek" });
   writeJson(dir, "models-store.json", store);
   invalidateModelsConfig();
@@ -299,7 +299,7 @@ test("C3 ⟳（/api/models/reload）重启桩计数 = 0（核心）+ added/remov
   assert.equal(restartCalls.n, 0, "磁盘变化也绝不重启");
   assert.equal(third.added, 1);
   assert.equal(third.removed, 1);
-  assert.deepEqual(third.models.map((m) => m.id), ["deepseek-chat", "deepseek-v5"]);
+  assert.deepEqual(third.models.map((m) => m.id), ["deepseek-flash", "deepseek-v5"]);
 });
 
 test("C3b ⟳ 在引擎 not-ready 时也照常重读磁盘（engine=not-ready，不 5xx、不重启）", async () => {
@@ -344,7 +344,7 @@ test("C4 凭据过滤不回归：没有 auth 的 provider 不出现（环境变�
     });
     assert.equal(sent[0].status, 200);
     assert.ok(body.models.every((m) => m.provider === "deepseek"), "openai/fake/relay 没有凭据 → 不出现");
-    assert.deepEqual(body.models.map((m) => m.id), ["deepseek-chat", "deepseek-v4-pro"]);
+    assert.deepEqual(body.models.map((m) => m.id), ["deepseek-flash", "deepseek-v4-pro"]);
   } finally {
     if (prevOpenai === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = prevOpenai;
@@ -376,7 +376,7 @@ test("C5 响应里不含任何 key 明文（auth.json / credentials.env 两路�
   invalidateModelsConfig();
 
   const { sent, send } = collect();
-  const engine = fakeEngine({ state: "idle", models: [{ provider: "deepseek", id: "deepseek-chat" }] });
+  const engine = fakeEngine({ state: "idle", models: [{ provider: "deepseek", id: "deepseek-flash" }] });
   const body = await respondModels(engine, {
     all: true,
     listDisk: diskOf(dir, true),
@@ -398,7 +398,7 @@ test("C5 响应里不含任何 key 明文（auth.json / credentials.env 两路�
   const text = JSON.stringify({ body, reloadBody });
   assert.equal(text.includes(SECRET_DEEPSEEK), false, "deepseek key 明文泄露");
   assert.equal(text.includes(SECRET_ENV_ONLY), false, "credentials.env key 明文泄露");
-  assert.equal(SECRET_RE.test(text), false, "响应里出现 API-key 形式明文");
+  assert.equal(SECRET_RE.test(text), false, "响应里出现 sk- 形式明文");
 });
 
 test("辅助：markLoaded 只打标不删项（引擎表里没有也留在清单里）", () => {

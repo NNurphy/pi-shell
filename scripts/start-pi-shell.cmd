@@ -23,8 +23,7 @@ rem --- Loopback proxy bypass (P0, 2026-12-04) --------------------------------
 rem Pi settings.json sets httpProxy (Clash 7897) -> HTTP_PROXY/HTTPS_PROXY in env
 rem plus a global proxy dispatcher. Without NO_PROXY every 127.0.0.1 call
 rem (bridge 7788 and local status endpoints) is tunnelled through the proxy and
-rem fails, which shows up as a red / offline status light while the daemon is
-rem actually healthy.
+rem fails, which shows up as a red / offline status light while the daemon is actually healthy.
 rem Keep loopback out of the proxy; non-loopback traffic is untouched.
 if not defined NO_PROXY set "NO_PROXY=localhost,127.0.0.1,::1"
 echo "%NO_PROXY%" | findstr /i /c:"127.0.0.1" >nul || set "NO_PROXY=%NO_PROXY%,127.0.0.1,localhost,::1"

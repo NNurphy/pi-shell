@@ -263,7 +263,7 @@ const SETTINGS_FIXTURE = {
   $schema: "https://pi.dev/schemas/settings.schema.json",
   httpProxy: "http://127.0.0.1:7897",
   defaultProvider: "deepseek",
-  defaultModel: "deepseek-chat",
+  defaultModel: "deepseek-flash",
   cacheWarming: "idle",
   compaction: { enabled: true, reserveTokens: 40000, keepRecentTokens: 20000 },
   lastChangelogVersion: "1.5.0",
@@ -311,12 +311,12 @@ test("settings-set：enabledModels 用 JSON 数组字符串写入，非法值 �
   const agentDir = mkAgentDir(t, SETTINGS_FIXTURE);
   const ok = await execBuiltin({
     name: "settings-set",
-    args: ["enabledModels", '["deepseek/deepseek-chat","anthropic/claude"]'],
+    args: ["enabledModels", '["deepseek/deepseek-flash","anthropic/claude"]'],
     agentDir,
   });
   assert.equal(ok.status, 200, JSON.stringify(ok.body));
   assert.deepEqual(readJson(path.join(agentDir, "settings.json")).enabledModels, [
-    "deepseek/deepseek-chat",
+    "deepseek/deepseek-flash",
     "anthropic/claude",
   ]);
 
@@ -351,11 +351,11 @@ test("settings-set：白名单外的键 → 400 BAD_REQUEST（httpProxy 等不�
 
 test("scoped-models-set：写 settings.enabledModels（等价 /scoped-models）", async (t) => {
   const agentDir = mkAgentDir(t, SETTINGS_FIXTURE);
-  const res = await execBuiltin({ name: "scoped-models-set", args: ["deepseek/deepseek-chat", "openai/gpt-5"], agentDir });
+  const res = await execBuiltin({ name: "scoped-models-set", args: ["deepseek/deepseek-flash", "openai/gpt-5"], agentDir });
   assert.equal(res.status, 200, JSON.stringify(res.body));
   assert.equal(res.body.kind, "scoped-models-set");
   assert.deepEqual(readJson(path.join(agentDir, "settings.json")).enabledModels, [
-    "deepseek/deepseek-chat",
+    "deepseek/deepseek-flash",
     "openai/gpt-5",
   ]);
 });
@@ -527,7 +527,7 @@ test("bug：报告落盘、五段齐全、fake key/token 被脱敏（redactions 
     path.join(logDir, "bridge.log"),
     [
       "2026-01-01T00:00:00Z|info|start",
-      `2026-01-01T00:00:01Z|warn|api_key=${"s" + "k-" + "A1b2C3d4E5f6G7h8"}`,
+      `2026-01-01T00:00:01Z|warn|api_key=${"sk-" + "A1b2C3d4E5f6G7h8"}`,
       "2026-01-01T00:00:02Z|info|token=supersecretvalue",
       "2026-01-01T00:00:03Z|info|Authorization: Bearer abcdef1234567890",
       "2026-01-01T00:00:04Z|info|tailline",
@@ -562,7 +562,7 @@ test("bug：报告落盘、五段齐全、fake key/token 被脱敏（redactions 
   assert.ok(text.includes("1.7.4") && text.includes("1.9.1") && text.includes("col-1"));
   assert.ok(text.includes("pid：4321") && text.includes("fake/model-boot"), "引擎状态同 /api/health 口径");
   assert.ok(redactions >= 2, `redactions 应 ≥ 2（实得 ${redactions}）`);
-  assert.equal(/s[k]-A1b2C3d4E5f6G7h8/.test(text), false, "API-key 类 key 必须被抹掉");
+  assert.equal(/sk-A1b2C3d4E5f6G7h8/.test(text), false, "sk- 类 key 必须被抹掉");
   assert.equal(/supersecretvalue/.test(text), false, "token 值必须被抹掉");
   assert.equal(/abcdef1234567890/.test(text), false, "Bearer 值必须被抹掉");
   assert.ok(text.includes("***"));

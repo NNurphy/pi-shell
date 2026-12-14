@@ -67,7 +67,7 @@ test("key 归一：绝对路径 + Windows 小写；空值 → \"\"", () => {
   if (process.platform === "win32") {
     assert.equal(key, path.resolve(PROJ_A).toLowerCase());
     // 大小写不同的同一目录 → 同一个 key（否则同一个项目会分裂成两条记忆）
-    assert.equal(normalizeCwdKey("C:\\work\\user\\Proj-A"), normalizeCwdKey("C:/work/user/proj-a"));
+    assert.equal(normalizeCwdKey("C:\\work\\user\\Proj-A"), normalizeCwdKey("c:/work/user/proj-a"));
   } else {
     assert.equal(normalizeCwdKey("/tmp/Proj-A"), path.resolve("/tmp/Proj-A"));
     assert.notEqual(normalizeCwdKey("/tmp/Proj-A"), normalizeCwdKey("/tmp/proj-a"));
@@ -208,7 +208,7 @@ test("加载：从 sidecar 读回（含 ISO at / 坏记录跳过 / key 大小写
     true,
   );
   // 大小写不同的 cwd 命中同一条记忆
-  assert.deepEqual(loaded.get("C:/work/user/proj-a".toUpperCase()).servers, ["codegraph"]);
+  assert.deepEqual(loaded.get("c:/work/user/proj-a".toUpperCase()).servers, ["codegraph"]);
 });
 
 test("损坏容错：非 JSON / 缺 projects / 文件不存在 → 空表，不抛", () => {

@@ -168,7 +168,7 @@ test("缓存：第二次扫描命中缓存；文件变化后失效", async () =>
 test("?q= 过滤：命中 title / lastSnippet / 项目名，不命中则整组消失", async () => {
   const root = newRoot();
   const dir = await makeDir(root, "--C--work-user-demo-app--");
-  await writeSession(dir, "i.jsonl", sessionLines({ user: "帮我看 DEMO 岗位", answer: "已筛出 12 条" }));
+  await writeSession(dir, "i.jsonl", sessionLines({ user: "帮我看 BOSS 岗位", answer: "已筛出 12 条" }));
   await writeSession(dir, "j.jsonl", sessionLines({ user: "另一个话题", answer: "无关内容" }));
   const idx = new SessionIndex({ sessionsDir: root });
 

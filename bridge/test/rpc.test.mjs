@@ -151,7 +151,7 @@ test("MODEL_PASSTHROUGH：provider/model 给了才加 --provider/--model，未�
   assert.deepEqual(makeRpc({ provider: "   ", model: "\t" }).args(), ["--mode", "rpc"]);
   assert.deepEqual(makeRpc({ provider: null, model: undefined }).args(), ["--mode", "rpc"]);
   // 只给一个也只加一个
-  assert.deepEqual(makeRpc({ model: "deepseek-chat" }).args(), ["--mode", "rpc", "--model", "deepseek-chat"]);
+  assert.deepEqual(makeRpc({ model: "deepseek-flash" }).args(), ["--mode", "rpc", "--model", "deepseek-flash"]);
   assert.deepEqual(makeRpc({ provider: "bailian-token-plan" }).args(), [
     "--mode",
     "rpc",

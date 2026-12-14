@@ -2712,7 +2712,7 @@ function applySessionCwd(engine, cwd, sessionFile) {
  * 接管/重连的 leafId：直读会话文件（与「只读浏览」同一个解析器 readSessionEntries）。
  *
  * 为什么（PLAN §2 #45）：`get_entries` 的 RPC 响应是「一行装下全部 entries」，受 JSONL 单行上限
- * 约束（framing.mjs：默认 32MiB，PI_SHELL_MAX_LINE_BYTES 可调小到 1MiB）。大会话（约 8.7MiB、
+ * 约束（framing.mjs：默认 32MiB，PI_SHELL_MAX_LINE_BYTES 可调小到 1MiB）。大会话（demo-app 8.7MiB、
  * 87% 是 base64 图片，且会继续涨）超限就被整行丢弃 → 桥等 30s 后判 TIMEOUT → 接管失败；而
  * 「只读浏览」因为本来就直读文件，始终能看 —— 这正是「内容能看、接管失败」的根因。
  * 把接管落到同一条直读路径上，接管就与会话体积解耦；`get_entries` 只留给增量（?since=）/重放。

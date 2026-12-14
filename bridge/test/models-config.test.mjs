@@ -124,11 +124,11 @@ test("③ 返回结构不含 key 明文（auth.json / credentials.env / 注入�
   assert.equal(providers.has("openai"), false, "注入的 env 不得让 openai 变成已配置");
   const cfg = getModelsConfig({ agentDir: agent, env, force: true });
   const annotated = annotateModels(
-    [{ provider: "deepseek", id: "deepseek-chat", baseUrl: "https://api.deepseek.com" }],
+    [{ provider: "deepseek", id: "deepseek-flash", baseUrl: "https://api.deepseek.com" }],
     cfg.providers,
   );
 
-  // 所有可序列化的返回值都不得含 key 明文 / API-key 前缀 / 长 base64
+  // 所有可序列化的返回值都不得含 key 明文 / sk- 前缀 / 长 base64
   const payloads = [
     JSON.stringify(sorted(providers)),
     JSON.stringify(sorted(cfg.providers)),
@@ -141,7 +141,7 @@ test("③ 返回结构不含 key 明文（auth.json / credentials.env / 注入�
     for (const secret of [SECRET_AUTH, SECRET_ENV, SECRET_FILE]) {
       assert.equal(text.includes(secret), false, `返回值泄露了 key：${text.slice(0, 120)}`);
     }
-    assert.equal(/s[k]-[A-Za-z0-9-]{6,}/.test(text), false, "返回值含 API-key 形式的明文");
+    assert.equal(/s[k]-[A-Za-z0-9-]{6,}/.test(text), false, "返回值含 sk- 形式的明文");
     assert.equal(/[A-Za-z0-9+/]{40,}={0,2}/.test(text), false, "返回值含长 base64 段");
   }
 });
@@ -207,7 +207,7 @@ test("⑤ 全量返回：每项都带 configured，默认过滤 == 只留 true",
 
   const raw = [
     { provider: "anthropic", id: "claude-fable-5", name: "Claude Fable 5" },
-    { provider: "deepseek", id: "deepseek-chat", name: "DeepSeek V4.1 Flash" },
+    { provider: "deepseek", id: "deepseek-flash", name: "DeepSeek V4.1 Flash" },
     { provider: "deepseek", id: "deepseek-pro", name: "DeepSeek V4 Pro" },
     { provider: "openai", id: "gpt-x", name: "GPT X" },
   ];

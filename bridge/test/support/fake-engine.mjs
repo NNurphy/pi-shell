@@ -59,7 +59,7 @@
  *   {"op":"settle"}                       → agent_settled
  *   {"op":"error","message":"…"}          → error（流式中再补 turn_end/agent_end/agent_settled）
  *   {"op":"pause"} / {"op":"resume"}      → 暂停/恢复消费控制文件（暂停期间的指令不丢，恢复后再执行）
- *   {"op":"ext-status","statusKey":"ext-b","statusText":"…"}
+ *   {"op":"ext-status","statusKey":"ext-a","statusText":"…"}
  *                                          → extension_ui_request/setStatus（省略 statusText = 清除该 key）
  *   {"op":"ext-dialog","method":"select","id":"ui-1","title":"…","options":[…],
  *     "message"…,"prefill"…,"placeholder"…,"timeout"…}
