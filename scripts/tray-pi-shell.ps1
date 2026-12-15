@@ -4,7 +4,7 @@
   双击桌面快捷方式（pi-shell.lnk 指向本脚本）后：
     - 无常驻终端窗口（自隐藏宿主控制台；supervisor cmd 以 Hidden 拉起）
     - 右下角托盘 LOGO（web\icons\pi-shell.ico，随系统浅/深色主题切换）
-    - tooltip 实时显示引擎数（GET /api/engines/stats 只读轮询，2s ≤ 5s）
+    - tooltip 实时显示引擎数（GET /api/health 轻量只读轮询，2.5s，零子进程）
     - 右键菜单：引擎数信息项 / 打开页面 / 重启 / 停止
 
   #71（2026-12-11 睡眠恢复事故）三条硬口径：
@@ -381,20 +381,23 @@ function PLog([string]$msg) {
   } catch { }
 }
 PLog 'poller running'
+$lastSig = ''
+$lastLogAt = 0L
 while ($true) {
   try {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $ok = $false; $count = -1; $max = -1; $wake = $false
   try {
-    $resp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 1 "http://127.0.0.1:$Port/api/engines/stats"
+    $resp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 1 "http://127.0.0.1:$Port/api/health"
     $j = $resp.Content | ConvertFrom-Json
-    $count = [int]$j.count; $max = [int]$j.max; $ok = $true
+    $count = [int]$j.engineCount; $max = [int]$j.maxEngines; $ok = $true
     if ($null -ne $j.wakeLock -and $j.wakeLock.active -eq $true) { $wake = $true }
   } catch { $ok = $false }
   $sw.Stop()
+  $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   $state.ok = $ok; $state.count = $count; $state.max = $max; $state.wakeLock = $wake
   $state.latencyMs = [int]$sw.ElapsedMilliseconds
-  $state.at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $state.at = $nowMs
   $state.samples = [int]$state.samples + 1
   # 信号文件（30s 外视为陈旧；消费即删）
   try {
@@ -405,7 +408,7 @@ while ($true) {
       if ($raw) {
         $parts = $raw -split '\|'
         if ($parts.Length -ge 2) {
-          $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [long]$parts[1]
+          $age = $nowMs - [long]$parts[1]
           if ($age -ge 0 -and $age -lt $FreshMs) {
             $state.signalName = [string]$parts[0]
             $state.signalArg = if ($parts.Length -ge 3) { [string]$parts[2] } else { '' }
@@ -417,13 +420,18 @@ while ($true) {
       }
     }
   } catch { }
-  if ($ok) { PLog ("tray sample engines={0}/{1} health=ok" -f $count, $max) }
-  else { PLog ("tray sample engines=-/- health=down latency={0}ms" -f $state.latencyMs) }
+  $sig = "$ok|$count|$max|$wake"
+  if ($sig -ne $lastSig -or ($nowMs - $lastLogAt) -ge 60000) {
+    $lastSig = $sig
+    $lastLogAt = $nowMs
+    if ($ok) { PLog ("tray sample engines={0}/{1} wake={2} health=ok" -f $count, $max, ([int]$wake)) }
+    else { PLog ("tray sample engines=-/- health=down latency={0}ms" -f $state.latencyMs) }
+  }
   } catch {
     # 后台线程绝不允许「静默死掉」：死了托盘就再也不更新、也不读信号（等于回到 #71 的病态）
     try { PLog ("poller error: " + $_.Exception.Message) } catch { }
   }
-  Start-Sleep -Milliseconds 1200
+  Start-Sleep -Milliseconds 2500
 }
 '@
 

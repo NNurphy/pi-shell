@@ -1,7 +1,7 @@
 # ARCHITECTURE · 架构与代码地图
 
-> 适用范围：**pi-shell v1.5.1**（bridge + 原生 ESM 前端，运行于本机官方 pi 1.9.1）
-> 最后更新：2026-12-14（1.5.1 生效；顶栏引擎浮层/满池引导/释放零盲等 + `file:///` 链接解析 + 任务运行 Windows 防休眠 + `/reload` 结果卡可关闭/自动消失，§22）
+> 适用范围：**pi-shell v2.0.0**（重构精简版：bridge + 原生 ESM 前端，运行于本机官方 pi 1.9.1）
+> 最后更新：2026-12-16（2.0.0 生效；代码量净减 46.6%、10× 性能治理、通用三层长等待保活、桌面弹窗防整屏/输入框拖拽调高/侧栏一键收起，§23）
 > 维护者：开发 Agent（下一任）
 >
 > **维护约定**：每次小版本发版（`x.Y.0`）必须更新本文的版本号与新增机制小节（见 `docs/RUNBOOK.md` §3）。
@@ -808,3 +808,44 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 ### 22.4 命令结果卡关闭与自动消失
 
 - web/src/column.js showResultCard()：所有 .cmd-result 头部右侧固定渲染关闭按钮 [data-role=cmd-result-close]，点击通过 dismissResultCard() 清理计时器、移出 esultCards 并移除 DOM；支持 utoDismissMs（mouseenter 暂停、mouseleave 按剩余时间恢复），/reload（ction==="restart"）传入 6000ms。
+
+---
+
+## 23. 2.0 重构精简与单一真源地图（v2.0.0）
+
+> 2.0 将全部产品代码从 `32,950` 行精简至 **`17,605` 行（`-46.6%`）**，消除历史重复实现与多层样式覆写。后续开发必须遵守下列单一真源契约：
+
+### 23.1 单一真源模块表
+
+| 职责 | 唯一真源 | 约束 |
+|---|---|---|
+| HTTP 响应 / JSON 解析 / 超时 | `bridge/src/http-utils.mjs` | 统一走公共 helper，不重复写响应包装 |
+| 原子 JSON 持久化（tmp+rename） | `bridge/src/json-store.mjs` | 所有配置/记忆/标题持久化共用 |
+| 前端 DOM / 路径 / 复制 / API 请求 | `web/src/dom.js` | 各前端模块共享，不再各自复制 |
+| 右侧抽屉面板（树 / 文件 / Diff / 变更） | `web/src/panels.js` | 独立于 `main.js` |
+| 新会话 / 重定位双轨目录选择器 | `web/src/picker.js` | 独立于 `main.js` |
+| 工具命令摘要（实时与历史共用） | `web/src/render.js#toolCommand` | 实时流与历史渲染复用同一摘要逻辑 |
+| 扩展状态灯与引擎资源排序/释放 | `bridge/src/ext-status.mjs`、`web/src/engines-ui.js` | 顶栏浮层 / 满池弹窗 / 资源面板共用 |
+| 样式层（零重复覆写） | `web/src/tokens.css` + `web/src/style.css` | 按单一组件段落原地维护，严禁硬编码色值 |
+
+### 23.2 性能 10× 治理清单
+
+1. **桥零流式写盘风暴**：`bridge/src/index.mjs` 使用 `createBufferedLogger()` 异步批量刷盘，跳过高频流式 `message_update` 逐条日志与正常 200 `/api/health` 日志（500 条日志事件循环 `447ms → 1.16ms`，**386× 加速**）。
+2. **托盘零 WMI 轮询风暴**：`scripts/tray-pi-shell.ps1` 改轮询轻量 `/api/health`（2.5s），彻底消除后台每 5s 拉起 PowerShell 扫全机进程导致的整机卡顿；`engine-stats.mjs` 进程树按快照单次 O(N) 建图复用。
+3. **Markdown 线性扫描**：`web/src/markdown.js#renderInline()` 改单遍扫描 + 粘性正则 + 文本段合并，消除 O(N²) 切片与逐字符建节点（15KB 富文本 DOM 节点 **9,711 → 921，缩减 10.5×**）。
+4. **流式合帧渲染 + 懒折叠 + `content-visibility`**：`column.js` 用 `requestAnimationFrame`（后台 50ms 节流）合帧刷新直播节点；`render.js` 对折叠块懒序列化；`.entry` 启用 `content-visibility: auto`。
+5. **消除布局抖动**：`toast.js` 移除 100ms 周期 `getBoundingClientRect` 测量；`main.js` 健康轮询在隐藏空闲时降频至 10s，视口变化由 `ResizeObserver` 瞬时响应。
+
+### 23.3 通用三层长等待保活
+
+把**传输存活**、**引擎进程存活**与**回合输出进度**彻底解耦：
+
+1. **传输层（SSE `event: ping`）**：桥每 15s 下发命名事件 `event: ping`（不进 `es.onmessage`、`SseTail` 与 `seq`）；前端 `watchdog.js` 独立追踪 `lastTransportAt`。只要传输存活，任何合法长等待（扩展定时唤醒、长命令、慢思考、子任务等待）均不触发重连或「连接中断」横幅。
+2. **引擎层（桥侧静默探活 + `engine_health: ok` 闭环）**：`engineSweep` 对 `streaming` 且静默 ≥90s 且无挂起交互弹窗的引擎静默探活 `get_state`（60s 冷却），存活即刷新 `lastActivityAt` 并广播 `engine_health { verdict: "ok" }`。
+3. **前端零锁死**：`es.onopen`（非 `stalled`）与 `engine_health { verdict: "ok" }` 立即清零恢复状态并收起横幅，杜绝横幅卡死。
+
+### 23.4 交互与视觉升级
+
+- **桌面通知宽度修复**：从 `@media (hover: none)` 移除 `.toast-stack` 整屏宽覆写，仅在 `@media (max-width: 768px)` 移动端整宽；桌面端恒定紧凑（`380px`）。
+- **输入框拖拽调高**：`.composer-card` 顶部新增 `.composer-resizer` 手柄（`64px–55vh`、双击恢复默认与 `localStorage` 持久化）。
+- **侧栏可拖拽 + 可收起**：新增 `#collapse-sidebar` 收起/展开按钮与 `Ctrl+B` 快捷键（状态持久化）。

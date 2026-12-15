@@ -126,3 +126,38 @@ test("W4d engine_health 是桥的结论帧，不算数据帧（不能靠它清�
   assert.equal(CONTROL_FRAME_TYPES.has("engine_health"), true);
   assert.equal(isDataFrame({ type: "engine_health", verdict: "stalled" }), false);
 });
+
+test("W5 v2.0 长等待防误报：ping 属于控制帧，SSE 传输存活时（transportSilentMs<=阈值）绝不误触发重连", () => {
+  assert.equal(CONTROL_FRAME_TYPES.has("ping"), true);
+  assert.equal(isDataFrame({ type: "ping", ts: T0 }), false);
+  // 场景：ext-provider-wait 定时唤醒 / 长 bash / 慢思考：无数据帧 60s，但 15s SSE ping 持续到达（transportSilentMs=8s）
+  const alive = evaluateTransport({
+    streamingFromHealth: true,
+    bridgeSilentMs: 12000,
+    sseSilentMs: 60000,
+    transportSilentMs: 8000,
+  });
+  assert.equal(alive.mode, "none");
+  assert.equal(alive.needReconnect, false);
+  assert.equal(alive.reason, "transport-alive");
+
+  // 场景：真正 TCP 半开/断网：连续丢 ping 超过 45s（transportSilentMs=46s）→ 触发重连
+  const dead = evaluateTransport({
+    streamingFromHealth: true,
+    bridgeSilentMs: 12000,
+    sseSilentMs: 60000,
+    transportSilentMs: 46000,
+  });
+  assert.equal(dead.mode, "reconnect");
+  assert.equal(dead.needReconnect, true);
+  assert.equal(dead.reason, "sse-silent");
+
+  // noteTransport 独立更新传输时间戳，不污染 lastDataAt
+  let now = T0;
+  const wd = createWatchdog({ now: () => now });
+  wd.noteData(T0);
+  now = T0 + 15000;
+  wd.noteTransport(now);
+  assert.equal(wd.state().lastDataAt, T0);
+  assert.equal(wd.state().lastTransportAt, T0 + 15000);
+});

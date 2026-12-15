@@ -1,56 +1,31 @@
-/* ============================================================================
-   pi-shell · v1.7 设计系统 token（单一来源）
-   来源：docs/design/v1.7-workbench-design.md §1.4–§1.8（Workbench · 方向 A）
-   规则：
-   - 业务样式里**禁止**写十六进制色值，只允许引用这里定义的变量（零远程资源 N-05）。
-   - 三套主题入口：默认（跟随系统）、[data-theme="light"]、[data-theme="dark"]。
-     （data-theme="system" 由 main.js 写在 <html> 上，走 prefers-color-scheme 分支）
-   - Dark 的语义块写两遍（媒体查询 + 属性选择器）—— CSS 没有「变量集合复用」语法，
-     宁可重复也不能让「显式暗色」或「系统暗色」任一条路径失效。
-   - 四层明度阶梯（亮 L* 93.7/96.8/100.0 · 暗 5.5/3.0/8.3）：
-       L1 --surface（侧栏） L2 --canvas（主画布） L3 --surface-sunken（沉底块） L4 --surface-2（浮起卡）
-   ========================================================================== */
-
+/* pi-shell · 设计系统 token（单一来源 · 零远程资源 · 四层明度阶梯） */
 :root {
-  /* ---- 四层表面（Light：柔雾冷灰，告别大白底） ---- */
-  --surface: #eaedf3; /* L1 侧栏 / 品牌槽 */
-  --canvas: #f4f6fa; /* L2 主画布 */
-  --surface-sunken: #eaeef5; /* L3 代码块 / 思考块 / 分段槽 */
-  --surface-2: #ffffff; /* L4 浮起卡：输入区 / 工具条 / Plan 卡 / 弹窗 / 抽屉 */
+  color-scheme: light;
+  --surface: #eaedf3;
+  --canvas: #f4f6fa;
+  --surface-sunken: #eaeef5;
+  --surface-2: #ffffff;
   --surface-hover: #dde3ee;
-
-  /* ---- 线 ---- */
-  --line: #cfd6e2; /* 装饰分隔线（清晰可见） */
-  --line-strong: #b4bfd0; /* 分组分界 / 卡片外框 / hover 描边 */
-  --line-control: #79839a; /* 交互控件边框（≥3:1） */
-
-  /* ---- 文字 ---- */
-  --ink: #15171c; /* 16.57 / 15.29 / 17.93 */
-  --ink-2: #3d4450; /* 9.07 / 8.36 / 9.81 */
-  --ink-3: #59616e; /* 5.78 / 5.33 / 6.25 */
+  --line: #cfd6e2;
+  --line-strong: #b4bfd0;
+  --line-control: #79839a;
+  --ink: #15171c;
+  --ink-2: #3d4450;
+  --ink-3: #59616e;
   --ink-inverse: #ffffff;
-
-  /* ---- 强调（只表「我在哪」） ---- */
   --accent: #2f6cb3;
   --accent-ink: #235a9b;
   --accent-soft: #dfeafc;
   --focus-ring: #2f6cb3;
   --ring-accent: rgba(47, 108, 179, 0.2);
-
-  /* ---- 状态色 ---- */
   --success: #1f6b3b;
   --warning: #7a5200;
   --danger: #b3261e;
   --danger-soft: #fbebe9;
   --scrim: rgba(16, 18, 22, 0.42);
-
-  /* ---- 用户消息 ---- */
   --role-user-bg: #e6effc;
   --grad-bubble: linear-gradient(180deg, #e9f1fd, #dbe8fb);
   --bubble-line: #c0d4ef;
-
-  /* ---- 克制微渐变白名单（只这 7 处） ---- */
-  /* #59：画布顶部冷蓝雾光（克制但肉眼 / 吸管均可辨：顶部与中下部 RGB 欧氏距离 ≈ 20，封顶 32） */
   --grad-canvas: radial-gradient(120% 58% at 50% -10%, rgba(92, 142, 218, 0.2), rgba(92, 142, 218, 0) 70%);
   --grad-sidebar: radial-gradient(110% 44% at 50% -12%, rgba(112, 152, 214, 0.14), rgba(112, 152, 214, 0) 66%);
   --grad-accent: linear-gradient(180deg, #3572ba, #26599a);
@@ -58,27 +33,18 @@
   --grad-plan-head: linear-gradient(180deg, #f7faff, #e9f0fb);
   --grad-brand: linear-gradient(158deg, #ffffff, #e4ecf9);
   --grad-pill: linear-gradient(180deg, #ffffff, #f1f5fb);
-  --card-edge: rgba(255, 255, 255, 0.9); /* 浮起卡 inset 高光 */
-  --ring-success: rgba(31, 107, 59, 0.16); /* 在线点 3px 光环 */
-
+  --card-edge: rgba(255, 255, 255, 0.9);
+  --ring-success: rgba(31, 107, 59, 0.16);
   --diff-add: #e9f3ec;
   --diff-del: #fbeceb;
-
-  /* 滚动条（B8.1）：thumb = 分隔线提亮一档，track 透明；hover 再深/亮一档。禁止彩色。 */
   --scroll-thumb: #b4bfd0;
   --scroll-thumb-hover: #79839a;
-
-  /* 层级：内容区永远 e0，阴影只给浮层 */
   --e0: none;
   --e1: 0 1px 2px rgba(16, 18, 22, 0.06), 0 8px 24px rgba(16, 18, 22, 0.1);
   --e2: 0 24px 64px rgba(16, 18, 22, 0.24);
   --e-card: 0 1px 2px rgba(16, 18, 22, 0.05), 0 2px 10px rgba(16, 18, 22, 0.045);
-
-  /* 字体：只用系统字（离线、零依赖） */
   --font-ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, "JetBrains Mono", ui-monospace, monospace;
-
-  /* 字号 / 行高阶梯 */
   --fs-display: 24px;
   --fs-h1: 19px;
   --fs-h2: 16px;
@@ -95,8 +61,6 @@
   --lh-label: 16px;
   --lh-micro: 14px;
   --lh-code: 20px;
-
-  /* 间距刻度（4 基准） */
   --sp-1: 2px;
   --sp-2: 4px;
   --sp-3: 6px;
@@ -108,16 +72,12 @@
   --sp-9: 32px;
   --sp-10: 40px;
   --sp-11: 56px;
-
-  /* 圆角（6/8 为主，12 只给 Sheet/模态） */
   --r-xs: 3px;
   --r-sm: 6px;
   --r-md: 8px;
   --r-lg: 12px;
   --r-full: 999px;
   --sheet-radius: 12px;
-
-  /* 动效 */
   --dur-1: 90ms;
   --dur-2: 140ms;
   --dur-3: 180ms;
@@ -125,26 +85,20 @@
   --ease-std: cubic-bezier(0.2, 0.7, 0.3, 1);
   --ease-exit: cubic-bezier(0.3, 0, 0.8, 1);
   --blink: 1060ms;
-
-  /* 布局（LAYOUT §1 + v1.7 §1.8）*/
   --h-topbar: 48px;
-  --h-header: 48px; /* 兼容旧引用，语义 = --h-topbar */
+  --h-header: 48px;
   --hit-min: 40px;
-  --sidebar-w: 320px; /* 拖拽可 260–520 */
+  --sidebar-w: 320px;
   --panel-w: 460px;
   --row-group-h: 32px;
   --row-session-h: 68px;
   --sidebar-body-pad: 8px;
-  --content-max: 776px; /* 正文 / 输入卡片 / Plan 卡 / 代码块共同上限（唯一布局源） */
-  --content-pad-x: 24px; /* 桌面；≤768px 覆写 12px */
-  --sb-w: 0px; /* 滚动条槽实测宽（main.js 启动时写入，只用于输入区补偿） */
-  --log-pad-x: 24px; /* 与 --content-pad-x 同值（旧引用兼容） */
-
-  /* 斑马纹不要、彩色 tag 不要——所有派生都从上面取 */
-  color-scheme: light;
+  --content-max: 776px;
+  --content-pad-x: 24px;
+  --sb-w: 0px;
+  --log-pad-x: 24px;
 }
 
-/* ---------- Dark（真深底 + 深海微光）：显式暗色 ---------- */
 :root[data-theme="dark"] {
   color-scheme: dark;
   --surface: #0f1219;
@@ -190,7 +144,6 @@
   --e-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 2px 10px rgba(0, 0, 0, 0.3);
 }
 
-/* ---------- Dark（夜班）：跟随系统 ---------- */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]):not([data-theme="dark"]) {
     color-scheme: dark;
@@ -238,46 +191,19 @@
   }
 }
 
-/* ---------- 显式亮色（系统暗色时也要能强制回亮） ---------- */
-:root[data-theme="light"] {
-  color-scheme: light;
-}
+:root[data-theme="light"] { color-scheme: light; }
 
-/* ---------- 字号三档（整体缩放，不单独改某一级） ---------- */
 :root[data-font="small"] {
-  --fs-display: 22px;
-  --fs-h1: 18px;
-  --fs-h2: 15px;
-  --fs-body: 14px;
-  --fs-sm: 12px;
-  --fs-label: 11px;
-  --fs-micro: 10px;
-  --fs-code: 12px;
+  --fs-display: 22px; --fs-h1: 18px; --fs-h2: 15px; --fs-body: 14px;
+  --fs-sm: 12px; --fs-label: 11px; --fs-micro: 10px; --fs-code: 12px;
 }
 :root[data-font="large"] {
-  --fs-display: 26px;
-  --fs-h1: 21px;
-  --fs-h2: 17px;
-  --fs-body: 17px;
-  --fs-sm: 14px;
-  --fs-label: 13px;
-  --fs-micro: 12px;
-  --fs-code: 14px;
+  --fs-display: 26px; --fs-h1: 21px; --fs-h2: 17px; --fs-body: 17px;
+  --fs-sm: 14px; --fs-label: 13px; --fs-micro: 12px; --fs-code: 14px;
 }
-
-/* ---------- 密度两档（只换预定义组合，不在业务里临时改 padding） ---------- */
 :root[data-density="compact"] {
-  --row-group-h: 28px;
-  --row-session-h: 44px;
-  --sidebar-w: 264px;
-  --sp-7: 16px;
+  --row-group-h: 28px; --row-session-h: 44px; --sidebar-w: 264px; --sp-7: 16px;
 }
-
 @media (prefers-reduced-motion: reduce) {
-  :root {
-    --dur-1: 0ms;
-    --dur-2: 0ms;
-    --dur-3: 0ms;
-    --dur-4: 0ms;
-  }
+  :root { --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; --dur-4: 0ms; }
 }
