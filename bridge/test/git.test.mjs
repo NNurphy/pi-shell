@@ -110,3 +110,21 @@ test("diff(cwd)：所有 git 命令都在指定目录执行；不传则用 getCw
   assert.deepEqual(seen.map((s) => s.args).sort(), ["diff", "diff --stat", "status --porcelain"]);
   assert.deepEqual(r.status, [{ code: " M", path: "a.txt" }]);
 });
+
+test("diff：包含 ?? 未跟踪新文件时返回 untracked 文本预览", async () => {
+  const dir = await tmpDir("untracked");
+  await fsp.writeFile(path.join(dir, "fresh.txt"), "hello\nv2.1\n", "utf8");
+  const fake = (cmd, args, opts, cb) => {
+    if (args.join(" ") === "status --porcelain") return cb(null, "?? fresh.txt\n", "");
+    return cb(null, "", "");
+  };
+  const git = new GitReadOnly({ getCwd: () => dir, execFileImpl: fake });
+  const r = await git.diff();
+  assert.equal(r.available, true);
+  assert.equal(Array.isArray(r.untracked), true);
+  assert.equal(r.untracked.length, 1);
+  assert.equal(r.untracked[0].path, "fresh.txt");
+  assert.equal(r.untracked[0].binary, false);
+  assert.equal(r.untracked[0].content, "hello\nv2.1\n");
+});
+

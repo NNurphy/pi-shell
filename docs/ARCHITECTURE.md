@@ -1,7 +1,7 @@
 # ARCHITECTURE · 架构与代码地图
 
-> 适用范围：**pi-shell v2.0.0**（重构精简版：bridge + 原生 ESM 前端，运行于本机官方 pi 1.9.1）
-> 最后更新：2026-12-16（2.0.0 生效；代码量净减 46.6%、10× 性能治理、通用三层长等待保活、桌面弹窗防整屏/输入框拖拽调高/侧栏一键收起，§23）
+> 适用范围：**pi-shell v2.1.0**（对称推挤双侧栏 + 一体式工作区 + 彩色 Git Diff + 60s 断连回收：bridge + 原生 ESM 前端，运行于本机官方 pi 1.9.1）
+> 最后更新：2026-12-16（2.1.0 生效；对称推挤工作区侧栏、树懒加载定位、文件主从预览、彩色 Git Diff、60s 断连回收与无缝接管、蓝调图标与服务术语统一，§24）
 > 维护者：开发 Agent（下一任）
 >
 > **维护约定**：每次小版本发版（`x.Y.0`）必须更新本文的版本号与新增机制小节（见 `docs/RUNBOOK.md` §3）。
@@ -849,3 +849,29 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 - **桌面通知宽度修复**：从 `@media (hover: none)` 移除 `.toast-stack` 整屏宽覆写，仅在 `@media (max-width: 768px)` 移动端整宽；桌面端恒定紧凑（`380px`）。
 - **输入框拖拽调高**：`.composer-card` 顶部新增 `.composer-resizer` 手柄（`64px–55vh`、双击恢复默认与 `localStorage` 持久化）。
 - **侧栏可拖拽 + 可收起**：新增 `#collapse-sidebar` 收起/展开按钮与 `Ctrl+B` 快捷键（状态持久化）。
+
+---
+
+## 24. 2.1 对称工作区、Diff 视图、树定位与 60s 断连回收（v2.1.0）
+
+### 24.1 顶栏收敛与对称推挤双侧栏
+
+- **顶栏收敛**：移除 `pi-shell` 文字、顶栏 `#changes` 按钮与 `#overflow-menu`（`⋯`）；`#brand-home` 仅展示蓝调 π LOGO 作为新建会话入口；`#ws-toggle` 合并工作区名、单状态点 `#state-dot` 与左侧栏开关；`#engines` 改为统一圆角按钮；`#open-workspace` 一步打开右侧工作区侧栏。
+- **对称推挤布局与自动收起**：桌面端左右侧栏均通过 flex 布局推挤 `#main-area` 而不遮盖正文，支持拖拽调宽（`localStorage` 持久化）与 `📌` 图钉固定；点击 `#main-area` 自动收起未固定侧栏，设置弹窗支持点击背景或 `Esc` 关闭。
+- **一体式工作区侧栏**：上半部集成 `MCP 服务`、`引擎资源`、`命令面板`、`偏好设置` 四宫格与独立样式的「重启后台服务」按钮；下半部为 `会话树`（默认）、`文件`、`改动` 三标签页。
+
+### 24.2 树懒加载定位、文件主从预览与彩色 Git Diff
+
+- **会话树**：过滤条简化为单行（`仅我 / 完整对话 / 全部节点`）；`web/src/column.js#revealEntry(entryId)` 自动回填 `c.lazy.entries`（`LAZY_CHUNK = 100`）并对齐 `agent_settled` 后的真实 ID 滚动高亮。
+- **文件主从切换**：`web/src/panels.js` 采用「目录列表 ↔ 全高预览」单槽切换，预览顶部带「← 目录」返回按钮。
+- **彩色 Git Diff 与残留状态修复**：`bridge/src/git.mjs` 补充读取未跟踪新文件正文；`web/src/diff-view.js` 渲染双行号红绿对比 Diff；`handleNewSession()` 与 `TurnChanges` 清除新会话时的旧回合改动残留。
+
+### 24.3 60s 断连回收与无缝跨页接管
+
+- **断连计时与上报**：前端 `pagehide` 通过 `sendBeacon("/api/engine/detach", …)` 上报断连；`EnginePool.sweep()` 对 `sseCount === 0` 且空闲满 `DEFAULT_DETACH_IDLE_MS`（60,000ms）的引擎自动回收；正在 `streaming` 的引擎先完成回合再计时 60s；活跃页面连接期间仍常驻不回收。
+- **即时跨页接管**：`EnginePool.adoptable()` 对 `explicitlyDetached || hadSse` 且 `sseCount === 0` 的已关标签页引擎免除 30s 误锁；仍有活跃 SSE 的打开页签继续保持只读保护不强抢。
+
+### 24.4 品牌与用词统一
+
+- 更新 `web/favicon.svg`、`scripts/make-icon.mjs`、`web/icons/pi-shell*.ico` 为新版蓝调 LOGO；`scripts/setup-windows.ps1` 精简为只创建 `pi-shell.lnk`；全站界面与提示文案将「桥」统一替换为「服务 / 后台服务」。
+

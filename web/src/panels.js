@@ -1,19 +1,19 @@
-// pi-shell · 右侧面板（会话树三档 / 工作区文件 + 单槽预览 / Git Diff / 本轮改动）
-import { $, copyText, el } from "./dom.js";
+// pi-shell · 右侧工作区侧栏（会话树三档 + 懒加载跳转 / 文件同槽浏览预览 / 彩色 Git Diff）
+import { $, copyText, el, readStorage, writeStorage } from "./dom.js";
 import { xIcon } from "./icons.js";
 import { renderMarkdown } from "./markdown.js";
+import { buildDiffEntries, renderDiffView } from "./diff-view.js";
 
 const TREE_TYPE_LABELS = {
   model_change: "模型切换", thinking_level_change: "思考级别", toolResult: "工具结果",
   compaction: "系统压缩", branch_summary: "分支摘要", mode_change: "模式切换", system: "系统",
 };
 const TREE_MODES = [
-  ["user", "仅我的消息", "只看我发出的提问"],
+  ["user", "仅我", "只看我发出的提问"],
   ["chat", "完整对话", "我 + AI 对话节点"],
-  ["all", "全部原始节点", "含模型切换 / 思考级别 / 工具结果等技术节点"],
+  ["all", "全部节点", "含模型切换 / 思考级别 / 工具结果等技术节点"],
 ];
 const ROLE_TEXT = { user: "你的消息", assistant: "pi 回复", tool: "工具结果", toolResult: "工具结果", system: "system" };
-const KIND_LABELS = { A: "新增", M: "修改", D: "删除" };
 
 const TREE_INDENT_STEP = 12;
 const TREE_INDENT_LEVELS = 3;
@@ -22,6 +22,10 @@ const TREE_MAIN_ALL_MAX = 1500;
 const TREE_MAIN_HEAD = 300;
 const TREE_MAIN_TAIL = 1200;
 const TREE_PAGE = 500;
+
+const RPANEL_MIN = 300, RPANEL_MAX = 620, RPANEL_DEFAULT = 400;
+const RPANEL_W_KEY = "pi-shell.rightPanelWidth";
+const RPANEL_PIN_KEY = "pi-shell.rightPanelPinned";
 
 const pathDirname = (p) => { const i = p.lastIndexOf("/"); return i >= 0 ? p.slice(0, i) : ""; };
 const pathBase = (p) => {
@@ -154,23 +158,98 @@ export function createPanels({
   toast,
   showNotice,
   setActive,
+  isMobileLayout = () => window.matchMedia("(max-width: 768px)").matches,
 }) {
   const panelEl = $("panel");
+  const panelResizer = $("panel-resizer");
   const panelTitle = $("panel-title");
   const panelBody = $("panel-body");
   const panelClose = $("panel-close");
+  const panelPin = $("panel-pin");
   const panelAction = $("panel-action");
+  const panelRefresh = $("panel-refresh");
   const panelProj = $("panel-proj");
+  const diffBadge = $("panel-diff-badge");
+  const workspaceBtn = $("open-workspace");
 
   let openPanelKind = null;
+  let lastPanelKind = "tree";
   let panelSigAtOpen = "";
   let panelRefreshTimer = null;
   let treePanelCache = null;
   let fileCwd = "";
   let filePanelState = null;
-  const changesPanel = { open: false, mode: "turn", sessionId: null, turn: null, signature: "", body: null };
+  let panelPinned = readStorage(RPANEL_PIN_KEY, "0") === "1";
+  let panelWidth = RPANEL_DEFAULT;
 
-  const currentSessionId = () => getActiveColumn()?.sessionId || null;
+  const clampPanelWidth = (raw) => {
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? Math.max(RPANEL_MIN, Math.min(RPANEL_MAX, Math.round(n))) : RPANEL_DEFAULT;
+  };
+  function applyPanelWidth(raw, { persist = false } = {}) {
+    panelWidth = clampPanelWidth(raw);
+    document.documentElement.style.setProperty("--panel-w", `${panelWidth}px`);
+    if (panelResizer) {
+      panelResizer.setAttribute("aria-valuenow", String(panelWidth));
+      panelResizer.setAttribute("aria-valuemin", String(RPANEL_MIN));
+      panelResizer.setAttribute("aria-valuemax", String(RPANEL_MAX));
+    }
+    if (persist) writeStorage(RPANEL_W_KEY, String(panelWidth));
+    return panelWidth;
+  }
+  applyPanelWidth(readStorage(RPANEL_W_KEY, RPANEL_DEFAULT));
+
+  function syncPinUi() {
+    if (!panelPin) return;
+    panelPin.classList.toggle("is-pinned", panelPinned);
+    panelPin.setAttribute("aria-pressed", panelPinned ? "true" : "false");
+    panelPin.title = panelPinned ? "已固定右侧栏（点击正文不收起）" : "固定右侧栏（固定后点击正文不自动收起）";
+  }
+  function setPinned(next, { persist = true } = {}) {
+    panelPinned = Boolean(next);
+    syncPinUi();
+    if (persist) writeStorage(RPANEL_PIN_KEY, panelPinned ? "1" : "0");
+    return panelPinned;
+  }
+  syncPinUi();
+
+  // 右侧拖拽调整宽度
+  if (panelResizer) {
+    let dragging = false, startX = 0, startWidth = RPANEL_DEFAULT;
+    const finish = () => {
+      if (!dragging) return;
+      dragging = false;
+      document.body.classList.remove("resizing");
+      applyPanelWidth(panelWidth, { persist: true });
+    };
+    panelResizer.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      dragging = true;
+      startX = ev.clientX;
+      startWidth = panelWidth;
+      document.body.classList.add("resizing");
+      try { panelResizer.setPointerCapture(ev.pointerId); } catch {}
+      ev.preventDefault();
+    });
+    panelResizer.addEventListener("pointermove", (ev) => {
+      if (!dragging) return;
+      applyPanelWidth(startWidth + (startX - ev.clientX));
+      ev.preventDefault();
+    });
+    panelResizer.addEventListener("pointerup", finish);
+    panelResizer.addEventListener("pointercancel", finish);
+    window.addEventListener("pointerup", finish);
+    panelResizer.addEventListener("dblclick", () => applyPanelWidth(RPANEL_DEFAULT, { persist: true }));
+    panelResizer.addEventListener("keydown", (ev) => {
+      const step = ev.shiftKey ? 48 : 16;
+      if (ev.key === "ArrowLeft") applyPanelWidth(panelWidth + step, { persist: true });
+      else if (ev.key === "ArrowRight") applyPanelWidth(panelWidth - step, { persist: true });
+      else if (ev.key === "Home" || ev.key === "0") applyPanelWidth(RPANEL_DEFAULT, { persist: true });
+      else return;
+      ev.preventDefault();
+    });
+  }
+
   const panelSignature = () => {
     const c = getActiveColumn();
     return `${c?.clientId || ""}|${c?.sessionId || ""}|${c?.cwd || ""}|${c?.attachState || ""}`;
@@ -183,14 +262,28 @@ export function createPanels({
     panelProj.hidden = !name;
   }
 
-  function openPanel(title, { actionLabel, onAction, projectName } = {}) {
-    changesPanel.open = false;
-    changesPanel.body = null;
-    panelEl.hidden = false;
-    panelTitle.textContent = title;
+  function syncTabUi(kind) {
+    for (const btn of document.querySelectorAll("[data-panel-tab]")) {
+      btn.setAttribute("aria-selected", btn.dataset.panelTab === kind ? "true" : "false");
+    }
+  }
+
+  function syncOpenStateUi(open) {
+    panelEl.hidden = !open;
+    if (panelResizer) panelResizer.hidden = !open;
+    workspaceBtn?.setAttribute("aria-expanded", open ? "true" : "false");
+    document.body.dataset.rightPanel = open ? "open" : "closed";
+  }
+
+  function openPanel(kind, { actionLabel, onAction, projectName } = {}) {
+    lastPanelKind = kind;
+    syncOpenStateUi(true);
+    syncTabUi(kind);
+    if (panelTitle) panelTitle.textContent = "工作区";
     const col = getActiveColumn();
     setPanelProj(projectName || col?.cwd?.split(/[\\/]/).filter(Boolean).pop() || "", col?.cwd);
-    panelBody.classList.remove("is-files", "is-tree");
+    panelBody.classList.remove("is-files", "is-tree", "is-diff");
+    panelBody.classList.add(`is-${kind}`);
     panelAction.hidden = !actionLabel;
     panelAction.textContent = actionLabel || "";
     panelAction.onclick = onAction || null;
@@ -198,20 +291,26 @@ export function createPanels({
   }
 
   function closePanel() {
-    panelEl.hidden = true;
+    syncOpenStateUi(false);
     panelBody.replaceChildren();
-    panelBody.classList.remove("is-files", "is-tree");
+    panelBody.classList.remove("is-files", "is-tree", "is-diff");
     openPanelKind = null;
     filePanelState = null;
-    changesPanel.open = false;
-    changesPanel.body = null;
   }
 
   function markPanelOpen(kind) {
     clearTimeout(panelRefreshTimer);
     panelRefreshTimer = null;
     openPanelKind = kind;
+    lastPanelKind = kind;
     panelSigAtOpen = panelSignature();
+  }
+
+  function refreshActiveTab() {
+    const target = openPanelKind || lastPanelKind || "tree";
+    if (target === "tree") return openTree();
+    if (target === "files") return openFiles(fileCwd);
+    return openDiff();
   }
 
   function refreshForActiveColumn() {
@@ -220,7 +319,6 @@ export function createPanels({
     if (openPanelKind === "tree") void openTree();
     else if (openPanelKind === "files") void openFiles("");
     else if (openPanelKind === "diff") void openDiff();
-    else if (openPanelKind === "changes") void openChanges();
   }
 
   function maybeRefreshForActiveColumn() {
@@ -272,14 +370,21 @@ export function createPanels({
     }
   }
 
-  // ---- 会话树（3 档：仅我的消息 / 完整对话 / 全部原始节点） ----
+  // ---- 会话树（跳转自动补加载懒加载消息 + 手机端跳后自动收起） ----
   let locateTimer = null;
-  function locateEntryInLog(id, mainIds = null, flashMs = 1200) {
-    const log = getActiveColumn()?.root?.querySelector?.("[data-role=log]") || $("log");
+  async function locateEntryInLog(id, mainIds = null, flashMs = 1500) {
+    const col = getActiveColumn();
+    const log = col?.root?.querySelector?.("[data-role=log]") || $("log");
     if (!log || !id) return false;
-    const node = log.querySelector(`[data-entry-id="${CSS.escape(id)}"]`);
-    if (!node) { toast("该条目不在当前分支，可用「从此处继续」从它新建分支", "warning"); return false; }
-    if (mainIds && !mainIds.has(id)) toast("该条目不在当前分支，可用「从此处继续」从它新建分支", "warning");
+    let node = log.querySelector(`[data-entry-id="${CSS.escape(id)}"]`);
+    if (!node && col?.revealEntry) node = await col.revealEntry(id);
+    if (!node) {
+      toast(mainIds && !mainIds.has(id)
+        ? "该条目在旁支上，可用「从此处继续」分叉查看"
+        : "该条目不在当前分支，可用「从此处继续」从它新建分支", "warning");
+      return false;
+    }
+    if (mainIds && !mainIds.has(id)) toast("该条目在旁支上，可用「从此处继续」分叉查看", "warning");
     for (const old of log.querySelectorAll(".is-located")) old.classList.remove("is-located");
     const logBox = log.getBoundingClientRect();
     const box = node.getBoundingClientRect();
@@ -287,6 +392,7 @@ export function createPanels({
     node.classList.add("is-located");
     clearTimeout(locateTimer);
     locateTimer = setTimeout(() => node.classList.remove("is-located"), flashMs);
+    if (isMobileLayout()) closePanel();
     return true;
   }
 
@@ -344,10 +450,10 @@ export function createPanels({
       toolbar.appendChild(b);
       return b;
     };
-    const btnLocate = toolBtn("跳到当前叶子", "tree-locate");
-    const btnExpandAll = toolBtn("展开全部（分页）", "tree-expand");
-    const btnCollapseAll = toolBtn("折叠全部", "tree-collapse");
-    const btnBranchOnly = toolBtn("仅看分支点", "tree-branch-only");
+    const btnLocate = toolBtn("跳到当前", "tree-locate");
+    const btnExpandAll = toolBtn("展开全部", "tree-expand");
+    const btnCollapseAll = toolBtn("折叠", "tree-collapse");
+    const btnBranchOnly = toolBtn("仅分支点", "tree-branch-only");
     btnBranchOnly.setAttribute("aria-pressed", "false");
     const btnSearchFocus = toolBtn("搜索", "tree-search-focus");
     listEl.appendChild(toolbar);
@@ -417,14 +523,14 @@ export function createPanels({
 
     const syncStats = () => {
       stats.textContent = mode === "branch"
-        ? `仅分支点 ${branchList.length} / ${total} 节点 · 显示 ${rowCount}`
-        : `共 ${total} 节点 · 显示 ${rowCount}`;
+        ? `分支点 ${branchList.length} / ${total}`
+        : `${total} 节点 · 显示 ${rowCount}`;
       if (mode === "full") {
-        if (remaining() <= 0) { btnExpandAll.textContent = `已达 DOM 上限 ${TREE_ROW_CAP} 行`; btnExpandAll.disabled = true; }
+        if (remaining() <= 0) { btnExpandAll.textContent = `上限 ${TREE_ROW_CAP} 行`; btnExpandAll.disabled = true; }
         else if (fullLoaded >= total) { btnExpandAll.textContent = "已全部展开"; btnExpandAll.disabled = true; }
-        else { btnExpandAll.textContent = `继续展开（剩余 ${total - fullLoaded} 节点）`; btnExpandAll.disabled = false; }
+        else { btnExpandAll.textContent = `展开更多 (${total - fullLoaded})`; btnExpandAll.disabled = false; }
       } else {
-        btnExpandAll.textContent = "展开全部（分页）";
+        btnExpandAll.textContent = "展开全部";
         btnExpandAll.disabled = remaining() <= 0;
       }
     };
@@ -602,7 +708,7 @@ export function createPanels({
     };
 
     const syncBranchToggle = () => {
-      btnBranchOnly.textContent = branchOnlyOn ? "看全部节点" : "仅看分支点";
+      btnBranchOnly.textContent = branchOnlyOn ? "看全部" : "仅分支点";
       btnBranchOnly.setAttribute("aria-pressed", branchOnlyOn ? "true" : "false");
     };
 
@@ -719,7 +825,7 @@ export function createPanels({
       const ok = await copyText(entryTextOf(selectedRecord.entry).trim() || entryLabel(selectedRecord.entry));
       toast(ok ? "已复制消息" : "复制失败：浏览器拒绝了剪贴板访问", ok ? "info" : "warning");
     });
-    btnGoto.addEventListener("click", () => locateEntryInLog(selectedId, mainIds, 3000));
+    btnGoto.addEventListener("click", () => void locateEntryInLog(selectedId, mainIds, 3000));
     btnBranchOnly.addEventListener("click", () => (branchOnlyOn ? buildMainView() : buildBranchOnlyView()));
     btnSearchFocus.addEventListener("click", () => { searchInput.focus(); searchInput.select(); });
 
@@ -729,21 +835,21 @@ export function createPanels({
       const row = ev.target.closest?.(".tree-node");
       if (!row || !listEl.contains(row)) return;
       setSelected(row.dataset.entryId, { focus: true });
-      locateEntryInLog(row.dataset.entryId, mainIds, 3000);
+      void locateEntryInLog(row.dataset.entryId, mainIds, 3000);
     });
     listEl.addEventListener("dblclick", (ev) => {
       if (ignoreRowClick(ev)) return;
       const row = ev.target.closest?.(".tree-node");
       if (!row || !listEl.contains(row)) return;
       setSelected(row.dataset.entryId);
-      locateEntryInLog(row.dataset.entryId, mainIds, 3000);
+      void locateEntryInLog(row.dataset.entryId, mainIds, 3000);
     });
     listEl.addEventListener("keydown", (ev) => {
       if (ev.target === searchInput || ev.target.closest?.("[data-role=tree-branch-summary], .tree-more, .tree-fold")) return;
       if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
       if (ev.key === "j" || ev.key === "ArrowDown") { ev.preventDefault(); moveSelection(1); }
       else if (ev.key === "k" || ev.key === "ArrowUp") { ev.preventDefault(); moveSelection(-1); }
-      else if (ev.key === "Enter") { ev.preventDefault(); locateEntryInLog(selectedId, mainIds, 3000); }
+      else if (ev.key === "Enter") { ev.preventDefault(); void locateEntryInLog(selectedId, mainIds, 3000); }
       else if (ev.key === "f") { ev.preventDefault(); continueFrom(selectedId); }
       else if (ev.key === "/") { ev.preventDefault(); searchInput.focus(); searchInput.select(); }
     });
@@ -832,11 +938,11 @@ export function createPanels({
       const role = r.entry.message?.role;
       return mode === "user" ? role === "user" : role === "user" || role === "assistant";
     });
-    const label = mode === "user" ? "仅我的消息" : "完整对话";
+    const label = mode === "user" ? "仅我" : "完整对话";
     const wrap = el("div", "tree tree-flat tree-filtered", null, { "data-role": "tree", "data-tree-mode": mode, "data-leaf-id": leafId || "" });
     const toolbar = el("div", "tree-toolbar", null, { "data-role": "tree-toolbar" });
-    const stats = el("span", "tree-stats", `${label} ${kept.length} / ${total} 节点`, { "data-role": "tree-stats" });
-    const expand = el("button", "tree-tool", "展开更多（分页）", { type: "button", "data-role": "tree-expand" });
+    const stats = el("span", "tree-stats", `${label} ${kept.length} / ${total}`, { "data-role": "tree-stats" });
+    const expand = el("button", "tree-tool", "展开更多", { type: "button", "data-role": "tree-expand" });
     toolbar.append(stats, expand);
     const searchRow = el("div", "tree-search");
     const search = el("input", "tree-search-input", null, { type: "search", placeholder: "搜索轮次 / 内容…", "data-role": "tree-search" });
@@ -909,7 +1015,7 @@ export function createPanels({
         row.classList.add("is-selected");
         row.setAttribute("aria-selected", "true");
         row.setAttribute("aria-current", "true");
-        locateEntryInLog(rec.id, null, 1200);
+        void locateEntryInLog(rec.id, null, 1500);
       });
       return row;
     };
@@ -923,7 +1029,7 @@ export function createPanels({
       shown = end;
       expand.hidden = shown >= filtered.length;
       expand.textContent = `展开更多（剩余 ${Math.max(0, filtered.length - shown)}）`;
-      stats.textContent = `${label} ${filtered.length} / ${total} 节点 · 显示 ${shown}`;
+      stats.textContent = `${label} ${filtered.length} / ${total} · 显示 ${shown}`;
       if (!filtered.length) listBox.appendChild(el("p", "panel-note tree-empty", mode === "user" ? "这个会话还没有提问" : "这个会话还没有对话"));
     };
 
@@ -949,7 +1055,8 @@ export function createPanels({
     const { data, mode } = treePanelCache;
     panelBody.replaceChildren();
     if (data.projectName) setPanelProj(data.projectName, data.cwd);
-    const bar = el("div", "tree-modes", null, { role: "tablist", "data-role": "tree-modes" });
+    const bar = el("div", "tree-modes tree-filter-bar", null, { role: "tablist", "data-role": "tree-modes" });
+    bar.appendChild(el("span", "tree-filter-label", "视图"));
     for (const [key, label, title] of TREE_MODES) {
       const btn = el("button", "tree-mode", label, {
         type: "button", "data-tree-mode": key, role: "tab", title,
@@ -968,29 +1075,27 @@ export function createPanels({
   }
 
   async function openTree() {
-    openPanel("会话树", { actionLabel: "克隆当前会话", onAction: cloneSession });
-    panelBody.classList.add("is-tree");
+    openPanel("tree", { actionLabel: "克隆", onAction: cloneSession });
     markPanelOpen("tree");
     try {
       const data = await panelJson("/api/session/tree");
       treePanelCache = { data, mode: treePanelCache?.mode || "user" };
       renderTreePanel();
     } catch (err) {
-      panelBody.classList.remove("is-tree");
       panelBody.replaceChildren(panelErrorBox(err, "读取会话树失败", () => openTree()));
     }
   }
 
-  // ---- 文件面板 + 单槽预览 ----
+  // ---- 文件面板（同槽全高切换：目录列表 ↔ 全高预览，互不挤压） ----
   function ensureFileLayout() {
     if (filePanelState && filePanelState.wrap.parentNode === panelBody) return filePanelState;
     const wrap = el("div", "files-wrap", null, { "data-role": "files-wrap" });
+    const pathBar = el("div", "files-crumb", null, { "data-role": "files-crumb", hidden: true });
     const listBox = el("div", "file-list", null, { "data-role": "file-list" });
     const previewBox = el("section", "preview", null, { "data-role": "file-preview", hidden: true });
-    wrap.append(listBox, previewBox);
+    wrap.append(pathBar, listBox, previewBox);
     panelBody.replaceChildren(wrap);
-    panelBody.classList.add("is-files");
-    filePanelState = { wrap, listBox, previewBox, activePath: null };
+    filePanelState = { wrap, pathBar, listBox, previewBox, activePath: null, listScrollTop: 0 };
     return filePanelState;
   }
 
@@ -998,18 +1103,21 @@ export function createPanels({
     if (!filePanelState) return false;
     filePanelState.previewBox.hidden = true;
     filePanelState.previewBox.replaceChildren();
+    filePanelState.listBox.hidden = false;
+    if (filePanelState.pathBar) filePanelState.pathBar.hidden = !fileCwd;
     filePanelState.activePath = null;
     for (const row of filePanelState.listBox.querySelectorAll('[data-role="file-item"]')) {
       row.classList.remove("is-active");
       row.setAttribute("aria-selected", "false");
     }
+    filePanelState.listBox.scrollTop = filePanelState.listScrollTop || 0;
     return true;
   }
 
   const filePreviewVisible = () => !!filePanelState && !filePanelState.previewBox.hidden;
 
   async function openFiles(dirPath = "") {
-    openPanel(dirPath ? `文件 · /${dirPath}` : "文件", {});
+    openPanel("files", {});
     markPanelOpen("files");
     const layout = ensureFileLayout();
     layout.listBox.replaceChildren();
@@ -1019,6 +1127,10 @@ export function createPanels({
       fileCwd = data.path || "";
       layout.listBox.dataset.path = fileCwd;
       if (data.projectName) setPanelProj(data.projectName, data.cwd);
+      if (layout.pathBar) {
+        layout.pathBar.hidden = !fileCwd;
+        layout.pathBar.textContent = fileCwd ? `/${fileCwd}` : "";
+      }
       if (fileCwd) {
         const up = el("button", "file-row", ".. （上一级）", { type: "button", "data-role": "file-up" });
         up.addEventListener("click", () => void openFiles(pathDirname(fileCwd)));
@@ -1046,6 +1158,15 @@ export function createPanels({
   async function previewFile(filePath) {
     const layout = ensureFileLayout();
     const box = layout.previewBox;
+    layout.listScrollTop = layout.listBox.scrollTop;
+    const makeBack = () => {
+      const btn = el("button", "pv-back", null, {
+        type: "button", "data-role": "preview-back", "aria-label": "返回文件列表", title: "返回目录（Esc）",
+      });
+      btn.append(xIcon("chevron-left", { size: 14 }), el("span", "", "目录"));
+      btn.addEventListener("click", () => closeFilePreview());
+      return btn;
+    };
     const makeClose = () => {
       const btn = el("button", "pv-close", null, {
         type: "button", "data-role": "preview-close", "data-action": "close-preview",
@@ -1060,16 +1181,15 @@ export function createPanels({
       box.replaceChildren();
       box.dataset.mime = data.mime;
       box.dataset.path = filePath;
+      layout.listBox.hidden = true;
+      if (layout.pathBar) layout.pathBar.hidden = true;
       box.hidden = false;
 
       const head = el("header", "preview-head");
-      const ico = el("span", "file-ico");
-      ico.appendChild(xIcon("file", { size: 14 }));
       head.append(
-        ico,
+        makeBack(),
         el("span", "pv-path mono", filePath, { "data-role": "preview-path", title: filePath }),
         el("span", "pv-dims mono", `${fmtBytes(data.size)} · ${data.mime}`, { "data-role": "preview-dims" }),
-        el("span", "grow"),
         makeClose(),
       );
       box.appendChild(head);
@@ -1098,10 +1218,12 @@ export function createPanels({
       if (code) code.scrollTop = 0;
       return true;
     } catch (err) {
+      layout.listBox.hidden = true;
+      if (layout.pathBar) layout.pathBar.hidden = true;
       box.hidden = false;
       box.replaceChildren();
       const head = el("header", "preview-head");
-      head.append(makeClose());
+      head.append(makeBack(), el("span", "grow"), makeClose());
       box.append(head, panelErrorBox(err, "预览失败", () => previewFile(filePath)));
       return false;
     }
@@ -1110,8 +1232,8 @@ export function createPanels({
   async function openPlanSource(rel, abs) {
     if (!panelBody) return false;
     try {
-      openPanel("文件", {});
-      panelBody.appendChild(el("div", "panel-note", abs ? `计划源文件：${abs}` : `计划源文件：${rel}`));
+      await openFiles(pathDirname(rel || ""));
+      if (abs || rel) panelBody.prepend(el("div", "panel-note", abs ? `计划源文件：${abs}` : `计划源文件：${rel}`));
       return await previewFile(rel);
     } catch { return false; }
   }
@@ -1122,9 +1244,8 @@ export function createPanels({
     const rel = relativeInside(getActiveColumn()?.cwd, raw);
     const wanted = (rel ?? raw).replace(/\\/g, "/");
     try {
-      openPanel("文件", {});
       const dir = pathDirname(wanted);
-      if (dir) await openFiles(dir);
+      await openFiles(dir);
       return (await previewFile(wanted)) === true;
     } catch { return false; }
   }
@@ -1137,7 +1258,6 @@ export function createPanels({
     if (rel !== null) {
       if (targetCol && targetCol !== getActiveColumn()) setActive(targetCol);
       const cleanRel = rel.replace(/\/+$/, "");
-      openPanel("文件", {});
       if (cleanRel === "" || /[\\/]$/.test(raw)) { await openFiles(cleanRel); return true; }
       await openFiles(pathDirname(cleanRel));
       return (await previewFile(cleanRel)) === true;
@@ -1147,39 +1267,34 @@ export function createPanels({
     return copied;
   }
 
-  // ---- Git Diff & 本轮改动 ----
-  function renderDiff(box, data) {
-    const cwd = data.cwd || box.dataset.cwd || "";
-    box.dataset.cwd = cwd;
-    if (data.available === false) {
-      return void box.appendChild(el("div", "panel-error", `当前目录不是 git 仓库：${cwd}（可以用「工作区」切到项目目录）`, { "data-role": "git-diff-unavailable" }));
+  // ---- Git Diff（唯一改动视图：彩色逐行对比 + 未跟踪文件预览） ----
+  function syncDiffBadgeCount(count) {
+    if (!diffBadge) return;
+    const n = Number(count) || 0;
+    diffBadge.textContent = n > 0 ? String(n) : "";
+    diffBadge.hidden = n <= 0;
+  }
+
+  async function updateDiffBadge() {
+    const col = getActiveColumn();
+    const cwd = col?.cwd || "";
+    if (!col || col.cwdPending || (col.attachState !== "attached" && getWorkspaceRoot() && cwd && !relativeInside(cwd, getWorkspaceRoot()) === "")) return;
+    try {
+      const data = await panelJson(`/api/git/diff${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`);
+      if (data?.available === false) return syncDiffBadgeCount(0);
+      syncDiffBadgeCount(buildDiffEntries(data).length);
+    } catch {
+      syncDiffBadgeCount(0);
     }
-    const status = Array.isArray(data.status) ? data.status : [];
-    const stat = String(data.stat || "");
-    const patch = String(data.patch || "");
-    if (!status.length && !stat.trim() && !patch.trim()) {
-      return void box.appendChild(el("div", "preview-head", "工作区干净，没有未提交改动", { "data-role": "git-diff-clean" }));
-    }
-    if (status.length) {
-      const listBox = el("div", "file-list", null, { "data-role": "git-diff-status" });
-      for (const row of status) {
-        listBox.appendChild(el("div", "tree-label", `${row.code} ${row.path}`, {
-          "data-role": "git-status-row", "data-code": row.code, "data-path": row.path,
-        }));
-      }
-      box.appendChild(listBox);
-    }
-    if (stat.trim()) box.appendChild(el("pre", "preview-code", stat, { "data-role": "git-diff-stat" }));
-    if (data.truncated) box.appendChild(el("div", "preview-head", "patch 已截断（>2MiB）", { "data-role": "git-diff-truncated" }));
-    if (patch.trim()) box.appendChild(el("pre", "preview-code", patch, { "data-role": "git-diff-patch" }));
   }
 
   async function fillWorkspaceDiff(box, requestCwd) {
-    box.replaceChildren(el("div", "preview-head", "读取中…", { "data-role": "git-diff-loading" }));
+    box.replaceChildren(el("div", "panel-note", "读取中…", { "data-role": "git-diff-loading" }));
     try {
       const data = await panelJson(`/api/git/diff${requestCwd ? `?cwd=${encodeURIComponent(requestCwd)}` : ""}`);
       box.replaceChildren();
-      renderDiff(box, data);
+      renderDiffView(box, data, el);
+      syncDiffBadgeCount(data?.available === false ? 0 : buildDiffEntries(data).length);
     } catch (err) {
       box.replaceChildren();
       const e = panelErrorBox(err, "读取 Git diff 失败", () => fillWorkspaceDiff(box, requestCwd));
@@ -1191,157 +1306,41 @@ export function createPanels({
   async function openDiff() {
     const requestCwd = getActiveColumn()?.cwd || "";
     const shownCwd = requestCwd || getWorkspaceRoot();
-    openPanel(`Git diff · ${pathBase(shownCwd) || "工作区"}`, { actionLabel: "刷新", onAction: () => void openDiff() });
+    openPanel("diff", {});
     markPanelOpen("diff");
-    const box = el("div", "", null, { "data-role": "git-diff", "data-cwd": shownCwd });
+    const box = el("div", "diff-view", null, { "data-role": "git-diff", "data-cwd": shownCwd });
     panelBody.appendChild(box);
     await fillWorkspaceDiff(box, requestCwd);
   }
 
-  async function fetchTurnChanges() {
-    const sessionId = currentSessionId() || changesPanel.sessionId || "";
-    changesPanel.sessionId = sessionId || null;
-    const turn = getActiveColumn()?.lastTurn ?? null;
-    changesPanel.turn = turn;
-    const params = new URLSearchParams();
-    if (sessionId) params.set("session", sessionId);
-    if (Number.isInteger(turn) && turn > 0) params.set("turn", String(turn));
-    const qs = params.toString();
-    return panelJson(`/api/turn-changes${qs ? `?${qs}` : ""}`);
+  function openWorkspace(tab = lastPanelKind || "tree") {
+    const kind = tab === "files" || tab === "diff" ? tab : "tree";
+    if (kind === "files") return openFiles(fileCwd);
+    if (kind === "diff") return openDiff();
+    return openTree();
   }
 
-  function renderInlineDiff(slot, file) {
-    const diff = String(file.diff || "");
-    if (!diff.trim()) {
-      return void slot.appendChild(el("div", "preview-head", file.note ? `没有 diff 文本（${file.note}）` : "没有可显示的 diff（内容未变化或前后内容未保存）", { "data-role": "change-diff-empty" }));
-    }
-    const allLines = diff.replace(/\r\n/g, "\n").split("\n");
-    const MAX = 2000;
-    slot.appendChild(el("pre", "preview-code change-diff", allLines.length > MAX ? allLines.slice(0, MAX).join("\n") : diff, { "data-role": "change-diff" }));
-    if (allLines.length > MAX || file.diffTruncated) {
-      slot.appendChild(el("div", "preview-head", `diff 过长：仅显示前 ${MAX} 行（共 ${allLines.length} 行）`, { "data-role": "change-diff-truncated" }));
-    }
-  }
-
-  function renderChangeRow(file) {
-    const row = el("div", "change-item", null, { "data-role": "change-item", "data-path": file.path, "data-kind": file.kind });
-    const head = el("button", "change-row", null, { type: "button", "data-role": "change-row", "data-path": file.path, "data-kind": file.kind });
-    const summary = el("span", "change-lines", null, { "data-role": "change-lines" });
-    if (file.additions == null && file.deletions == null) summary.textContent = file.note ? `— ${file.note}` : "—";
-    else summary.append(el("span", "add", file.additions != null ? `+${file.additions}` : ""), el("span", "del", file.deletions != null ? `−${file.deletions}` : ""));
-    head.append(
-      el("span", "change-kind", file.kind, { "data-kind": file.kind, "data-role": "change-kind", title: KIND_LABELS[file.kind] || String(file.kind || "?") }),
-      el("span", "change-path", file.path, { "data-role": "change-path", title: file.path }),
-      summary,
-    );
-    const slot = el("div", "change-diff-slot", null, { hidden: true });
-    head.addEventListener("click", () => {
-      const open = head.dataset.open === "1";
-      head.dataset.open = open ? "0" : "1";
-      slot.hidden = open;
-      if (!open && !slot.dataset.rendered) { slot.dataset.rendered = "1"; renderInlineDiff(slot, file); }
-    });
-    row.append(head, slot);
-    return row;
-  }
-
-  async function renderTurnChanges(body) {
-    const loading = el("div", "changes-summary", "读取中…", { "data-role": "changes-summary" });
-    body.appendChild(loading);
-    let data;
-    try { data = await fetchTurnChanges(); }
-    catch (err) {
-      loading.remove();
-      const e = panelErrorBox(err, "读取本轮改动失败", () => void setChangesMode("turn"));
-      e.dataset.role = "changes-error";
-      return void body.appendChild(e);
-    }
-    loading.remove();
-    const files = Array.isArray(data.files) ? data.files : [];
-    changesPanel.signature = `${data.turn}|${files.map((f) => `${f.path}:${f.kind}:${f.additions}:${f.deletions}`).join("|")}`;
-    body.appendChild(el("div", "changes-summary",
-      files.length === 0
-        ? (data.turn == null ? "本轮改动：没有记录" : `本轮（第 ${data.turn} 轮）：没有文件改动`)
-        : `第 ${data.turn ?? "?"} 轮 · ${files.length} 个文件${data.truncated ? "（部分只记路径）" : ""}`,
-      { "data-role": "changes-summary", "data-turn": data.turn == null ? "" : String(data.turn) },
-    ));
-    if (!files.length) return void body.appendChild(el("div", "changes-empty", "这一轮没有文件改动", { "data-role": "change-empty" }));
-    const listBox = el("div", "change-list", null, { "data-role": "change-list" });
-    for (const file of files) listBox.appendChild(renderChangeRow(file));
-    body.appendChild(listBox);
-    if (data.truncated) {
-      body.appendChild(el("div", "changes-note", "本轮文件过多或过大：超出上限的文件只记录路径，不保存前后内容（无法生成 diff）。", { "data-role": "changes-truncated" }));
-    }
-  }
-
-  async function setChangesMode(mode) {
-    if (!changesPanel.body) return;
-    changesPanel.mode = mode;
-    for (const btn of document.querySelectorAll('[data-role="changes-tab"]')) {
-      const on = btn.dataset.mode === mode;
-      btn.dataset.active = on ? "1" : "0";
-      btn.setAttribute("aria-selected", on ? "true" : "false");
-    }
-    changesPanel.body.replaceChildren();
-    if (mode === "workspace") {
-      const box = el("div", "", null, { "data-role": "git-diff" });
-      changesPanel.body.appendChild(box);
-      return fillWorkspaceDiff(box, getActiveColumn()?.cwd || "");
-    }
-    await renderTurnChanges(changesPanel.body);
-  }
-
-  async function openChanges() {
-    const col = getActiveColumn();
-    const cwdBase = col?.cwd ? pathBase(col.cwd) : "";
-    changesPanel.mode = "turn";
-    changesPanel.sessionId = currentSessionId();
-    changesPanel.signature = "";
-    openPanel(`本轮改动${cwdBase ? ` · ${cwdBase}` : ""}`, {
-      actionLabel: "刷新",
-      onAction: () => { changesPanel.signature = ""; void (changesPanel.open ? setChangesMode(changesPanel.mode) : openDiff()); },
-    });
-    markPanelOpen("changes");
-    changesPanel.open = true;
-
-    const wrap = el("div", "changes-wrap", null, { "data-role": "changes-panel" });
-    const tabs = el("div", "changes-tabs", null, { role: "tablist" });
-    for (const [m, label] of [["turn", "本轮"], ["workspace", "工作区"]]) {
-      const btn = el("button", "changes-tab", label, { type: "button", "data-role": "changes-tab", "data-mode": m, role: "tab" });
-      btn.addEventListener("click", () => void setChangesMode(m));
-      tabs.appendChild(btn);
-    }
-    const body = el("div", "changes-body", null, { "data-role": "changes-body" });
-    wrap.append(tabs, body);
-    panelBody.appendChild(wrap);
-    changesPanel.body = body;
-    await setChangesMode("turn");
-  }
-
-  async function refreshTurnPanelIfOpen() {
-    if (!changesPanel.open || changesPanel.mode !== "turn" || !changesPanel.body) return;
-    let data;
-    try { data = await fetchTurnChanges(); } catch { return; }
-    const files = Array.isArray(data.files) ? data.files : [];
-    const sig = `${data.turn}|${files.map((f) => `${f.path}:${f.kind}:${f.additions}:${f.deletions}`).join("|")}`;
-    if (sig === changesPanel.signature) return;
-    changesPanel.body.replaceChildren();
-    changesPanel.signature = "";
-    await renderTurnChanges(changesPanel.body);
+  function toggleWorkspace() {
+    if (!panelEl.hidden) { closePanel(); return false; }
+    void openWorkspace(lastPanelKind || "tree");
+    return true;
   }
 
   panelClose?.addEventListener("click", closePanel);
+  panelPin?.addEventListener("click", () => setPinned(!panelPinned));
+  panelRefresh?.addEventListener("click", () => void refreshActiveTab());
+  workspaceBtn?.addEventListener("click", () => toggleWorkspace());
   $("open-tree")?.addEventListener("click", () => void openTree());
   $("open-files")?.addEventListener("click", () => void openFiles(""));
   $("mb-files")?.addEventListener("click", () => void openFiles(""));
   $("open-diff")?.addEventListener("click", () => void openDiff());
-  $("changes")?.addEventListener("click", () => void openChanges());
 
   return {
     openTree,
     openFiles,
     openDiff,
-    openChanges,
+    openWorkspace,
+    toggleWorkspace,
     openPlanSource,
     openPathInPanel,
     openFileLink,
@@ -1349,6 +1348,8 @@ export function createPanels({
     cloneSession,
     closePanel,
     isOpen: () => !panelEl.hidden,
+    isPinned: () => panelPinned,
+    setPinned,
     handleEscape: () => {
       if (panelEl.hidden) return false;
       if (filePreviewVisible()) closeFilePreview();
@@ -1356,6 +1357,6 @@ export function createPanels({
       return true;
     },
     maybeRefreshForActiveColumn,
-    refreshTurnPanelIfOpen,
+    updateDiffBadge,
   };
 }

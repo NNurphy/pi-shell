@@ -62,7 +62,7 @@ export function createResourcesPanel({ getColumns, getActive, confirm, toast, re
       subEl.dataset.full = full ? "1" : "";
       subEl.textContent = full
         ? `引擎 ${count}/${max} · 关掉不用的列可释放（点行内「释放」）`
-        : "RSS 为整棵进程树（pi + MCP 子进程），桥侧 5s 缓存。";
+        : "RSS 为整棵进程树（pi + MCP 子进程），服务端 5s 缓存。";
     }
   }
 

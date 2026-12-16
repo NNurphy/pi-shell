@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node: ≥22.19](https://img.shields.io/badge/node-%E2%89%A522.19-green.svg)](https://nodejs.org)
-[![Tests: 450/450](https://img.shields.io/badge/tests-450%2F450-brightgreen.svg)](bridge/test)
+[![Tests: 459/459](https://img.shields.io/badge/tests-459%2F459-brightgreen.svg)](bridge/test)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-success.svg)](bridge/package.json)
 [![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-tested-informational.svg)](#常见问题)
 
@@ -44,7 +44,7 @@
   - **多列**：一个页面单列或双列（最多 2 列），每列一个独立会话、独立引擎，可同时生成互不打断；
   - **多标签页**：还可以再开标签页，**各页布局独立、互不干扰**——2 列只是单页布局上限，不是总量上限；
   - **共享引擎池**：所有标签页的所有列共享一个引擎池，默认上限 4 个并发引擎；机器性能好可以调大——设置环境变量 `PI_SHELL_MAX_ENGINES=8` 再启动即可；
-  - **引擎默认常驻**：不会因为闲置被悄悄回收；池满 4/4 时**不淘汰**别人的引擎，而是提示你去「资源」面板手动释放。需要旧的「闲置回收」语义时，显式设置 `PI_SHELL_IDLE_MS=<毫秒>`。
+  - **活跃常驻 + 离页 60s 回收**：页面打开期间常驻不回收；关闭标签页且空闲满 60 秒后自动释放内存（后台正在跑的任务等跑完后再计时 60 秒），重开即可立即无缝接管；池满 4/4 时提示去「引擎资源」面板手动释放。
 - **断线不丢流**：每列一条 SSE 事件流，断线自动重试、按序号回放未落盘的尾巴；重启桥后也能自动接回上次的会话（含模型与思考级别），接不回来会明确提示并拦住发送。
 - **卸载 = 删目录**：不修改 `~/.pi/agent`（pi 自身运行期写入的 `settings.json` / `models-store.json` / `state/` / `sessions/` / `logs/` 除外）。
 
@@ -169,7 +169,7 @@ scripts\start-pi-shell.cmd
 ## 常用命令
 
 ```bash
-cd bridge && npm test                  # 单测：449/449（纯夹具会话与临时目录）
+cd bridge && npm test                  # 单测：459/459（纯夹具会话与临时目录）
 node scripts/rotate-logs.mjs --dry-run # 查看日志占用（去掉 --dry-run 才落盘）
 ```
 
@@ -241,8 +241,8 @@ node scripts/rotate-logs.mjs --dry-run # 查看日志占用（去掉 --dry-run �
 | **这个版本有什么** | [`CHANGELOG.md`](CHANGELOG.md)、[`RELEASE-NOTES.md`](RELEASE-NOTES.md)、[`docs/WHATS-NEW.md`](docs/WHATS-NEW.md) |
 | **视觉系统** | [`docs/DESIGN-SYSTEM.md`](docs/DESIGN-SYSTEM.md) |
 | **契约与实测事实** | [`docs/03-design.md`](docs/03-design.md) |
-| **断言“真跑过”** | [`bridge/test/`](bridge/test)（单测全部用夹具会话，`cd bridge && npm test` 应 **449/449**） |
-| **坏了怎么退** | 停进程 → 删 clone 目录 → 重新 `git clone` → `cd bridge && npm test`（应 449/449） |
+| **断言“真跑过”** | [`bridge/test/`](bridge/test)（单测全部用夹具会话，`cd bridge && npm test` 应 **459/459**） |
+| **坏了怎么退** | 停进程 → 删 clone 目录 → 重新 `git clone` → `cd bridge && npm test`（应 459/459） |
 
 ## 反馈
 

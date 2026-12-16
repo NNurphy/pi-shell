@@ -1,15 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" width="20" height="20" role="img" aria-label="pi-shell">
-  <!-- B8.1 标志：π 的骨架（页眉横笔 + 两条竖腿 = 两页页边），底部两条短横 = 两页页脚。
-       亮/暗两套单色（跟随系统），无渐变、无发光、无多色；与顶栏内联 svg 同一几何。 -->
   <style>
-    svg { color: #a8461c; }
-    @media (prefers-color-scheme: dark) { svg { color: #e3995f; } }
+    .plate { fill: #235a9b; }
+    .mark { stroke: #f2f7ff; }
+    @media (prefers-color-scheme: dark) {
+      .plate { fill: #1a2c47; }
+      .mark { stroke: #8ebdf0; }
+    }
   </style>
-  <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M3.75 5.5h12.5" />
-    <path d="M7.25 5.5v10.75" />
-    <path d="M12.75 5.5v10.75" />
-    <path d="M7.25 16.25h-3.5" />
-    <path d="M12.75 16.25h3.5" />
+  <rect class="plate" x="1" y="1" width="18" height="18" rx="4.5" />
+  <g class="mark" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4.25 6h11.5" />
+    <path d="M7.5 6v9.75" />
+    <path d="M12.5 6v9.75" />
+    <path d="M7.5 15.75H4.25" />
+    <path d="M12.5 15.75h3.25" />
   </g>
 </svg>

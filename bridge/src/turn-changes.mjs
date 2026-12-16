@@ -124,6 +124,16 @@ export class TurnChanges {
     return st;
   }
 
+  clearEngine(engine) {
+    const id = engine?.id ?? "default";
+    const st = this.states.get(id);
+    if (!st) return false;
+    if (st.metaTimer) { clearTimeout(st.metaTimer); st.metaTimer = null; }
+    this._enqueueSeal(st);
+    this.states.delete(id);
+    return true;
+  }
+
   _beginTurn(engine, st, record) {
     if (st.startedAt) {
       const hadFiles = st.files.size;

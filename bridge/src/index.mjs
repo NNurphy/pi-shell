@@ -22,7 +22,7 @@ import { McpProjectStore, MCP_PROJECTS_MAX, resolveMcpProjectsFile } from "./mcp
 import { WorkspaceFiles } from "./files.mjs";
 import { GitReadOnly } from "./git.mjs";
 import { TurnChanges } from "./turn-changes.mjs";
-import { Engine, EnginePool, DEFAULT_CLIENT, DEFAULT_ADOPT_GRACE_MS, resolveMaxEngines, resolveIdlePolicy, DEFAULT_IDLE_MS } from "./engines.mjs";
+import { Engine, EnginePool, DEFAULT_CLIENT, DEFAULT_ADOPT_GRACE_MS, resolveMaxEngines, resolveIdlePolicy, resolveDetachIdleMs, DEFAULT_IDLE_MS } from "./engines.mjs";
 import { SseTail, DEFAULT_MAX_BYTES } from "./sse-tail.mjs";
 import { SessionOpenCoordinator, resolveSettleMs } from "./session-open-coordinator.mjs";
 import { createMcpShim, listAvailableServers, loadShellMcpConfig, resolveMcpServers, shellMcpConfigPath, validateShellMcpConfig, writeShellMcpConfig } from "./mcp-config.mjs";
@@ -68,6 +68,7 @@ const PORT = Number.parseInt(PORT_RAW, 10);
 const INITIAL_CWD = path.resolve(process.env.PI_SHELL_CWD || os.homedir());
 const MAX_ENGINES = resolveMaxEngines(process.env.PI_SHELL_MAX_ENGINES);
 const { idlePolicy: IDLE_POLICY, idleMs: IDLE_MS_OPT_IN } = resolveIdlePolicy(process.env.PI_SHELL_IDLE_MS);
+const DETACH_IDLE_MS = resolveDetachIdleMs(process.env.PI_SHELL_DETACH_IDLE_MS);
 const ADOPT_GRACE_MS = (() => {
   const n = Number.parseInt(String(process.env.PI_SHELL_ADOPT_GRACE_MS ?? "").trim(), 10);
   return Number.isInteger(n) && n >= 1 ? n : DEFAULT_ADOPT_GRACE_MS;
@@ -319,6 +320,7 @@ const pool = new EnginePool({
   max: MAX_ENGINES,
   idlePolicy: IDLE_POLICY,
   idleMs: IDLE_MS_OPT_IN ?? DEFAULT_IDLE_MS,
+  detachIdleMs: DETACH_IDLE_MS,
   log,
   rssOf: async (engine) => (await rssProvider.rssByRoot([engine.pid])).get(engine.pid) ?? null,
   onRemove: (engine) => {
@@ -334,7 +336,7 @@ const syncWakeLock = () => wakeLock.sync(pool.list());
 
 log("info", "engine_idle_policy", {
   policy: IDLE_POLICY, idleMs: IDLE_POLICY === "never" ? null : pool.idleMs,
-  raw: process.env.PI_SHELL_IDLE_MS ?? null, max: MAX_ENGINES,
+  detachIdleMs: DETACH_IDLE_MS, raw: process.env.PI_SHELL_IDLE_MS ?? null, max: MAX_ENGINES,
 });
 
 const ATTACH_SETTLE_MS = resolveSettleMs(process.env.PI_SHELL_ATTACH_SETTLE_MS, { log });
@@ -688,7 +690,7 @@ function openEventStream(req, res, engine) {
   res.write("retry: 1000\n\n: connected\n\n");
   engine.extra.sseClients.add(res);
   sseClients.add(res);
-  engine.touch();
+  engine.noteConnected();
   engine.extra.noClientSince = 0;
 
   const since = readSinceSeq(req);
@@ -715,7 +717,8 @@ function openEventStream(req, res, engine) {
     sseClients.delete(res);
     if (dropped) {
       engine.extra.noClientSince = Date.now();
-      log("info", "sse_close", { engine: engine.id, clients: sseClients.size });
+      engine.noteDisconnected(engine.extra.noClientSince);
+      log("info", "sse_close", { engine: engine.id, clients: sseClients.size, sseRemaining: engine.sseCount() });
     }
   };
   req.on("close", cleanup);
@@ -1113,6 +1116,23 @@ async function handleEngineRelease(req, res, headerClient) {
   const released = await pool.release(engine, "manual");
   log("info", "engine_release_user", { client: target, engine: engine.id, pid, sessionFile, released });
   sendJson(res, 200, { ok: true, released, client: target, pid, sessionFile, engineCount: pool.size });
+}
+
+async function handleEngineDetach(req, res, headerClient) {
+  const body = await readJsonBody(req).catch(() => ({}));
+  const list = Array.isArray(body?.clients)
+    ? body.clients.filter((c) => typeof c === "string" && c.trim())
+    : [typeof body?.client === "string" && body.client.trim() ? body.client.trim() : headerClient].filter(Boolean);
+  const now = Date.now();
+  const detached = [];
+  for (const target of list) {
+    const engine = pool.find(target);
+    if (!engine) continue;
+    engine.noteDisconnected(now, { explicit: true });
+    detached.push(engine.id);
+  }
+  if (detached.length) log("info", "engine_detached", { clients: detached, count: detached.length });
+  sendJson(res, 200, { ok: true, detached });
 }
 
 async function handleEngineClaim(req, res, clientId) {
@@ -1523,20 +1543,12 @@ async function attachSession(engine, sessionPath, { cancelledByPrecheck = false,
   }
 }
 
-function adoptSwapBlocker(engine, sessionPath) {
+function adoptSwapBlocker(engine) {
   if (!engine) return null;
-  if (engine.state === "streaming") return "streaming";
-  const norm = (p) => String(p ?? "").replace(/\//g, "\\").toLowerCase();
-  const holding = engine.sessionFile ?? engine.claimedSessionFile ?? null;
-  return holding && norm(holding) !== norm(sessionPath) ? "session-busy" : null;
+  return engine.state === "streaming" ? "streaming" : null;
 }
 
-async function adoptOrphanEngine(res, engine, orphan, sessionPath) {
-  const clientId = engine.id;
-  if (pool.find(clientId) !== engine) {
-    log("warn", "session_open_adopt_skipped", { client: clientId, reason: "engine-mismatch", found: pool.find(clientId)?.id ?? null });
-    return false;
-  }
+async function adoptOrphanEngine(res, clientId, orphan, sessionPath) {
   const adopted = await pool.adopt(orphan, clientId);
   if (!adopted) return false;
   broadcastState(adopted, null, adopted.rpc?.state ?? "idle");
@@ -1558,21 +1570,35 @@ async function adoptOrphanEngine(res, engine, orphan, sessionPath) {
   }
 }
 
-async function handleSessionOpen(engine, req, res) {
-  const rpc = engine.rpc;
+async function openSessionRoute({ req, res, clientId }) {
   const body = await readJsonOrFail(req, res);
   if (!body) return;
   let sessionPath;
   try { sessionPath = await resolveSessionPath(body.path); } catch (err) {
     return sendError(res, HTTP_STATUS[err?.code] || 400, err?.code || "BAD_REQUEST", err?.message);
   }
+  const existing = pool.find(clientId);
+  if (!existing && pool.full()) {
+    const orphan = pool.adoptable(sessionPath, { graceMs: ADOPT_GRACE_MS, except: clientId });
+    if (orphan && orphan.rpc && !orphan.rpc.failed) {
+      if (await adoptOrphanEngine(res, clientId, orphan, sessionPath)) return;
+      if (res.headersSent || res.writableEnded) return;
+    }
+  }
+  const engine = opEngine(clientId, res, { tab: tabIdOf(req) });
+  if (!engine) return;
+  await handleSessionOpen(engine, body, sessionPath, res);
+}
+
+async function handleSessionOpen(engine, body, sessionPath, res) {
+  const rpc = engine.rpc;
 
   const owner = pool.sessionOwner(sessionPath, { except: engine.id });
   if (owner) {
     const orphan = owner.rpc && !owner.rpc.failed ? pool.adoptable(sessionPath, { graceMs: ADOPT_GRACE_MS, except: engine.id }) : null;
-    const blocked = adoptSwapBlocker(engine, sessionPath);
+    const blocked = adoptSwapBlocker(engine);
     if (orphan && !blocked) {
-      if (await adoptOrphanEngine(res, engine, orphan, sessionPath)) return;
+      if (await adoptOrphanEngine(res, engine.id, orphan, sessionPath)) return;
       if (res.headersSent || res.writableEnded) return;
     }
     log("warn", "session_open_conflict", { engine: engine.id, owner: owner.id, file: sessionPath, adoptable: !!orphan, blocked: blocked ?? (orphan ? null : "not-adoptable") });
@@ -1772,6 +1798,7 @@ async function handleNewSession(engine, req, res) {
   try {
     resetSseTail(engine, "new_session");
     attachCoordinator.reset(engine, "new-session");
+    turnChanges.clearEngine(engine);
     const data = await engine.rpc.request("new_session");
     if (data?.cancelled === true) {
       log("warn", "session_new_cancelled", { engine: engine.id, reason: "extension" });
@@ -2158,6 +2185,7 @@ const ROUTES = new Map([
   ["/api/mcp/config",       ["POST", ({ req, res }) => handleMcpConfigWrite(req, res)]],
   ["/api/engines/stats",    [["GET", "HEAD"], async ({ res }) => sendJson(res, 200, await buildEngineStats())]],
   ["/api/engine/release",   ["POST", ({ req, res, clientId }) => handleEngineRelease(req, res, clientId)]],
+  ["/api/engine/detach",    ["POST", ({ req, res, clientId }) => handleEngineDetach(req, res, clientId)]],
   ["/api/engine/claim",     ["POST", ({ req, res, clientId }) => handleEngineClaim(req, res, clientId)]],
   ["/api/engine/restart",   ["POST", ({ req, res, clientId }) => handleEngineRestart(req, res, clientId)]],
   ["/api/events",           ["GET", withOp((engine, req, res) => openEventStream(req, res, engine))]],
@@ -2191,7 +2219,7 @@ const ROUTES = new Map([
   ["/api/files",            ["GET", withPanel((ctx, req, res) => handleWorkspaceFileOp(req, res, ctx, "list"))]],
   ["/api/file",             ["GET", withPanel((ctx, req, res) => handleWorkspaceFileOp(req, res, ctx, "read"))]],
   ["/api/plan",             ["GET", withPanel((ctx, req, res) => handlePlan(req, res, ctx))]],
-  ["/api/session/open",     ["POST", withOp((engine, req, res) => handleSessionOpen(engine, req, res))]],
+  ["/api/session/open",     ["POST", openSessionRoute]],
   ["/api/session",          ["DELETE", ({ req, res }) => handleSessionDelete(req, res)]],
   ["/api/session/new",      ["POST", withOp((engine, req, res) => handleNewSession(engine, req, res))]],
   ["/api/prompt",           ["POST", withOp((engine, req, res) => handlePrompt(engine, req, res))]],

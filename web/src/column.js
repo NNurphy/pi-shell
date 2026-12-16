@@ -29,7 +29,7 @@ const CMD_SOURCES = ["builtin", "extension", "prompt", "skill"];
 const CMD_SOURCE_LABEL = { extension: "扩展命令", prompt: "提示词模板", skill: "技能", builtin: "内置命令" };
 const CMD_CLS_FLAG = { C1: "直通", C2: "壳内", C3: "需外部", C4: "不移植" };
 
-const TEXT_BRIDGE_DOWN = "桥未响应，正在等待…";
+const TEXT_BRIDGE_DOWN = "后台服务未响应，正在等待…";
 const TEXT_STARTING = "引擎正在启动，请稍候…";
 const TEXT_RECONNECT = "连接中断，正在重连…";
 const TEXT_ENGINE_MAYBE_STALLED = "引擎可能卡住，正在自动恢复…";
@@ -44,7 +44,7 @@ const HOTKEYS_TEXT = [
   "面板内 ↑ ↓         选择    Tab / Enter 插入（不发送）    Esc 关闭",
   "Ctrl+U            注入文件（落到本列附件）",
   "Esc               中止本轮（浮层 / 面板开着时先关它们）",
-  "⋯ 菜单            树 / 文件 / Diff / MCP / 资源 / 设置",
+  "⋯ 菜单 / 工作区    会话树 / 文件 / 改动 / MCP / 资源 / 设置",
 ].join("\n");
 
 const EL_ROLES = [
@@ -295,9 +295,19 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   };
 
   c.openSession = async (session) => {
-    if (!(await ensureEngine(() => c.openSession(session)))) return;
+    let adoptingOverCapacity = false;
+    if (c.released) {
+      const ok = await shell.claimEngine?.(c, () => c.openSession(session));
+      if (!ok) adoptingOverCapacity = true;
+      else {
+        c.released = false;
+        c.showNotice("");
+        c.paintStatus({ state: "idle" });
+        c.connect();
+      }
+    }
     if (c.sessionId) shell.rememberScroll(c.sessionId, el.log.scrollTop);
-    c.showNotice("");
+    if (!adoptingOverCapacity) c.showNotice("");
     if (c.sessionPath && !samePath(c.sessionPath, session.path)) markRestored("");
     c.attachSessionRef = session;
     c.setAttachState("viewing");
@@ -305,6 +315,13 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     try {
       const data = await c.postJson("/api/session/open", { path: session.path });
       if (openSeq !== c.openSeq) return data;
+      if (adoptingOverCapacity || c.released) {
+        c.released = false;
+        c.claimPending = false;
+        c.showNotice("");
+        c.paintStatus({ state: data?.state?.isStreaming ? "streaming" : "idle" });
+        c.connect();
+      }
       Object.assign(c, {
         sessionId: data.sessionId, lastTurn: null, bridgeSessionId: data.state?.sessionId ?? c.bridgeSessionId,
         sessionPath: session.path, cwd: session.cwd || data.cwd || "", lastEntryId: data.leafId ?? null,
@@ -319,14 +336,18 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       shell.onCwd(c);
       applySessionState(data.state);
       if (!c.restoreInflight) rememberWanted(data.state);
-      shell.refreshChanges();
+      shell.refreshChanges?.();
       shell.syncHeaderFromSession?.(c, { delay: 0, force: true });
       if (data.attach === "attached") { c.setAttachState("attached"); c.refreshStats(); }
       else if (c.attachState !== "failed") c.setAttachState("viewing", "接管中…（内容已可读，可先向上滚动查看）");
-      if (data.adopted) c.connect();
+      if (data.adopted && !adoptingOverCapacity) c.connect();
       shell.columnUpdated(c);
       return data;
     } catch (err) {
+      if (adoptingOverCapacity && err.status === 503) {
+        c.setAttachState("idle");
+        return;
+      }
       if (err.status === 409) {
         const taken = /已在另一个标签页打开/.test(err.message);
         if (!taken) Object.assign(c, { sessionPath: session.path, cwd: session.cwd || c.cwd, title: session.title || c.title });
@@ -358,12 +379,24 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     else pinToBottom();
   }
 
-  function loadEarlier() {
+  function loadEarlier(targetFrom = null) {
     const lazy = c.lazy;
     if (!lazy.body || lazy.renderedFrom <= 0) return;
-    const from = Math.max(0, lazy.renderedFrom - LAZY_CHUNK), before = el.log.scrollTop, beforeH = el.log.scrollHeight;
+    const from = Number.isInteger(targetFrom) ? Math.max(0, Math.min(lazy.renderedFrom, targetFrom)) : Math.max(0, lazy.renderedFrom - LAZY_CHUNK);
+    if (from >= lazy.renderedFrom) return;
+    const before = el.log.scrollTop, beforeH = el.log.scrollHeight;
     const anchor = lazy.more ? lazy.more.nextSibling : lazy.body.firstChild;
-    for (const entry of lazy.entries.slice(from, lazy.renderedFrom)) { noteToolMeta(lazy.sessionId, entry); appendEntryNode(lazy.body, entry, lazy.sessionId, anchor); }
+    const frag = document.createDocumentFragment();
+    for (const entry of lazy.entries.slice(from, lazy.renderedFrom)) {
+      noteToolMeta(lazy.sessionId, entry);
+      const aware = planAwareEntry(entry), node = renderEntry(aware.entry, lazy.sessionId);
+      if (!node) continue;
+      frag.appendChild(node);
+      if (aware.planPath) mountPlanCard(node, aware.planPath);
+      decorateUserMessage(node, aware.entry);
+    }
+    if (anchor) lazy.body.insertBefore(frag, anchor);
+    else lazy.body.appendChild(frag);
     lazy.renderedFrom = from;
     if (lazy.more) {
       if (from === 0) { lazy.more.remove(); lazy.more = null; }
@@ -372,6 +405,25 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     el.log.scrollTop = before + (el.log.scrollHeight - beforeH);
     lazy.body.dataset.entries = String(lazy.entries.length - lazy.renderedFrom);
   }
+
+  c.revealEntry = async (entryId) => {
+    if (!entryId || !el.log) return null;
+    const sel = `[data-entry-id="${CSS.escape(entryId)}"]`;
+    let node = el.log.querySelector(sel);
+    if (node) return node;
+    const idx = c.lazy?.entries?.findIndex((e) => e?.id === entryId) ?? -1;
+    if (idx >= 0 && idx < c.lazy.renderedFrom) {
+      loadEarlier(idx);
+      node = el.log.querySelector(sel);
+      if (node) return node;
+    }
+    if (c.sessionPath && c.state !== "streaming" && el.log.querySelector('[data-entry-id^="live-"]')) {
+      await authoritativeReload("tree-locate");
+      node = el.log.querySelector(sel);
+      if (node) return node;
+    }
+    return null;
+  };
 
   const isNearBottom = (node, threshold = NEAR_BOTTOM) => !node || node.scrollHeight - node.scrollTop - node.clientHeight <= threshold;
   const setJumpVisible = (visible) => { if (el.jumpBottom) el.jumpBottom.hidden = !visible; };
@@ -976,7 +1028,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     c.bridgeDownWaiting = c.bridgeDownNotified = false;
     c.recoveryPending = true;
     c.recoveryReason = "bridge-back";
-    showTransientText("桥已回来，正在重新连接…", 15000);
+    showTransientText("后台服务已回来，正在重新连接…", 15000);
   };
 
   c.noteBridgeDown = () => {
@@ -1005,7 +1057,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       if (reason === "retry" && !health) {
         c.bridgeDownWaiting = true;
         showRecoveryText(TEXT_BRIDGE_DOWN);
-        if (!c.bridgeDownNotified) { c.bridgeDownNotified = true; shell.toast?.("桥无响应：正在等待它回来，页面会自动接上", "warning"); }
+        if (!c.bridgeDownNotified) { c.bridgeDownNotified = true; shell.toast?.("后台服务无响应：正在等待它回来，页面会自动接上", "warning"); }
         clearTimeout(c.retryTimer);
         c.retryTimer = setTimeout(() => { c.retryTimer = null; void recoverColumn({ reason: "bridge-wait" }); }, 5000);
         return { ok: false, stage: "bridge-down" };
@@ -1014,7 +1066,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       c.bridgeDownNotified = c.bridgeDownWaiting = false;
       if (health && (wasBridgeDown || reason === "bridge-wait")) {
         Object.assign(c, { recoveryPending: true, recoveryReason: "bridge-back", retryAttempt: 0, restoreTriedFor: null });
-        showTransientText("桥已回来，正在重新连接…", 15000);
+        showTransientText("后台服务已回来，正在重新连接…", 15000);
         c.connect();
         return { ok: true, stage: "bridge-back" };
       }
@@ -1074,7 +1126,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   function scheduleReconnect() {
     const fast = [1000, 2000, 4000], delay = c.retryAttempt < fast.length ? fast[c.retryAttempt] : RECONNECT_SLOW_MS;
     c.retryAttempt += 1;
-    setConnection(false, c.bridgeDownWaiting ? `桥未响应，正在等待…（第 ${c.retryAttempt} 次重连，${delay / 1000}s 后）` : c.retryAttempt <= fast.length ? `事件流断开：${delay / 1000}s 后第 ${c.retryAttempt} 次重连…` : `事件流断开：已重试 ${c.retryAttempt} 次，仍在后台重试（每 ${RECONNECT_SLOW_MS / 1000}s 一次，可用「重试」立即重连）…`);
+    setConnection(false, c.bridgeDownWaiting ? `后台服务未响应，正在等待…（第 ${c.retryAttempt} 次重连，${delay / 1000}s 后）` : c.retryAttempt <= fast.length ? `事件流断开：${delay / 1000}s 后第 ${c.retryAttempt} 次重连…` : `事件流断开：已重试 ${c.retryAttempt} 次，仍在后台重试（每 ${RECONNECT_SLOW_MS / 1000}s 一次，可用「重试」立即重连）…`);
     clearTimeout(c.retryTimer);
     c.retryTimer = setTimeout(() => { c.retryTimer = null; c.connect(); }, delay);
   }
@@ -1719,7 +1771,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     const ms = Number.isFinite(bridgeMs) && bridgeMs >= 0 ? bridgeMs : Math.round(performance.now() - startedAt), result = data?.result ?? null;
     if (data?.kind === "rpc") {
       if (data.command === "get_session_stats") return showResultCard({ name, kind: "rpc", ms, rows: sessionStatsRows(result) });
-      if (data.command === "export_html") { const file = typeof result?.path === "string" ? result.path : ""; return showResultCard({ name, kind: "rpc", ms, rows: file ? [{ k: "导出文件", v: file }] : [], note: file ? "会话已导出（HTML）：可用「打开路径」看文件" : "导出完成（桥没回路径）", copy: file, path: file }); }
+      if (data.command === "export_html") { const file = typeof result?.path === "string" ? result.path : ""; return showResultCard({ name, kind: "rpc", ms, rows: file ? [{ k: "导出文件", v: file }] : [], note: file ? "会话已导出（HTML）：可用「打开路径」看文件" : "导出完成（服务未返回路径）", copy: file, path: file }); }
       if (data.command === "get_last_assistant_text") { const text = typeof result?.text === "string" && result.text ? result.text : ""; return showResultCard({ name, kind: "rpc", ms, ok: Boolean(text), text: text || "（没有可复制的回答：上一轮可能被中止，或只有工具调用）", copy: text }); }
       if (data.command === "set_session_name") return showResultCard({ name, kind: "rpc", ms, note: result ? "会话名已设置" : "已设置会话名（侧栏标题会同步刷新）" });
       const rows = result && typeof result === "object" ? jsonRows(result) : [];
@@ -1941,7 +1993,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     c.cwdPending = true;
     try {
       const data = await c.postJson("/api/session/new", cwd ? { cwd } : {});
-      Object.assign(c, { sessionId: null, sessionPath: null, title: "新会话", titleFromExt: false, cwd: data?.cwd || data?.state?.cwd || c.cwd, lastEntryId: null, restoreTriedFor: null });
+      Object.assign(c, { sessionId: null, sessionPath: null, lastTurn: null, title: "新会话", titleFromExt: false, cwd: data?.cwd || data?.state?.cwd || c.cwd, lastEntryId: null, restoreTriedFor: null });
       resetLive();
       el.log.replaceChildren();
       clearResultCards();

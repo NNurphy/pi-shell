@@ -5,9 +5,42 @@
 // - 命令 5s 超时 → TIMEOUT（上层映射 504）；patch >2 MiB 截断并标 truncated
 // - 非 git 仓库 → {available:false}
 import { execFile } from "node:child_process";
+import fsp from "node:fs/promises";
+import path from "node:path";
 
 export const GIT_TIMEOUT_MS = 5000;
 export const PATCH_MAX_BYTES = 2 * 1024 * 1024;
+export const UNTRACKED_MAX_FILES = 50;
+export const UNTRACKED_MAX_BYTES = 128 * 1024;
+
+async function readUntrackedFiles(cwd, status) {
+  const root = path.resolve(cwd || ".");
+  const out = [];
+  for (const row of status ?? []) {
+    if (out.length >= UNTRACKED_MAX_FILES) break;
+    if (String(row?.code ?? "").trim() !== "??") continue;
+    const relPath = String(row.path || "").replace(/^"|"$/g, "");
+    if (!relPath || relPath.endsWith("/")) continue;
+    const abs = path.resolve(root, relPath);
+    const rel = path.relative(root, abs);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    try {
+      const st = await fsp.stat(abs);
+      if (!st.isFile()) continue;
+      if (st.size > UNTRACKED_MAX_BYTES) {
+        out.push({ path: relPath, bytes: st.size, truncated: true, binary: false, content: "" });
+        continue;
+      }
+      const buf = await fsp.readFile(abs);
+      if (buf.includes(0)) {
+        out.push({ path: relPath, bytes: st.size, truncated: false, binary: true, content: "" });
+        continue;
+      }
+      out.push({ path: relPath, bytes: st.size, truncated: false, binary: false, content: buf.toString("utf8") });
+    } catch {}
+  }
+  return out;
+}
 
 function runGit(execFileImpl, args, { cwd, timeoutMs = GIT_TIMEOUT_MS, maxBuffer = 8 * 1024 * 1024 } = {}) {
   return new Promise((resolve, reject) => {
@@ -64,6 +97,7 @@ export class GitReadOnly {
     } catch {
       status = [];
     }
-    return { available: true, stat, patch, truncated, status };
+    const untracked = await readUntrackedFiles(cwd, status);
+    return { available: true, stat, patch, truncated, status, untracked };
   }
 }

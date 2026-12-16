@@ -2,6 +2,7 @@
 export const DEFAULT_CLIENT = "default";
 export const DEFAULT_MAX_ENGINES = 4;
 export const DEFAULT_IDLE_MS = 60000;
+export const DEFAULT_DETACH_IDLE_MS = 60000;
 export const MAX_PIN_MS = 2 * 60 * 60 * 1000;
 export const DEFAULT_ADOPT_GRACE_MS = 30000;
 
@@ -15,6 +16,9 @@ export class Engine {
     this.createdAt = now;
     this.lastSeenAt = now;
     this.streamStartedAt = null;
+    this.detachedAt = null;
+    this.hadSse = false;
+    this.explicitlyDetached = false;
     this.busyOps = 0;
     this.tabs = new Map();
     this.tab = null;
@@ -35,7 +39,25 @@ export class Engine {
   beginBusy(now = Date.now()) { this.busyOps += 1; return this.touch(now); }
   endBusy(now = Date.now()) { if (this.busyOps > 0) this.busyOps -= 1; return this.touch(now); }
   noteStreaming(now = Date.now()) { if (this.streamStartedAt == null) this.streamStartedAt = now; this.lastSeenAt = now; return this; }
-  noteSettled(now = Date.now()) { this.streamStartedAt = null; this.lastSeenAt = now; return this; }
+  noteSettled(now = Date.now()) {
+    this.streamStartedAt = null;
+    this.lastSeenAt = now;
+    if (this.sseCount() === 0 && (this.detachedAt != null || this.hadSse || this.explicitlyDetached)) {
+      this.detachedAt = now;
+    }
+    return this;
+  }
+  noteConnected(now = Date.now()) {
+    this.hadSse = true;
+    this.detachedAt = null;
+    this.explicitlyDetached = false;
+    return this.touch(now);
+  }
+  noteDisconnected(now = Date.now(), { explicit = false } = {}) {
+    if (explicit) this.explicitlyDetached = true;
+    if (this.sseCount() === 0 && (this.hadSse || explicit)) this.detachedAt = this.detachedAt ?? now;
+    return this;
+  }
 
   touchTab(tabId, now = Date.now(), takeoverMs = 10000) {
     if (!tabId) return { tab: this.tab, previous: null, tookOver: false };
@@ -66,7 +88,7 @@ export class Engine {
 export class EnginePool {
   constructor({
     create, max = DEFAULT_MAX_ENGINES, idlePolicy = "timed", idleMs = DEFAULT_IDLE_MS,
-    maxPinMs = MAX_PIN_MS, log = () => {}, now = Date.now, onRemove = null, rssOf = null,
+    detachIdleMs = DEFAULT_DETACH_IDLE_MS, maxPinMs = MAX_PIN_MS, log = () => {}, now = Date.now, onRemove = null, rssOf = null,
   } = {}) {
     this.create = create;
     this.onRemove = onRemove;
@@ -74,6 +96,7 @@ export class EnginePool {
     this.max = max;
     this.idlePolicy = idlePolicy === "never" ? "never" : "timed";
     this.idleMs = idleMs;
+    this.detachIdleMs = detachIdleMs;
     this.maxPinMs = maxPinMs;
     this.log = log;
     this.now = now;
@@ -96,12 +119,26 @@ export class EnginePool {
   pinSince(engine) { return engine?.streamStartedAt ?? engine?.lastSeenAt ?? 0; }
   pinExpired(engine, now = this.now()) { return Boolean(engine) && now - this.pinSince(engine) > this.maxPinMs; }
 
+  isDetachedExpired(engine, now = this.now()) {
+    return Boolean(
+      engine &&
+      this.detachIdleMs != null &&
+      engine.detachedAt != null &&
+      engine.sseCount() === 0 &&
+      engine.state !== "streaming" &&
+      !engine.busy &&
+      !engine.pinned &&
+      now - engine.detachedAt > this.detachIdleMs,
+    );
+  }
+
   isAlive(engine, now = this.now()) {
     if (!engine) return false;
     if (engine.pinned) return true;
     if (engine.state === "stopping") return false;
     if (engine.busy) return true;
     if (engine.state === "streaming") return !this.pinExpired(engine, now);
+    if (this.isDetachedExpired(engine, now)) return false;
     if (engine.sseCount() > 0 || this.idlePolicy === "never") return true;
     return now - engine.lastSeenAt <= this.idleMs;
   }
@@ -135,6 +172,8 @@ export class EnginePool {
     }
     engine.owner = clientId;
     engine.pinned = false;
+    engine.detachedAt = null;
+    engine.explicitlyDetached = false;
     return engine.touch(this.now());
   }
 
@@ -192,6 +231,10 @@ export class EnginePool {
         collect(engine, "pin-expired");
         continue;
       }
+      if (this.isDetachedExpired(engine, now)) {
+        collect(engine, "detach-idle");
+        continue;
+      }
       if (this.idlePolicy === "never" || engine.sseCount() > 0 || now - engine.lastSeenAt <= this.idleMs) continue;
       collect(engine, "idle-sweep");
     }
@@ -233,8 +276,9 @@ export class EnginePool {
   adoptable(sessionFile, { now = this.now(), graceMs = DEFAULT_ADOPT_GRACE_MS, except = null } = {}) {
     if (!sessionFile) return null;
     const engine = this.sessionOwner(sessionFile, { except });
-    if (!engine || engine.state === "stopping" || engine.sseCount() > 0 || now - engine.lastSeenAt < graceMs) return null;
-    return engine;
+    if (!engine || engine.state === "stopping" || engine.sseCount() > 0) return null;
+    if (engine.explicitlyDetached || engine.hadSse) return engine;
+    return now - engine.lastSeenAt < graceMs ? null : engine;
   }
 
   async adopt(engine, clientId, { reason = "adopt-swap" } = {}) {
@@ -261,6 +305,12 @@ const parsePositiveInt = (raw, fallback) => {
 
 export const resolveMaxEngines = (raw) => parsePositiveInt(raw, DEFAULT_MAX_ENGINES);
 export const resolveIdleMs = (raw) => parsePositiveInt(raw, DEFAULT_IDLE_MS);
+export function resolveDetachIdleMs(raw) {
+  const text = String(raw ?? "").trim().toLowerCase();
+  if (!text) return DEFAULT_DETACH_IDLE_MS;
+  if (text === "0" || text === "off" || text === "never") return null;
+  return parsePositiveInt(text, DEFAULT_DETACH_IDLE_MS);
+}
 
 export function resolveIdlePolicy(raw) {
   const text = String(raw ?? "").trim();
@@ -269,7 +319,7 @@ export function resolveIdlePolicy(raw) {
 
 export function recycleReasonKind(reason) {
   const r = String(reason ?? "");
-  if (r === "idle-sweep" || r === "idle" || r === "pin-expired") return "idle";
+  if (r === "idle-sweep" || r === "detach-idle" || r === "idle" || r === "pin-expired") return "idle";
   if (r === "capacity" || r === "evict") return "capacity";
   if (r === "manual" || r === "user-release" || r === "release") return "manual";
   return null;

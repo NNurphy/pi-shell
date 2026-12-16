@@ -1,23 +1,22 @@
 ﻿<#
-  pi-shell · 桌面快捷方式安装器（v1.5.4）
+  pi-shell · 桌面快捷方式安装器
   ------------------------------------------------------------------
-  一键创建 / 更新两个桌面快捷方式：
+  一键创建 / 更新桌面快捷方式：
       pi-shell.lnk        -> powershell 托盘入口 scripts\tray-pi-shell.ps1
                              （无常驻终端窗口；右下角托盘右键控制：打开页面 / 重启 / 停止；
                              tooltip 实时显示引擎数。调试入口仍是 scripts\start-pi-shell.cmd 控制台模式）
-      重启 pi-shell.lnk   -> scripts\restart-pi-shell.cmd（目标不变）
   图标：web\icons\pi-shell.ico（favicon.svg 的浅色变体，16/32/48/256）
   幂等：重复执行只是覆盖写同名 .lnk，无害。
 
   用法：
       powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-windows.ps1
-          在真实桌面创建 / 更新两个快捷方式。
+          在真实桌面创建 / 更新快捷方式。
       ... -DesktopDir <路径>
           写到指定目录（测试 / 多用户场景），默认真实桌面。
       ... -Remove
-          删除两个快捷方式（不存在也成功，退出码 0）。
+          删除快捷方式（不存在也成功，退出码 0）。
 
-  安全口径：只创建/删除本脚本名单里的两个 .lnk，绝不触碰其他桌面文件；
+  安全口径：只创建/删除本脚本名单里的 .lnk，绝不触碰其他桌面文件；
   不改注册表、不起进程、不碰 7788。图标来源见 scripts/make-icon.mjs。
 #>
 #requires -Version 5.1
@@ -44,11 +43,6 @@ $Links = @(
     Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $TrayScript + '"'
     WindowStyle = $TrayWindowStyle
     Description = 'pi-shell · 托盘模式（双击启动；右下角托盘右键控制，无常驻窗口）'
-  },
-  @{
-    Name = '重启 pi-shell.lnk'
-    Target = Join-Path $RepoRoot 'scripts\restart-pi-shell.cmd'
-    Description = '重启 pi-shell 桥（不用找 cmd 窗口）'
   }
 )
 

@@ -66,21 +66,22 @@ const fmtElapsed = (start) => (!start ? "0s" : `${Math.max(0, Math.round((Date.n
 
 const els = {
   list: $("sidebar-body"), columns: $("columns"), switcher: $("col-switcher"), split: $("split-control"),
-  state: $("state"), stateEngines: $("engines"), changes: $("changes"), changesCount: $("changes-count"),
-  changesLines: $("changes-lines"), wsPath: $("ws-path"), mbTitle: $("mb-title"), mbSub: $("mb-sub"),
-  mbFiles: $("mb-files"), openMenu: $("open-menu"), menu: $("overflow-menu"), pid: $("pid"), version: $("version"),
-  cwd: $("cwd"), searchClear: $("search-clear"), reload: $("reload-list"), model: $("model-select"),
+  state: $("state"), stateEngines: $("engines"), enginesText: $("engines-text"), wsToggle: $("ws-toggle"),
+  wsPath: $("ws-path"), mbTitle: $("mb-title"), mbSub: $("mb-sub"), mbFiles: $("mb-files"),
+  openWorkspace: $("open-workspace"), mainArea: $("main-area"), resourcesBadge: $("open-resources-badge"),
+  searchClear: $("search-clear"), reload: $("reload-list"), model: $("model-select"),
   reloadModels: $("reload-models"), thinking: $("thinking-select"), openPalette: $("open-palette"),
   newSession: $("new-session"), brandHome: $("brand-home"), openSettings: $("open-settings"), settings: $("settings"),
   prefTheme: $("pref-theme"), prefDensity: $("pref-density"), prefFont: $("pref-font"), prefHints: $("pref-hints"),
   settingsReset: $("settings-reset"), settingsClose: $("settings-close"), search: $("session-search"),
-  toggleSidebar: $("toggle-sidebar"), collapseSidebar: $("collapse-sidebar"), sidebarScrim: $("sidebar-scrim"),
-  sidebarResizer: $("sidebar-resizer"), toast: $("toast"), extStatus: $("ext-status"), modelsHint: $("models-hint"),
-  modal: $("modal"), restartBridge: $("restart-bridge"), restartOverlay: $("restart-overlay"),
-  restartTitle: $("restart-title"), restartNote: $("restart-note"), restartClose: $("restart-close"),
+  toggleSidebar: $("toggle-sidebar"), collapseSidebar: $("collapse-sidebar"), pinSidebar: $("pin-sidebar"),
+  sidebarScrim: $("sidebar-scrim"), sidebarResizer: $("sidebar-resizer"), toast: $("toast"),
+  extStatus: $("ext-status"), modelsHint: $("models-hint"), modal: $("modal"), restartBridge: $("restart-bridge"),
+  restartOverlay: $("restart-overlay"), restartTitle: $("restart-title"), restartNote: $("restart-note"),
+  restartClose: $("restart-close"),
 };
 
-// ---- 移动端抽屉 & 桌面侧栏折叠 / 拖拽 ----
+// ---- 移动端抽屉 & 桌面侧栏折叠 / 固定 / 拖拽 ----
 const MOBILE_MAX = 768;
 const isMobileLayout = () => window.matchMedia(`(max-width: ${MOBILE_MAX}px)`).matches;
 const sidebarOpen = () => document.body.dataset.sidebar === "open";
@@ -97,10 +98,27 @@ window.addEventListener("resize", () => { if (!isMobileLayout() && sidebarOpen()
 setSidebarOpen(false);
 
 const SIDEBAR_COLLAPSED_KEY = "pi-shell.sidebarCollapsed";
+const SIDEBAR_PIN_KEY = "pi-shell.sidebarPinned";
 const isSidebarCollapsed = () => document.body.dataset.sidebarCollapsed === "true";
+let sidebarPinned = readStorage(SIDEBAR_PIN_KEY, "0") === "1";
+function syncSidebarPinUi() {
+  if (!els.pinSidebar) return;
+  els.pinSidebar.classList.toggle("is-pinned", sidebarPinned);
+  els.pinSidebar.setAttribute("aria-pressed", sidebarPinned ? "true" : "false");
+  els.pinSidebar.title = sidebarPinned ? "已固定左侧栏（点击正文不收起）" : "固定左侧栏（固定后点击正文不自动收起）";
+}
+function setSidebarPinned(pinned, { persist = true } = {}) {
+  sidebarPinned = Boolean(pinned);
+  syncSidebarPinUi();
+  if (persist) writeStorage(SIDEBAR_PIN_KEY, sidebarPinned ? "1" : "0");
+  return sidebarPinned;
+}
+syncSidebarPinUi();
+
 function setSidebarCollapsed(collapsed, { persist = true } = {}) {
   const next = Boolean(collapsed);
   document.body.dataset.sidebarCollapsed = next ? "true" : "false";
+  els.wsToggle?.setAttribute("aria-expanded", next ? "false" : "true");
   if (els.collapseSidebar) {
     els.collapseSidebar.setAttribute("aria-expanded", next ? "false" : "true");
     els.collapseSidebar.setAttribute("aria-label", next ? "展开会话列表" : "收起会话列表");
@@ -110,7 +128,12 @@ function setSidebarCollapsed(collapsed, { persist = true } = {}) {
   return next;
 }
 setSidebarCollapsed(readStorage(SIDEBAR_COLLAPSED_KEY, "0") === "1", { persist: false });
-els.collapseSidebar?.addEventListener("click", () => setSidebarCollapsed(!isSidebarCollapsed()));
+els.collapseSidebar?.addEventListener("click", () => setSidebarCollapsed(true));
+els.pinSidebar?.addEventListener("click", () => setSidebarPinned(!sidebarPinned));
+els.wsToggle?.addEventListener("click", () => {
+  if (isMobileLayout()) setSidebarOpen(!sidebarOpen());
+  else setSidebarCollapsed(!isSidebarCollapsed());
+});
 
 const SIDEBAR_MIN = 260, SIDEBAR_MAX = 520, SIDEBAR_DEFAULT = 320, SIDEBAR_KEY = "pi-shell.sidebarWidth";
 const clampSidebarWidth = (raw) => {
@@ -169,88 +192,12 @@ applySidebarWidth(readStorage(SIDEBAR_KEY, SIDEBAR_DEFAULT));
 
 let workspaceRoot = "";
 let lastPiPid = null;
+let lastPiVersion = "";
 let healthMaxEngines = 0;
 const STATE_LABELS = {
   not_started: "未启动", starting: "启动中…", idle: "空闲", streaming: "运行中",
-  crashed: "已崩溃，等待重启", failed: "重启超限（请重启桥）", stopping: "停止中",
+  crashed: "已崩溃，等待重启", failed: "重启超限（请重启服务）", stopping: "停止中",
 };
-
-// ---- 顶栏溢出菜单 ----
-const menuOpen = () => !!els.menu && els.menu.hidden === false;
-function setMenu(open) {
-  if (!els.menu || !els.openMenu) return;
-  els.menu.hidden = !open;
-  els.openMenu.setAttribute("aria-expanded", open ? "true" : "false");
-  document.body.dataset.menu = open ? "open" : "closed";
-  if (!open && isMobileLayout()) els.openMenu.focus?.({ preventScroll: true });
-}
-if (els.openMenu) {
-  els.openMenu.addEventListener("click", (ev) => { ev.stopPropagation(); setMenu(!menuOpen()); });
-  els.menu?.addEventListener("click", (ev) => { if (ev.target.closest("[data-menu-close], button")) setMenu(false); });
-  document.addEventListener("pointerdown", (ev) => {
-    if (menuOpen() && !els.menu.contains(ev.target) && !els.openMenu.contains(ev.target)) setMenu(false);
-  });
-}
-
-// ---- Changes 计数 ----
-let changesToken = 0;
-function parseStatTotals(stat) {
-  const line = String(stat || "").split("\n").map((s) => s.trim()).filter((s) => /changed|insertion|deletion/i.test(s)).pop();
-  if (!line) return null;
-  const files = /(\d+) files? changed/.exec(line);
-  const add = /(\d+) insertions?\(\+\)/.exec(line);
-  const del = /(\d+) deletions?\(-\)/.exec(line);
-  return !files && !add && !del ? null : { add: add ? Number(add[1]) : 0, del: del ? Number(del[1]) : 0 };
-}
-
-async function refreshChanges() {
-  if (!els.changes) return;
-  const token = ++changesToken;
-  const col = activeColumn();
-  const cwd = col?.cwd || workspaceRoot;
-  if (col?.cwdPending || (col && col.attachState !== "attached" && workspaceRoot && cwd && !sameCwd(cwd, workspaceRoot))) {
-    els.changes.hidden = true;
-    return;
-  }
-  let turnFiles = 0;
-  try {
-    const sid = col?.sessionId || null;
-    const tRes = await panelFetch(`/api/turn-changes${sid ? `?session=${encodeURIComponent(sid)}` : ""}`, { cache: "no-store" });
-    if (tRes.ok) {
-      const tData = await tRes.json();
-      turnFiles = Array.isArray(tData?.files) ? tData.files.length : 0;
-      if (Number.isInteger(tData?.turn) && activeColumn()) activeColumn().lastTurn = activeColumn().lastTurn ?? tData.turn;
-    }
-  } catch {}
-  if (token !== changesToken) return;
-  if (turnFiles > 0) {
-    els.changesCount.textContent = String(turnFiles);
-    if (els.changesLines) { els.changesLines.replaceChildren(); els.changesLines.hidden = true; }
-    els.changes.title = `本轮改动 ${turnFiles} 个文件（点击看本轮改动 / 工作区 diff）`;
-    els.changes.hidden = false;
-    void panels.refreshTurnPanelIfOpen();
-    return;
-  }
-  try {
-    const res = await panelFetch(`/api/git/diff${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`, { cache: "no-store" });
-    const data = await res.json();
-    if (token !== changesToken) return;
-    const status = res.ok && data?.available !== false && Array.isArray(data.status) ? data.status : [];
-    if (!status.length) { els.changes.hidden = true; return; }
-    els.changesCount.textContent = String(status.length);
-    const totals = parseStatTotals(data.stat);
-    if (els.changesLines) {
-      els.changesLines.replaceChildren();
-      els.changesLines.hidden = !totals;
-      if (totals) els.changesLines.append(el("span", "add", `+${totals.add}`), el("span", "del", `−${totals.del}`));
-    }
-    els.changes.title = `工作区有 ${status.length} 个文件改动${totals ? ` · +${totals.add} −${totals.del}` : ""}（点击看本轮改动 / 工作区 diff）`;
-    els.changes.hidden = false;
-  } catch {
-    if (token === changesToken) els.changes.hidden = true;
-  }
-  void panels.refreshTurnPanelIfOpen();
-}
 
 // ---- 提示 & 全局请求 ----
 const showNotice = (text, isError = false) => activeColumn()?.showNotice(text, isError);
@@ -260,7 +207,7 @@ const toast = (text, type = "info", opts) => (text ? toaster.show(String(text), 
 const CONTROL_TIMEOUT_MS = 15000;
 const CONTROL_SLOW_RE = /^\/api\/session\/(open|new|fork|clone)\b/;
 const CONTROL_SLOW_TIMEOUT_MS = 65000;
-const BRIDGE_TIMEOUT_TEXT = "桥无响应，请用托盘或桌面快捷方式重启";
+const BRIDGE_TIMEOUT_TEXT = "后台服务无响应，请用托盘或桌面快捷方式重启";
 
 async function fetchWithTimeout(url, init = {}, ms = CONTROL_TIMEOUT_MS) {
   const ctl = new AbortController();
@@ -831,7 +778,7 @@ els.thinking.addEventListener("change", async () => {
   } catch (err) { showNotice(`切换思考级别失败：${err.message}`, true); }
 });
 
-// ---- 重启桥 ----
+// ---- 重启服务 ----
 const setRestartText = (title, note = "", kind = "info") => {
   els.restartTitle.textContent = title;
   els.restartNote.textContent = note;
@@ -840,18 +787,18 @@ const setRestartText = (title, note = "", kind = "info") => {
 
 async function restartBridge() {
   const ok = await confirmModal(
-    "重启会先停掉所有 pi 子进程再退出。启动脚本（桌面「pi-shell」）会在 1s 内拉起新代码。继续？",
-    { title: "重启桥", confirmText: "重启", cancelText: "取消" },
+    "重启会先停掉所有 pi 引擎进程再退出，桌面守护进程会在 1 秒内拉起新服务。继续？",
+    { title: "重启后台服务", confirmText: "重启", cancelText: "取消" },
   );
   if (!ok) return;
   const oldPid = lastPiPid;
   els.restartClose.hidden = true;
   els.restartOverlay.hidden = false;
-  setRestartText("桥正在重启…", "正在等待新代码启动（最多 35 秒）");
+  setRestartText("后台服务正在重启…", "正在等待新代码启动（最多 35 秒）");
   try { await postJson("/api/restart"); }
   catch (err) {
     if (err?.code === "BRIDGE_TIMEOUT") {
-      setRestartText("桥无响应，请用托盘或桌面快捷方式重启", `${err.message}。桥进程可能已经卡死（睡眠恢复/死锁），无法自己完成重启。`, "error");
+      setRestartText("服务无响应，请用托盘或桌面快捷方式重启", `${err.message}。后台进程可能已卡死（睡眠恢复/死锁），无法自行重启。`, "error");
       els.restartClose.hidden = false;
       return;
     }
@@ -863,15 +810,15 @@ async function restartBridge() {
       const body = await (await fetch("/api/health", { cache: "no-store" })).json();
       const pid = body?.pi?.pid ?? null;
       if (body?.ok && pid != null && pid !== oldPid) {
-        setRestartText("桥已重启", `新 pi pid ${pid}，正在刷新页面…`);
-        toast("桥已重启");
+        setRestartText("后台服务已重启", `新引擎 pid ${pid}，正在刷新页面…`);
+        toast("后台服务已重启");
         await sleep(600);
         location.reload();
         return;
       }
     } catch {}
   }
-  setRestartText("未能自动恢复，请双击桌面上的「重启 pi-shell」", "未检测到守护进程（重启循环）：手动用 node 起的桥退出后不会自动回来。", "error");
+  setRestartText("未能自动恢复，请双击桌面上的「重启 pi-shell」", "未检测到守护进程：手动命令行启动的服务退出后不会自动拉起。", "error");
   els.restartClose.hidden = false;
 }
 els.restartBridge.addEventListener("click", restartBridge);
@@ -934,6 +881,7 @@ if (storageBroken) toast("浏览器禁用了 localStorage：偏好只在本次�
 
 els.openSettings.addEventListener("click", () => (els.settings.hidden = false));
 els.settingsClose.addEventListener("click", () => (els.settings.hidden = true));
+els.settings?.addEventListener("pointerdown", (ev) => { if (ev.target === els.settings) els.settings.hidden = true; });
 els.prefTheme.addEventListener("change", () => { writePrefs({ ...prefs, theme: els.prefTheme.value }); applyPrefs(); });
 els.prefDensity.addEventListener("change", () => { writePrefs({ ...prefs, density: els.prefDensity.value }); applyPrefs(); });
 els.prefFont.addEventListener("change", () => { writePrefs({ ...prefs, font: els.prefFont.value }); applyPrefs(); });
@@ -1204,7 +1152,7 @@ const currentClientId = () => activeColumn()?.clientId || BASE_CLIENT_ID;
 
 const panels = createPanels({
   panelJson, getActiveColumn: activeColumn, getWorkspaceRoot: () => workspaceRoot,
-  list, toast, showNotice, setActive: (col) => setActive(col),
+  list, toast, showNotice, setActive: (col) => setActive(col), isMobileLayout,
 });
 const picker = createProjectPicker({
   list, getColumns: () => columns, getActiveColumn: activeColumn,
@@ -1242,7 +1190,7 @@ const shell = {
   toast, confirm: confirmModal, list, modalOpen: () => !els.modal.hidden, setSidebarOpen,
   isActiveColumn: (col) => !!col && col === activeColumn(),
   setActive: (col) => { if (col && col.key !== activeKey) setActive(col); },
-  columnUpdated, refreshChanges,
+  columnUpdated, refreshChanges: () => { if (panels.isOpen()) void panels.updateDiffBadge(); },
   rememberScroll: (id, top) => scrollMemory.set(id, top),
   recallScroll: (id) => scrollMemory.get(id),
   titleFor: titleForSession,
@@ -1252,7 +1200,7 @@ const shell = {
   pickCwd: (col) => picker.pickProjectDir(col),
   relocateCwd: (req) => picker.requestRelocate(req),
   loadCommands, commandsCached: () => commandCache,
-  piVersion: () => { const v = String(els.version?.textContent || "").trim(); return v && v !== "—" ? v : ""; },
+  piVersion: () => lastPiVersion,
   commandUi: runCommandUi,
   openPath: (target) => panels.openPathInPanel(target),
   modelUnavailable: reportModelUnavailable,
@@ -1274,8 +1222,9 @@ function setActive(col) {
 
 let changesTimer = null;
 function scheduleChanges() {
+  if (!panels.isOpen()) return;
   clearTimeout(changesTimer);
-  changesTimer = setTimeout(() => void refreshChanges(), 250);
+  changesTimer = setTimeout(() => void panels.updateDiffBadge(), 250);
 }
 
 function columnUpdated(c) {
@@ -1321,7 +1270,8 @@ function createColumnEntry(reuse = null) {
 }
 
 let lastLayoutWidth = -1, lastLayoutSig = "";
-const layoutSignature = () => `${Math.round(window.innerWidth || 0)}|${NARROW_QUERY.matches ? "narrow" : "wide"}|${columns.length}|${activeKey ?? ""}`;
+const isNarrowLayout = () => NARROW_QUERY.matches || (window.innerWidth > 0 && window.innerWidth <= 900);
+const layoutSignature = () => `${Math.round(window.innerWidth || 0)}|${isNarrowLayout() ? "narrow" : "wide"}|${columns.length}|${activeKey ?? ""}`;
 
 function buildSwitcher() {
   if (!els.switcher || els.switcher.hidden) return;
@@ -1353,7 +1303,7 @@ const syncSplitButtons = () => {
 };
 
 function applyLayout() {
-  const narrow = NARROW_QUERY.matches;
+  const narrow = isNarrowLayout();
   const total = columns.length;
   for (let i = 0; i < total; i++) {
     const col = columns[i];
@@ -1522,12 +1472,20 @@ els.newSession.addEventListener("click", () => activeColumn()?.newSession());
 els.brandHome?.addEventListener("click", () => activeColumn()?.brandHome());
 window.__piShellNewSession = () => activeColumn()?.newSession();
 
-// ---- 全局键盘 ----
+// ---- 全局键盘 & 点击正文自动收起未固定侧栏 ----
+els.mainArea?.addEventListener("pointerdown", (ev) => {
+  if (ev.target?.closest?.(".sidebar-resizer, .panel-resizer")) return;
+  if (!isMobileLayout()) {
+    if (!isSidebarCollapsed() && !sidebarPinned) setSidebarCollapsed(true);
+    if (panels.isOpen() && !panels.isPinned()) panels.closePanel();
+  }
+});
+
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
     if (picker.isOpen()) { ev.preventDefault(); picker.handleEscape(); return; }
     if (!els.modal.hidden) { confirmResolve?.(false); return; }
-    if (menuOpen()) { ev.preventDefault(); setMenu(false); els.openMenu.focus(); return; }
+    if (els.settings && !els.settings.hidden) { ev.preventDefault(); els.settings.hidden = true; return; }
     if (sidebarOpen()) { ev.preventDefault(); setSidebarOpen(false); els.toggleSidebar?.focus(); return; }
     const colWithPanel = columns.find((c) => c.commandPanelOpen());
     if (colWithPanel) { ev.preventDefault(); colWithPanel.closeCommandPanel(); return; }
@@ -1571,13 +1529,19 @@ function scheduleHealthPoll() {
 function paintEngineCount() {
   if (!els.stateEngines) return;
   const count = enginesSnapshot.length, max = healthMaxEngines;
-  els.stateEngines.textContent = count ? `引擎 ${count}${max ? `/${max}` : ""}` : "";
+  const text = count ? `引擎 ${count}${max ? `/${max}` : ""}` : "";
+  if (els.enginesText) els.enginesText.textContent = text;
+  else els.stateEngines.textContent = text;
+  if (els.resourcesBadge) {
+    els.resourcesBadge.textContent = count ? `${count}${max ? `/${max}` : ""}` : "";
+    els.resourcesBadge.hidden = count === 0;
+  }
   els.stateEngines.hidden = count === 0;
   const full = count > 0 && max > 0 && count >= max;
   if (full) els.stateEngines.dataset.full = "1";
   else delete els.stateEngines.dataset.full;
   els.stateEngines.title = count
-    ? `已认领 pi 引擎 ${count}${max ? ` / 上限 ${max}` : ""}${full ? " · 已满：点开可释放不用的引擎" : " · 点开查看/释放"}${healthWakeLock?.active ? " · 防休眠中（允许熄屏）" : ""}`
+    ? `已启动 pi 引擎 ${count}${max ? ` / 上限 ${max}` : ""}${full ? " · 已满：点开可释放不用的引擎" : " · 点开查看/释放"}${healthWakeLock?.active ? " · 防休眠中（允许熄屏）" : ""}`
     : "";
 }
 
@@ -1594,11 +1558,8 @@ async function pollHealth() {
     healthWakeLock = body.wakeLock ?? null;
     const pi = body.pi;
     if (pi) {
-      els.pid.textContent = pi.pid == null ? "—" : String(pi.pid);
       if (pi.pid != null) lastPiPid = pi.pid;
-      els.version.textContent = pi.version ?? "—";
-      els.cwd.textContent = pi.cwd ?? "—";
-      els.cwd.title = pi.cwd ?? "";
+      if (pi.version) lastPiVersion = String(pi.version);
       workspaceRoot = pi.cwd ?? workspaceRoot;
     }
     for (const col of columns) {
@@ -1619,7 +1580,7 @@ async function pollHealth() {
     for (const col of columns) col.noteBridgeDown?.();
     els.state.textContent = "disconnected";
     els.state.dataset.state = "disconnected";
-    els.state.title = "桥不可达（已断开）";
+    els.state.title = "后台服务不可达（已断开）";
     document.body.dataset.engine = "disconnected";
   } finally {
     clearTimeout(timer);
@@ -1644,9 +1605,20 @@ function startUi() {
   void loadModels(activeColumn());
   void loadThinkingLevels();
   void list.load();
-  void refreshChanges();
   void syncHeaderFromSession(activeColumn(), { delay: 0, force: true });
 }
+
+window.addEventListener("pagehide", () => {
+  const clients = columns.filter((c) => !c.released && c.clientId).map((c) => c.clientId);
+  if (!clients.length) return;
+  const payload = JSON.stringify({ clients });
+  try {
+    if (navigator.sendBeacon?.("/api/engine/detach", new Blob([payload], { type: "application/json" }))) return;
+  } catch {}
+  try {
+    void nativeFetch("/api/engine/detach", { method: "POST", headers: { "Content-Type": "application/json" }, body: payload, keepalive: true });
+  } catch {}
+});
 
 function scheduleClaimRetry() {
   clearTimeout(claimRetryTimer);
@@ -1793,4 +1765,11 @@ window.__piShell = {
   closeResources: () => resourcesPanel.close(),
   get sidebarCollapsed() { return isSidebarCollapsed(); },
   setSidebarCollapsed,
+  get sidebarPinned() { return sidebarPinned; },
+  setSidebarPinned,
+  openWorkspace: (tab) => panels.openWorkspace(tab),
+  closeWorkspace: () => panels.closePanel(),
+  get workspaceOpen() { return panels.isOpen(); },
+  get workspacePinned() { return panels.isPinned(); },
+  setWorkspacePinned: (v) => panels.setPinned(v),
 };

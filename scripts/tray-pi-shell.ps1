@@ -521,7 +521,7 @@ $restartItem.Add_Click({
   # #71：点击 = 派一个 worker 就返回（不再在本进程里 WaitHealthy，桥卡死也不影响菜单）
   $ok = Start-ActionWorker 'restart'
   Set-Pending '重启中…' 45000
-  if ($ok) { Show-Balloon '正在重启 pi-shell…（菜单仍可用）' } else { Show-Balloon '派发重启失败：请双击桌面「重启 pi-shell」' 'Error' }
+  if ($ok) { Show-Balloon '正在重启 pi-shell…（菜单仍可用）' } else { Show-Balloon '派发重启失败：请托盘右键「停止」后再双击桌面「pi-shell」' 'Error' }
 }) | Out-Null
 $menu.MenuItems.Add($restartItem) | Out-Null
 $stopItem = New-Object System.Windows.Forms.MenuItem('停止(&S)')
@@ -568,7 +568,7 @@ $timer.Add_Tick({
           } else {
             Log "tray restart result: fail ms=$ms"
             Set-Pending '' 0
-            Show-Balloon '重启失败：查看 logs\tray.log / logs\launcher.log，或双击桌面「重启 pi-shell」' 'Error'
+            Show-Balloon '重启失败：查看 logs\tray.log / logs\launcher.log，或运行 scripts\restart-pi-shell.cmd' 'Error'
           }
         }
         default { Log "tray signal ignored: $name" }
@@ -599,7 +599,7 @@ $timer.Add_Tick({
       if (-not $cmdAlive -and -not $st.ok) {
         $script:gaveUp = $true
         Log 'tray give-up detected (supervisor exited, bridge down)'
-        Show-Balloon 'pi-shell 自愈已放弃：桥多次崩溃后退出。查看 logs\bridge.log 后点「重启」。' 'Error'
+        Show-Balloon 'pi-shell 自愈已放弃：后台服务多次崩溃后退出。查看 logs\bridge.log 后点「重启」。' 'Error'
       }
     }
   } catch { Log "tick error: $($_.Exception.Message)" }

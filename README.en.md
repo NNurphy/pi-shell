@@ -8,7 +8,7 @@ English · **[简体中文](README.md)**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node: ≥22.19](https://img.shields.io/badge/node-%E2%89%A522.19-green.svg)](https://nodejs.org)
-[![Tests: 450/450](https://img.shields.io/badge/tests-450%2F450-brightgreen.svg)](bridge/test)
+[![Tests: 459/459](https://img.shields.io/badge/tests-459%2F459-brightgreen.svg)](bridge/test)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-success.svg)](bridge/package.json)
 [![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-tested-informational.svg)](#faq)
 
@@ -44,7 +44,7 @@ Working with pi in a terminal, you know these moments:
   - **Columns** — one or two per page (max 2), each an independent session with its own engine, all generating at the same time without interrupting each other;
   - **Tabs** — open more tabs, and **each page keeps its own layout, no interference**; 2 columns is a per-page limit, not a total;
   - **One shared engine pool** — every column across all tabs shares one engine pool, 4 concurrent engines by default; on a stronger machine, raise it — set `PI_SHELL_MAX_ENGINES=8` before starting;
-  - **Engines stay alive by default** — idle engines are no longer recycled behind your back; when the pool is full (4/4) pi-shell **does not evict** anyone, it tells you to free one from the Resources panel. Set `PI_SHELL_IDLE_MS=<ms>` explicitly if you want the old idle-recycle behavior.
+  - **Alive while open, 60s detach reclaim** — engines stay alive while a tab is open; once all tabs close and idle for 60s (or 60s after a background turn finishes), they recycle cleanly and re-opening resumes immediately; when full (4/4), pi-shell asks you to release one from Engine Resources.
 - **Stream survives disconnects** — one SSE event stream per column, automatic retry with sequence-number replay of the unwritten tail; after a bridge restart it re-attaches to your last session (model and thinking level included), and if it can't, it says so and blocks sending.
 - **Uninstall = delete the folder** — it modifies nothing under `~/.pi/agent` (except what pi itself writes at runtime: `settings.json` / `models-store.json` / `state/` / `sessions/` / `logs/`).
 
@@ -169,7 +169,7 @@ Prerequisite: install [Tailscale](https://tailscale.com) on both the computer an
 ## Common commands
 
 ```bash
-cd bridge && npm test                  # unit tests: 449/449 (fixtures + temp dirs only)
+cd bridge && npm test                  # unit tests: 459/459 (fixtures + temp dirs only)
 node scripts/rotate-logs.mjs --dry-run # inspect log usage (drop --dry-run to apply)
 ```
 
@@ -241,8 +241,8 @@ Developed and tested on Windows 11 + Node 24; the bridge and frontend are plain 
 | **See what changed** | [`CHANGELOG.md`](CHANGELOG.md), [`RELEASE-NOTES.md`](RELEASE-NOTES.md), [`docs/WHATS-NEW.md`](docs/WHATS-NEW.md) |
 | **Visual system** | [`docs/DESIGN-SYSTEM.md`](docs/DESIGN-SYSTEM.md) |
 | **Contracts and measured facts** | [`docs/03-design.md`](docs/03-design.md) |
-| **Verify it really ran** | [`bridge/test/`](bridge/test) (`cd bridge && npm test` → **449/449**) |
-| **Roll back if broken** | stop processes → delete the clone → `git clone` again → `cd bridge && npm test` (449/449) |
+| **Verify it really ran** | [`bridge/test/`](bridge/test) (`cd bridge && npm test` → **459/459**) |
+| **Roll back if broken** | stop processes → delete the clone → `git clone` again → `cd bridge && npm test` (459/459) |
 
 ## Feedback
 

@@ -8,8 +8,8 @@
 //            16/32/48/256 → PNG-in-ICO；对 1024 原图做像素级自检（边距对称/两条竖腿/
 //            底板覆盖率），不过重试一次，再不过退出非零——坏资产不落盘。
 //
-// 产物：web/icons/pi-shell.ico（rust 底 #A8461C + cream π，通用）
-//       web/icons/pi-shell-on-dark.ico（近黑底 #201913 + 橙 π #E3995F，深色任务栏）
+// 产物：web/icons/pi-shell.ico（深蓝底 #235A9B + 亮白 π #F2F7FF，通用）
+//       web/icons/pi-shell-on-dark.ico（夜蓝底 #16243A + 冰蓝 π #8EBDF0，深色任务栏）
 // 用法：node scripts/make-icon.mjs（幂等，按内容覆盖写）；EDGE_PATH 可指定 msedge。
 
 import { spawn } from "node:child_process";
@@ -25,8 +25,8 @@ const OUT_DIR = path.join(REPO_ROOT, "web", "icons");
 const RENDER_SIZE = 1024;
 const SIZES = [16, 32, 48, 256];
 const VARIANTS = [
-  { name: "pi-shell", plate: "#A8461C", mark: "#F6E9DC", desc: "通用变体（rust 底 + cream π）" },
-  { name: "pi-shell-on-dark", plate: "#201913", mark: "#E3995F", desc: "深色任务栏变体（近黑底 + 橙 π）" },
+  { name: "pi-shell", plate: "#235A9B", mark: "#F2F7FF", desc: "通用变体（品牌蓝底 + 亮白 π）" },
+  { name: "pi-shell-on-dark", plate: "#16243A", mark: "#8EBDF0", desc: "深色任务栏变体（夜蓝底 + 冰蓝 π）" },
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
