@@ -49,7 +49,7 @@ const HOTKEYS_TEXT = [
 
 const EL_ROLES = [
   ["no", "col-no"], ["title", "col-title"], ["mcp", "col-mcp"], ["model", "col-model"], ["close", "col-close"],
-  ["log", "log"], ["jumpBottom", "jump-bottom"], ["sessionBar", "session-bar"], ["sessionMeta", "session-meta"],
+  ["log", "log"], ["logWrap", "log-wrap"], ["colStatus", "col-status"], ["jumpBottom", "jump-bottom"], ["sessionBar", "session-bar"], ["sessionMeta", "session-meta"],
   ["stats", "stats"], ["widget", "widget"], ["form", "composer"], ["input", "composer-input"],
   ["composerResizer", "composer-resizer"], ["send", "send"], ["abort", "abort"], ["behavior", "behavior"],
   ["planMode", "plan-mode"], ["planModeClose", "plan-mode-close"], ["imageInput", "image-input"],
@@ -223,24 +223,46 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   const savedComposerH = Number(readStorage(COMPOSER_H_KEY));
   if (Number.isFinite(savedComposerH) && savedComposerH >= MIN_COMPOSER_H) applyComposerHeight(savedComposerH, { persist: false });
 
-  // ============================ Notices & Attach State ============================
-  c.showNotice = (text, isError = false, action = null) => {
+  // ============================ Unified Status Strip (Connection > Attach > Notice) ============================
+  const statusState = { conn: false, attach: false, notice: false };
+
+  function syncStatusStrip() {
+    const showConn = statusState.conn;
+    const showAttach = !showConn && statusState.attach;
+    const showNotice = !showConn && !showAttach && statusState.notice;
+    if (el.reconnect) el.reconnect.hidden = !showConn;
+    if (el.attachBanner) el.attachBanner.hidden = !showAttach;
+    if (el.notice) el.notice.hidden = !showNotice;
+    if (el.colStatus) el.colStatus.hidden = !(showConn || showAttach || showNotice);
+    shell.refreshToastLayout?.();
+  }
+
+  c.showNotice = (text, isErrorOrKind = false, action = null) => {
     if (!el.notice) return;
-    el.notice.textContent = text || "";
-    el.notice.dataset.kind = isError ? "error" : "info";
-    el.notice.hidden = !text;
-    if (text && action?.label && typeof action.onClick === "function") el.notice.appendChild(mkBtn("notice-action", action.label, "notice-action", (ev) => { ev.preventDefault(); action.onClick(); }));
+    const kind = typeof isErrorOrKind === "string" ? isErrorOrKind : isErrorOrKind ? "error" : "info";
+    const msg = text || "";
+    statusState.notice = Boolean(msg);
+    el.notice.textContent = msg;
+    el.notice.dataset.kind = kind;
+    if (msg && action?.label && typeof action.onClick === "function") {
+      el.notice.appendChild(mkBtn("notice-action", action.label, "notice-action", (ev) => { ev.preventDefault(); action.onClick(); }));
+    }
+    syncStatusStrip();
   };
 
   c.setAttachState = (next, text = "", { cwdMissing = false } = {}) => {
     c.attachState = next;
     c.cwdMissing = next === "failed" && (cwdMissing === true || /项目目录已移动或删除/.test(String(text || "")));
-    el.attachBanner.hidden = next === "idle" || next === "attached";
+    statusState.attach = next !== "idle" && next !== "attached";
     el.attachText.textContent = text || (next === "viewing" ? "读取中…" : next === "failed" ? "接管失败：当前为只读浏览" : "");
     el.attachRetry.hidden = next !== "failed";
     if (el.attachRelocate) el.attachRelocate.hidden = !c.cwdMissing;
     applyComposerState();
-    if (el.attachBanner) el.attachBanner.dataset.state = next;
+    if (el.attachBanner) {
+      el.attachBanner.dataset.state = next;
+      el.attachBanner.dataset.kind = next === "failed" ? "warning" : "info";
+    }
+    syncStatusStrip();
     shell.columnUpdated(c);
   };
 
@@ -271,7 +293,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   c.extStack = createExtStack({
     root: el.extStack,
-    onRespond: async (id, payload) => { try { await c.postJson("/api/ext-ui-response", { id, ...payload }); } catch (err) { c.showNotice(`回执失败：${err.message}`, true); } },
+    onRespond: async (id, payload) => { try { await c.postJson("/api/ext-ui-response", { id, ...payload }); } catch (err) { shell.toast?.(`回执失败：${err.message}`, "error"); } },
     restoreFocus: () => c.focus(),
     isActive: () => shell.isActiveColumn?.(c) ?? true,
     notify: (text, kind) => shell.toast(text, kind),
@@ -306,7 +328,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         c.connect();
       }
     }
-    if (c.sessionId) shell.rememberScroll(c.sessionId, el.log.scrollTop);
+    if (c.sessionId) shell.rememberScroll(c.sessionId, { pinned: c.pinned, top: el.log.scrollTop });
     if (!adoptingOverCapacity) c.showNotice("");
     if (c.sessionPath && !samePath(c.sessionPath, session.path)) markRestored("");
     c.attachSessionRef = session;
@@ -328,7 +350,6 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         title: session.title || String(data.sessionId || "").slice(0, 8) || "会话", titleFromExt: false, restoreTriedFor: null,
       });
       if (data.adopted) c.lastSeq = null;
-      renderSession(data);
       shell.list.setCurrent(data.sessionId);
       shell.setSidebarOpen(false);
       el.sessionMeta.textContent = `${String(data.sessionId || "?").slice(0, 8)} · ${c.cwd} · ${data.entries?.length ?? 0} 条条目`;
@@ -340,6 +361,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       shell.syncHeaderFromSession?.(c, { delay: 0, force: true });
       if (data.attach === "attached") { c.setAttachState("attached"); c.refreshStats(); }
       else if (c.attachState !== "failed") c.setAttachState("viewing", "接管中…（内容已可读，可先向上滚动查看）");
+      renderSession(data);
       if (data.adopted && !adoptingOverCapacity) c.connect();
       shell.columnUpdated(c);
       return data;
@@ -351,8 +373,13 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       if (err.status === 409) {
         const taken = /已在另一个标签页打开/.test(err.message);
         if (!taken) Object.assign(c, { sessionPath: session.path, cwd: session.cwd || c.cwd, title: session.title || c.title });
-        c.setAttachState("failed", taken ? "只读浏览：该会话已在另一个标签页打开" : "只读浏览：项目目录已移动或删除", { cwdMissing: !taken });
-        c.showNotice(taken ? `打开失败：${err.message.replace(/^CONFLICT:\s*/, "")}（当前为只读）` : `打开失败：项目目录已移动或删除（409 CONFLICT）—— ${err.message}。点上方「重定位目录…」把会话迁到改名后的目录`, true);
+        c.setAttachState(
+          "failed",
+          taken
+            ? `只读浏览：${err.message.replace(/^CONFLICT:\s*/, "")}`
+            : `只读浏览：项目目录已移动或删除（409 CONFLICT）—— 点「重定位目录…」把会话迁到改名后的目录`,
+          { cwdMissing: !taken },
+        );
         if (!taken) void shell.list?.load?.(undefined, { silent: true });
         return;
       }
@@ -360,7 +387,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     }
   };
 
-  function renderSession(data) {
+  function renderSession(data, { restoreScroll = true } = {}) {
     flushLivePaint();
     endEditState();
     const body = mk("div", "entries", null, { dataset: { role: "entries" } }), all = data.entries ?? [];
@@ -374,9 +401,20 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     c.liveNodes = null;
     resetLive();
     restoreResultCards(data.sessionId);
-    const saved = shell.recallScroll(data.sessionId);
-    if (typeof saved === "number") { el.log.scrollTop = saved; c.pinScrollAt = 0; syncPinned(); }
-    else pinToBottom();
+    observePinTargets(body);
+    const saved = restoreScroll ? shell.recallScroll(data.sessionId) : null;
+    if (saved && saved.pinned === false && typeof saved.top === "number") {
+      el.log.scrollTop = saved.top;
+      c.pinScrollAt = 0;
+      syncPinned();
+    } else if (typeof saved === "number") {
+      el.log.scrollTop = saved;
+      c.pinScrollAt = 0;
+      syncPinned();
+    } else {
+      pinToBottom();
+      requestAnimationFrame(() => { if (c.pinned && c.sessionId === data.sessionId) pinToBottom(); });
+    }
   }
 
   function loadEarlier(targetFrom = null) {
@@ -429,7 +467,19 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   const setJumpVisible = (visible) => { if (el.jumpBottom) el.jumpBottom.hidden = !visible; };
   const syncPinned = () => { c.pinned = isNearBottom(el.log); setJumpVisible(!c.pinned); return c.pinned; };
   const pinToBottom = () => { el.log.scrollTop = el.log.scrollHeight; c.pinScrollAt = performance.now(); c.pinScrollTop = el.log.scrollTop; c.pinned = true; setJumpVisible(false); };
-  const autoScrollIfPinned = (force = false) => { if (force) { pinToBottom(); return true; } if (!c.pinned) return false; el.log.scrollTop = el.log.scrollHeight; setJumpVisible(false); return true; };
+  const autoScrollIfPinned = (force = false) => { if (force) { pinToBottom(); return true; } if (!c.pinned) return false; el.log.scrollTop = el.log.scrollHeight; c.pinScrollAt = performance.now(); c.pinScrollTop = el.log.scrollTop; setJumpVisible(false); return true; };
+
+  const pinObserver = typeof ResizeObserver === "function"
+    ? new ResizeObserver(() => { if (c.pinned && el.log.isConnected) pinToBottom(); })
+    : null;
+  if (el.log) pinObserver?.observe(el.log);
+  function observePinTargets(body = c.lazy?.body) {
+    if (!pinObserver) return;
+    pinObserver.disconnect();
+    if (el.log) pinObserver.observe(el.log);
+    if (body?.isConnected) pinObserver.observe(body);
+    if (c.liveNodes?.isConnected) pinObserver.observe(c.liveNodes);
+  }
 
   el.jumpBottom?.addEventListener("click", () => { pinToBottom(); el.input.focus(); });
   el.log.addEventListener("scroll", () => {
@@ -466,6 +516,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     if (c.liveNodes?.isConnected) return c.liveNodes;
     c.liveNodes = mk("div", "live", null, { dataset: { role: "live" } });
     el.log.appendChild(c.liveNodes);
+    pinObserver?.observe(c.liveNodes);
     c.liveView = new Map();
     c.expandedTools.clear();
     stopDurationTicker();
@@ -981,7 +1032,11 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   };
 
   // ============================ SSE & Universal Watchdog ============================
-  const setConnection = (ok, text) => { el.reconnect.hidden = ok; if (!ok) el.reconnectText.textContent = text; };
+  const setConnection = (ok, text) => {
+    statusState.conn = !ok;
+    if (!ok) el.reconnectText.textContent = text;
+    syncStatusStrip();
+  };
   const showRecoveryText = (text) => { c.recoveryText = text; setConnection(false, text); };
 
   function clearRecoveryBanner() {
@@ -1108,7 +1163,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       idleMs: wd.idleMs, cooldownMs: wd.cooldownMs, lastDataAt: wd.lastDataAt, lastTransportAt: wd.lastTransportAt,
       silentMs, transportSilentMs: wd.lastTransportAt ? now - wd.lastTransportAt : silentMs, fires: wd.fires,
       streaming: c.state === "streaming", recoveryPending: c.recoveryPending, recoveryText: c.recoveryText,
-      bannerText: el.reconnect.hidden ? "" : el.reconnectText.textContent, bannerVisible: el.reconnect.hidden === false,
+      bannerText: statusState.conn ? el.reconnectText.textContent : "", bannerVisible: statusState.conn,
       bridgeState: c.healthRow?.state ?? null, bridgeSilentMs: c.healthRow?.silentMs ?? null,
       bridgePending: c.healthRow?.pending ?? null, healthAgeMs: c.healthAt ? now - c.healthAt : null,
       lastEngineHealth: c.lastEngineHealth, ...c.watchdogDebug,
@@ -1175,7 +1230,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       const data = await c.postJson("/api/session/open", { path: c.sessionPath });
       if (!data) return false;
       Object.assign(c, { sessionId: data.sessionId ?? c.sessionId, bridgeSessionId: data.state?.sessionId ?? c.bridgeSessionId, lastEntryId: data.leafId ?? c.lastEntryId });
-      renderSession(data);
+      renderSession(data, { restoreScroll: false });
       if (data.attach === "attached") c.setAttachState("attached");
       if (c.truncatedNotice) { c.truncatedNotice = false; c.showNotice("已按会话文件重新加载（断线期间仍有输出未能补齐）"); }
       el.sessionMeta.textContent = `${String(c.sessionId || "?").slice(0, 8)} · ${c.cwd} · ${data.entries?.length ?? 0} 条条目`;
@@ -1223,9 +1278,8 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         if (!data) { c.showNotice("会话恢复失败：未能重新接管上次的会话（点上方「重试接管」或刷新页面）", true); setConnection(false, "会话未接管：点「重试」重新接管"); return null; }
         c.restorePrefsPending = data.attach !== "attached";
         if (data.attach === "attached") await applyWanted();
-        c.showNotice("已恢复上次会话（引擎曾被回收，已重新接管）");
         markRestored("已恢复上次会话");
-        shell.toast("已恢复上次会话");
+        if (data.attach === "attached") shell.toast("已恢复上次会话（引擎已重新接管）", "info");
         return data;
       } catch (err) { c.showNotice(`会话恢复失败：${err.message}（点上方「重试接管」或刷新页面）`, true); setConnection(false, "会话未接管：点「重试」重新接管"); return null; }
     })();
@@ -1346,8 +1400,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         const targetFile = c.sessionPath || c.attachSessionRef?.path || null;
         if (targetFile && frame.sessionFile && !samePath(frame.sessionFile, targetFile)) return;
         const cwdMissing = /项目目录已移动或删除/.test(String(frame.reason || ""));
-        c.setAttachState("failed", cwdMissing ? `接管失败（${frame.code}）：项目目录已移动或删除 — 仍可只读浏览，点「重定位目录…」迁移会话` : `接管失败（${frame.code}）：${frame.reason || ""} — 仍可只读浏览`, { cwdMissing });
-        c.showNotice(cwdMissing ? `接管失败：项目目录已移动或删除（${frame.code}）—— 点上方「重定位目录…」把会话迁到改名后的目录` : `接管失败：${frame.code} ${frame.reason || ""}（内容仍可浏览，点上方「重试接管」）`, true);
+        c.setAttachState("failed", cwdMissing ? `接管失败（${frame.code}）：项目目录已移动或删除 — 仍可只读浏览，点「重定位目录…」迁移会话` : `接管失败（${frame.code}）：${frame.reason || ""} — 仍可只读浏览，点「重试接管」`, { cwdMissing });
         if (cwdMissing) void shell.list?.load?.(undefined, { silent: true });
         return;
       }
@@ -1399,7 +1452,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     c.streamStartedAt = c.enginePid = null;
     clearExtStatuses();
     c.setAttachState("idle");
-    c.showNotice(text);
+    c.showNotice(text, "warning");
     applyComposerState();
     shell.columnUpdated(c);
   };
@@ -1470,19 +1523,20 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       chip.appendChild(x);
       el.attachBar.appendChild(chip);
     });
+    shell.refreshToastLayout?.();
   }
 
   el.imageInput.addEventListener("change", async () => {
     for (const f of el.imageInput.files ?? []) {
-      if (!f.type.startsWith("image/")) c.showNotice(`不是图片文件：${f.name}`, true);
-      else try { c.attachments.push({ kind: "image", ...(await fileToBase64(f)) }); } catch (err) { c.showNotice(err.message, true); }
+      if (!f.type.startsWith("image/")) shell.toast?.(`不是图片文件：${f.name}`, "error");
+      else try { c.attachments.push({ kind: "image", ...(await fileToBase64(f)) }); } catch (err) { shell.toast?.(err.message, "error"); }
     }
     el.imageInput.value = "";
     paintAttachments();
   });
 
   el.fileInput.addEventListener("change", async () => {
-    for (const f of el.fileInput.files ?? []) try { c.attachments.push({ kind: "file", ...(await readTextFile(f)) }); } catch (err) { c.showNotice(err.message, true); }
+    for (const f of el.fileInput.files ?? []) try { c.attachments.push({ kind: "file", ...(await readTextFile(f)) }); } catch (err) { shell.toast?.(err.message, "error"); }
     el.fileInput.value = "";
     paintAttachments();
   });
@@ -1491,7 +1545,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     const input = mk("input", null, null, { type: "file", accept: "text/*,.md,.json,.jsonl,.txt,.js,.mjs,.ts,.py,.css,.html,.yml,.yaml" });
     input.addEventListener("change", async () => {
       if (!input.files?.[0]) return;
-      try { c.attachments.push({ kind: "file", ...(await readTextFile(input.files[0])) }); paintAttachments(); } catch (err) { c.showNotice(err.message, true); }
+      try { c.attachments.push({ kind: "file", ...(await readTextFile(input.files[0])) }); paintAttachments(); } catch (err) { shell.toast?.(err.message, "error"); }
     });
     input.click();
   };
@@ -1579,8 +1633,8 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       const cleared = await c.postJson("/api/clear-queue"), restored = [...(cleared?.steering ?? []), ...(cleared?.followUp ?? [])].join("\n");
       if (restored) { el.input.value = [el.input.value, restored].filter(Boolean).join("\n"); autoGrowInput(); shell.toast("已清空队列并把内容放回输入框"); }
     } catch (err) { console.warn("clear_queue failed", err); }
-    try { await c.postJson("/api/abort"); c.showNotice("已中止（pi 会执行完队列里剩余的已排队消息）"); }
-    catch (err) { c.showNotice(`中止失败：${err.message}`, true); }
+    try { await c.postJson("/api/abort"); shell.toast?.("已中止（pi 会执行完队列里剩余的已排队消息）", "info"); }
+    catch (err) { shell.toast?.(`中止失败：${err.message}`, "error"); }
   };
 
   el.form.addEventListener("submit", (ev) => { ev.preventDefault(); c.submitPrompt(el.behavior.hidden ? undefined : el.behavior.value); });
@@ -1655,7 +1709,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       el.input.focus();
       el.input.setSelectionRange(entity.text.length, entity.text.length);
       await c.submitPrompt();
-    } catch (err) { c.showNotice(`重发失败：${err.message}`, true); }
+    } catch (err) { shell.toast?.(`重发失败：${err.message}`, "error"); }
     finally {
       c.attachments = staged;
       paintAttachments();
@@ -1673,8 +1727,8 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       const forkable = entity.entryId && !String(entity.entryId).startsWith("live-");
       const res = forkable ? await shell.forkAt?.(entity.entryId, c) : { ok: false, reason: "这条消息还没有落盘条目 id" };
       beginEdit(node, entity, { prevValue, ordinal });
-      if (res?.ok) c.showNotice("已从这条重新开始（旧分支保留在树里）");
-      else c.showNotice(`无法从这条重新开始（${res?.cancelled ? "扩展取消了 fork" : res?.reason || "fork 失败"}）：已只把原文回填到输入框，发送即追加到当前分支`, true);
+      if (res?.ok) shell.toast?.("已从这条重新开始（旧分支保留在树里）", "info");
+      else shell.toast?.(`无法从这条重新开始（${res?.cancelled ? "扩展取消了 fork" : res?.reason || "fork 失败"}）：已只把原文回填到输入框，发送即追加到当前分支`, "warning");
       return;
     }
     beginEdit(node, entity, { prevValue, ordinal });
@@ -1984,7 +2038,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   // ============================ New Session / Stats / Header ============================
   c.newSession = async () => {
     if (!(await ensureEngine(() => c.newSession()))) return false;
-    if (c.state !== "idle") { c.showNotice("正在运行中：请先中止再新建会话", true); return false; }
+    if (c.state !== "idle") { shell.toast?.("正在运行中：请先中止再新建会话", "warning"); return false; }
     return shell.pickCwd ? shell.pickCwd(c) : c.createSession(c.cwd || null);
   };
 
@@ -2007,7 +2061,8 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       c.setAttachState("attached");
       applySessionState(data?.state);
       rememberWanted(data?.state);
-      c.showNotice("已新建会话：发出第一条消息后才会出现在左侧列表");
+      c.showNotice("");
+      shell.toast?.("已新建会话：发出第一条消息后才会出现在左侧列表", "info");
       markRestored("");
       shell.onCwd(c);
       shell.refreshChanges();
@@ -2018,7 +2073,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   };
 
   c.brandHome = async () => {
-    if (c.state !== "idle" && !c.released) return c.showNotice("正在运行中：请先中止再新建会话", true);
+    if (c.state !== "idle" && !c.released) return shell.toast?.("正在运行中：请先中止再新建会话", "warning");
     if (c.sessionId || el.log.querySelector(".entry, .entry-user, .msg") !== null) {
       if (!(await shell.confirm("回到新会话会清空当前对话区（会话本身仍保留在左侧列表，可随时点回来）。", { title: "回到新会话？", confirmText: "新会话", cancelText: "取消" }))) return;
     }

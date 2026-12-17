@@ -1,4 +1,4 @@
-// Toast stack v2 (#75): composer-anchored, 3-way close, merge ×N, max 3 visible + FIFO queue, #toast mirror.
+// Toast stack v2 (#75) + v2.1.1 dock/jump avoidance: composer/dock-anchored, 3-way close, merge ×N, max 3 visible + FIFO queue, #toast mirror.
 import { copyText, el as mk } from "./dom.js";
 
 export { copyText };
@@ -10,7 +10,7 @@ const TICK_MS = 100;
 const DEFAULT_COMPOSER_H = 96;
 const barPercent = (rec) => (rec.total > 0 ? Math.max(0, Math.min(100, (rec.remaining / rec.total) * 100)) : 0);
 
-export function createToaster({ root, mirror = null, composerOf = () => null } = {}) {
+export function createToaster({ root, mirror = null, composerOf = () => null, dockBoundaryOf = () => null, jumpZoneOf = () => null } = {}) {
   if (!root) throw new Error("createToaster: 缺少 root（#toast-stack）");
 
   const items = [];
@@ -20,8 +20,12 @@ export function createToaster({ root, mirror = null, composerOf = () => null } =
   let seq = 0;
   let destroyed = false;
   let observer = null;
-  let observedEl = null;
+  let observedComposer = null;
+  let observedDock = null;
+  let stackObserver = null;
   let lastH = -1;
+  let lastDockH = -1;
+  let lastJumpOffset = -1;
   let measureRaf = 0;
 
   function setComposerH(h) {
@@ -31,32 +35,78 @@ export function createToaster({ root, mirror = null, composerOf = () => null } =
     document.documentElement.style.setProperty("--composer-h", `${value}px`);
   }
 
+  function setDockH(h) {
+    const value = Math.max(0, Math.round(h)) || DEFAULT_COMPOSER_H;
+    if (Math.abs(value - lastDockH) < 1) return;
+    lastDockH = value;
+    document.documentElement.style.setProperty("--dock-h", `${value}px`);
+  }
+
+  function setJumpOffset(px) {
+    const value = Math.max(0, Math.round(px));
+    if (value === lastJumpOffset) return;
+    lastJumpOffset = value;
+    document.documentElement.style.setProperty("--jump-toast-offset", `${value}px`);
+  }
+
+  function syncJumpOffset() {
+    if (!items.length || !root.isConnected) return setJumpOffset(0);
+    const stackRect = root.getBoundingClientRect();
+    if (stackRect.height <= 0) return setJumpOffset(0);
+    const zone = (() => { try { return jumpZoneOf?.() ?? null; } catch { return null; } })();
+    const logRect = zone?.logWrap?.isConnected ? zone.logWrap.getBoundingClientRect() : null;
+    if (!logRect || logRect.width <= 0) return setJumpOffset(window.innerWidth <= 768 ? stackRect.height + 10 : 0);
+    const jumpW = zone?.jump?.isConnected && zone.jump.offsetWidth > 0 ? zone.jump.offsetWidth : 116;
+    const center = logRect.left + logRect.width / 2;
+    const bandLeft = center - jumpW / 2 - 10;
+    const bandRight = center + jumpW / 2 + 10;
+    const overlapsX = stackRect.left <= bandRight && stackRect.right >= bandLeft;
+    setJumpOffset(overlapsX ? stackRect.height + 10 : 0);
+  }
+
   function measureComposer() {
-    const node = observedEl;
-    if (!node?.isConnected) return setComposerH(DEFAULT_COMPOSER_H);
-    const rect = node.getBoundingClientRect();
-    setComposerH(rect.height <= 0 && rect.top <= 0 ? DEFAULT_COMPOSER_H : window.innerHeight - rect.top);
+    let compH = DEFAULT_COMPOSER_H;
+    if (observedComposer?.isConnected) {
+      const rect = observedComposer.getBoundingClientRect();
+      compH = rect.height <= 0 && rect.top <= 0 ? DEFAULT_COMPOSER_H : window.innerHeight - rect.top;
+    }
+    setComposerH(compH);
+
+    let dockH = compH;
+    if (observedDock?.isConnected) {
+      const dockRect = observedDock.getBoundingClientRect();
+      if (dockRect.bottom > 0) dockH = Math.max(compH, window.innerHeight - dockRect.bottom);
+    }
+    setDockH(dockH);
+    syncJumpOffset();
   }
 
   const scheduleMeasure = () => {
     if (!measureRaf) measureRaf = requestAnimationFrame(() => { measureRaf = 0; measureComposer(); });
   };
 
-  function observeComposer() {
-    let node = null;
-    try { node = composerOf?.() ?? null; } catch {}
-    if (node === observedEl) return measureComposer();
-    observedEl = node;
+  function observeLayoutTargets() {
+    let nextComposer = null;
+    let nextDock = null;
+    try { nextComposer = composerOf?.() ?? null; } catch {}
+    try { nextDock = dockBoundaryOf?.() ?? null; } catch {}
+    if (nextComposer === observedComposer && nextDock === observedDock) return measureComposer();
+    observedComposer = nextComposer;
+    observedDock = nextDock;
     observer?.disconnect();
     observer = null;
-    if (!node) return setComposerH(DEFAULT_COMPOSER_H);
-    if (typeof ResizeObserver === "function") {
+    if (typeof ResizeObserver === "function" && (nextComposer || nextDock)) {
       observer = new ResizeObserver(scheduleMeasure);
-      observer.observe(node);
+      if (nextComposer) observer.observe(nextComposer);
+      if (nextDock && nextDock !== nextComposer) observer.observe(nextDock);
     }
     measureComposer();
   }
 
+  if (typeof ResizeObserver === "function") {
+    stackObserver = new ResizeObserver(syncJumpOffset);
+    stackObserver.observe(root);
+  }
   window.addEventListener("resize", scheduleMeasure);
   window.visualViewport?.addEventListener("resize", scheduleMeasure);
 
@@ -156,6 +206,7 @@ export function createToaster({ root, mirror = null, composerOf = () => null } =
     if (!ticker && !destroyed && items.length > 0) ticker = setInterval(tick, TICK_MS);
     if (items.length === 0 && ticker) { clearInterval(ticker); ticker = null; }
     syncMirror();
+    syncJumpOffset();
   }
 
   function closeItem(rec, reason) {
@@ -199,7 +250,7 @@ export function createToaster({ root, mirror = null, composerOf = () => null } =
     };
     byKey.set(key, rec);
     queue.push(rec);
-    observeComposer();
+    observeLayoutTargets();
     pump();
     return rec;
   }
@@ -214,6 +265,7 @@ export function createToaster({ root, mirror = null, composerOf = () => null } =
     items.length = queue.length = 0;
     if (ticker) { clearInterval(ticker); ticker = null; }
     syncMirror();
+    setJumpOffset(0);
   }
 
   function destroy() {
@@ -222,16 +274,19 @@ export function createToaster({ root, mirror = null, composerOf = () => null } =
     destroyed = true;
     observer?.disconnect();
     observer = null;
+    stackObserver?.disconnect();
+    stackObserver = null;
     window.removeEventListener("resize", scheduleMeasure);
     window.visualViewport?.removeEventListener("resize", scheduleMeasure);
     if (measureRaf) cancelAnimationFrame(measureRaf);
     measureRaf = 0;
   }
 
-  requestAnimationFrame(() => { if (!destroyed) observeComposer(); });
+  requestAnimationFrame(() => { if (!destroyed) observeLayoutTargets(); });
 
   return {
     show,
+    refreshLayout: () => { if (!destroyed) observeLayoutTargets(); },
     closeTop: () => (items[0] ? closeItem(items[0], "escape") : false),
     clear,
     destroy,
@@ -239,6 +294,8 @@ export function createToaster({ root, mirror = null, composerOf = () => null } =
       visible: items.length,
       queued: queue.length,
       composerH: lastH,
+      dockH: lastDockH,
+      jumpOffset: lastJumpOffset,
       items: items.map((r) => ({ kind: r.kind, count: r.count, remaining: Math.round(r.remaining), total: r.total, paused: r.paused })),
       mirror: mirror ? { hidden: mirror.hidden, kind: mirror.dataset.kind ?? null, text: mirror.textContent } : null,
     }),

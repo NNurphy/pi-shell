@@ -1,7 +1,7 @@
 # ARCHITECTURE · 架构与代码地图
 
-> 适用范围：**pi-shell v2.1.0**（对称推挤双侧栏 + 一体式工作区 + 彩色 Git Diff + 60s 断连回收：bridge + 原生 ESM 前端，运行于本机官方 pi 1.9.1）
-> 最后更新：2026-12-16（2.1.0 生效；对称推挤工作区侧栏、树懒加载定位、文件主从预览、彩色 Git Diff、60s 断连回收与无缝接管、蓝调图标与服务术语统一，§24）
+> 适用范围：**pi-shell v2.1.1**（对称推挤双侧栏 + 一体式工作区 + 彩色 Git Diff + 60s 断连回收 + 贴底稳态与统一状态/气泡布局：bridge + 原生 ESM 前端，运行于本机官方 pi 1.9.1）
+> 最后更新：2026-12-17（2.1.1 生效；取消 `.entry` 占位高度估算与 `ResizeObserver` 贴底稳态、`.col-status` 三合一状态条、气泡防遮挡与居中 `#jump-bottom`，§24.5）
 > 维护者：开发 Agent（下一任）
 >
 > **维护约定**：每次小版本发版（`x.Y.0`）必须更新本文的版本号与新增机制小节（见 `docs/RUNBOOK.md` §3）。
@@ -232,7 +232,7 @@ pi 1.9.1 **没有**"按 server 选择性加载"的开关（`docs/03` H-16）：
 | 模块 | 职责 | 关键入口 |
 |---|---|---|
 | `index.html` | 结构：顶栏（含 `⋯` 菜单）、侧栏、`#columns`、Composer、斜杠候选浮层（`#cmd-panel` / `data-role=cmd-panel`）、计划模式条（`data-role=plan-mode`）、设置/MCP/面板/模态/遮罩；**v1.8.0**：每列 `.ext-stack`（扩展交互卡）、`#toast-stack`（通知栈）、每列 `.edit-bar`（编辑态提示条） | `#column-1`、`#overflow-menu`、`#mcp-panel`、`#panel`、`#toast-stack` |
-| `src/toast.js` | **通知栈 v2**（v1.8.0）：`createToaster()` 写 `--composer-h`（ResizeObserver）、三路关闭、多行保真 + 展开、`×N` 合并、≤3 条队列、悬停暂停 + 进度条；`#toast` 只作兼容镜像 | `createToaster({root,mirror,composerOf})` → `show/closeTop/clear/destroy/debug` |
+| `src/toast.js` | **通知栈 v2**（v1.8.0 / v2.1.1）：`createToaster()` 写 `--composer-h` / `--dock-h` / `--jump-toast-offset`（ResizeObserver）、三路关闭、多行保真 + 展开、`×N` 合并、≤3 条队列、悬停暂停 + 进度条；`#toast` 只作兼容镜像 | `createToaster({root,mirror,composerOf,dockBoundaryOf,jumpZoneOf})` → `show/refreshLayout/closeTop/clear/destroy/debug` |
 | `src/ext-dialog.js` | **扩展交互卡 v2**（v1.8.0）：`select`/`confirm`/`input`/`editor` + 队列 + 倒计时环 + 移动端 sheet；写 `--ext-h` 供 toast 避让；只在活动列抢焦点 | `createExtStack({root,onRespond,restoreFocus,isActive,notify})` → `push()` |
 | `src/main.js` | 外壳：建/关列、活动列、顶栏跟随、命令面板、设置、MCP 面板、重启桥、健康轮询（2s，兼作布局自愈时钟）、会话列表编排、全局快捷键；**v1.7 新增**：会话重命名（铅笔/双击/`F2`）、双轨目录选择弹窗、面板请求统一出口（显式带 `X-Pi-Shell-Client`）、树三档切换条、单槽文件预览（列表/预览独立滚动 + `×` + `Esc` 分层）、移动端 Bottom Sheet；**v1.7.2**：目录选择器 `relocate` 模式（自动定位最近现存祖先）、重定位确认（迁后换路径立刻重开接管 + 展开新分组）、`visibilitychange`/`focus` 节流静默刷新 | `setColumnCount()`、`claimEngineFor()`、`pollHealth()`、`restartBridge()`、`openMcpPanel()`、`treeModeTabs()`、`panelFetch()`、`autoRefreshSessions()`、`requestRelocate()`、`relocateInto()`、`AUTO_REFRESH_MIN_MS=5000` |
 | `src/icons.js` | **统一线性内联 SVG 图标体系**（v1.7.0）：39 枚图标，零外部资源；`hydrateIcons()` 把静态 `data-icon` 占位替换为内联 SVG | `ICON_NAMES`、`xIcon(name, opts)`、`hydrateIcons(root)` |
@@ -750,7 +750,7 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 
 ### 21.5 通知：`#toast-stack` 锚 composer 之上
 
-- 容器 `#toast-stack.toast-stack`：`bottom: calc(var(--composer-h,96px) + var(--ext-h,0px) + 12px)`；`--composer-h` 由 `toast.js` 的 ResizeObserver 写入，`--ext-h` 由 `ext-dialog.js` 写入（全列非空栈最大高度）；`pointer-events:none` 兜底（单条 `auto`）。
+- 容器 `#toast-stack.toast-stack`：`bottom: calc(var(--dock-h, var(--composer-h, 96px)) + 12px)`；`--composer-h` 与 `--dock-h`（贴近 `.log-wrap` 底部边界，自动包入 `.col-status`、`.attach-bar`、`.ext-stack` 与 `.edit-bar`）由 `toast.js` 的 ResizeObserver 写入，并按水平重叠计算 `--jump-toast-offset` 让居中 `#jump-bottom` 自动避让；`pointer-events:none` 兜底（单条 `auto`）。
 - 单条 `.toast-item`：语义色左边条、正文 `-webkit-line-clamp:4` + 「展开」、右上 `×` 24×24（移动端 44×44）；三路关闭（`×` / 点卡片 / `Esc` 由外壳分层链调 `closeTop()`）；同文案 1.5s 内合并 `×N`；同屏 ≤3 条排队；悬停暂停 + 进度条；移动端整宽 `max-height:36dvh`。
 - `#toast` 退化为兼容镜像（保留 `hidden` / `data-kind` / `textContent` 语义），画面由 `#toast-stack` 承担。
 
@@ -833,7 +833,7 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 1. **桥零流式写盘风暴**：`bridge/src/index.mjs` 使用 `createBufferedLogger()` 异步批量刷盘，跳过高频流式 `message_update` 逐条日志与正常 200 `/api/health` 日志（500 条日志事件循环 `447ms → 1.16ms`，**386× 加速**）。
 2. **托盘零 WMI 轮询风暴**：`scripts/tray-pi-shell.ps1` 改轮询轻量 `/api/health`（2.5s），彻底消除后台每 5s 拉起 PowerShell 扫全机进程导致的整机卡顿；`engine-stats.mjs` 进程树按快照单次 O(N) 建图复用。
 3. **Markdown 线性扫描**：`web/src/markdown.js#renderInline()` 改单遍扫描 + 粘性正则 + 文本段合并，消除 O(N²) 切片与逐字符建节点（15KB 富文本 DOM 节点 **9,711 → 921，缩减 10.5×**）。
-4. **流式合帧渲染 + 懒折叠 + `content-visibility`**：`column.js` 用 `requestAnimationFrame`（后台 50ms 节流）合帧刷新直播节点；`render.js` 对折叠块懒序列化；`.entry` 启用 `content-visibility: auto`。
+4. **流式合帧渲染 + 懒折叠**：`column.js` 用 `requestAnimationFrame`（后台 50ms 节流）合帧刷新直播节点；`render.js` 对折叠块懒序列化；v2.1.1 起移除 `.entry` 的 `content-visibility: auto` 占位估算（由 `LAZY_CHUNK=100` 控节点数）确保首屏贴底精确。
 5. **消除布局抖动**：`toast.js` 移除 100ms 周期 `getBoundingClientRect` 测量；`main.js` 健康轮询在隐藏空闲时降频至 10s，视口变化由 `ResizeObserver` 瞬时响应。
 
 ### 23.3 通用三层长等待保活
@@ -874,4 +874,10 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 ### 24.4 品牌与用词统一
 
 - 更新 `web/favicon.svg`、`scripts/make-icon.mjs`、`web/icons/pi-shell*.ico` 为新版蓝调 LOGO；`scripts/setup-windows.ps1` 精简为只创建 `pi-shell.lnk`；全站界面与提示文案将「桥」统一替换为「服务 / 后台服务」。
+
+### 24.5 贴底稳态、唯一状态条与气泡/回到底部避让（v2.1.1）
+
+- **打开存量会话稳稳贴底**：移除 `.entry` 的 `content-visibility: auto; contain-intrinsic-size: auto 100px;`（由 `LAZY_CHUNK=100` 控制首屏条目数）；`openSession()` 先同步状态栏再调用 `renderSession()` 并附加下一帧 `requestAnimationFrame` 补齐；新增 `pinObserver`（`ResizeObserver` 监听 `#log` / `.entries` / `.live`）在 `c.pinned === true` 时跟随异步高度变化；`scrollMemory` 升级为 `{ pinned, top }`，区分贴底态与手动上翻位置。
+- **统一列内状态条 `.col-status`**：将 `#reconnect`、`#attach-banner` 与 `#notice` 合并到与正文同宽（`max-width: var(--content-max)`）的 `.col-status` 容器，由 `syncStatusStrip()` 按 `Connection > Attach > Notice` 互斥显示；一次性轻提示全部改走 `shell.toast()`。
+- **居中「回到底部」与气泡自动避让**：`#jump-bottom` 移至 `.log-wrap` 底部居中；`createToaster()` 通过 `dockBoundaryOf` 计算 `--dock-h`、通过 `jumpZoneOf` 计算 `--jump-toast-offset`，在窄屏或水平重叠时自动抬高 `#jump-bottom`；`main.js` 在 `activeColumn()?.state === "streaming"` 时让 `Esc` 优先中止生成。
 

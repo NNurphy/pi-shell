@@ -201,7 +201,13 @@ const STATE_LABELS = {
 
 // ---- 提示 & 全局请求 ----
 const showNotice = (text, isError = false) => activeColumn()?.showNotice(text, isError);
-const toaster = createToaster({ root: $("toast-stack"), mirror: els.toast, composerOf: () => activeColumn()?.el?.form ?? null });
+const toaster = createToaster({
+  root: $("toast-stack"),
+  mirror: els.toast,
+  composerOf: () => activeColumn()?.el?.form ?? null,
+  dockBoundaryOf: () => activeColumn()?.el?.logWrap ?? null,
+  jumpZoneOf: () => ({ logWrap: activeColumn()?.el?.logWrap ?? null, jump: activeColumn()?.el?.jumpBottom ?? null }),
+});
 const toast = (text, type = "info", opts) => (text ? toaster.show(String(text), type || "info", opts) : null);
 
 const CONTROL_TIMEOUT_MS = 15000;
@@ -303,7 +309,7 @@ const list = createSessionList({
       toast(`已删除（备份：${data.backup}）`);
       await list.load();
     } catch (err) {
-      showNotice(err.status === 409 ? "删除失败（409 CONFLICT）：会话正在使用，请先中止或切走" : `删除失败：${err.code || "ERROR"} ${err.message}`, true);
+      toast(err.status === 409 ? "删除失败（409 CONFLICT）：会话正在使用，请先中止或切走" : `删除失败：${err.code || "ERROR"} ${err.message}`, "error");
     }
   },
   onRename: async (session, title) => {
@@ -317,7 +323,7 @@ const list = createSessionList({
       }
       return data;
     } catch (err) {
-      showNotice(`重命名失败：${err?.code || "ERROR"} ${err?.message || err}`, true);
+      toast(`重命名失败：${err?.code || "ERROR"} ${err?.message || err}`, "error");
       throw err;
     }
   },
@@ -706,7 +712,7 @@ async function restartForUnloadedModel(col, model) {
     toast(`本列引擎已重启（模型 ${model} 应该可用了）`);
     return true;
   } catch (err) {
-    showNotice(`重启引擎失败：${String(err.message).replace(/^PI_NOT_READY:\s*/, "")}`, true);
+    toast(`重启引擎失败：${String(err.message).replace(/^PI_NOT_READY:\s*/, "")}`, "error");
     return false;
   }
 }
@@ -726,8 +732,7 @@ els.reloadModels.addEventListener("click", async () => {
     const base = `已重读模型表（${Number(data?.models ?? 0)} 个可用，${Number(data?.pending ?? 0)} 个待加载）`;
     const text = data?.stale ? `${base} · 引擎启动中` : base;
     toast(text, data?.stale ? "warning" : "info");
-    showNotice(text);
-  } catch (err) { showNotice(`刷新模型失败：${err.message}`, true); }
+  } catch (err) { toast(`刷新模型失败：${err.message}`, "error"); }
   finally { els.reloadModels.disabled = false; }
 });
 
@@ -753,13 +758,13 @@ els.model.addEventListener("change", async () => {
     if (isModelNotFoundError(err) && isUnloadedModel(col.clientId, providerId)) {
       if (await restartForUnloadedModel(col, providerId)) {
         try { await apply(); return; }
-        catch (e2) { return showNotice(`重启后仍无法切换：${e2.message}`, true); }
+        catch (e2) { return toast(`重启后仍无法切换：${e2.message}`, "error"); }
       }
       applyModelToSelect(providerId);
       els.model.dataset.unavailable = providerId;
-      return showNotice(`模型未加载：${providerId}（取消重启：发消息前点 ⟳ 或选中后按发送会再提示）`, true);
+      return toast(`模型未加载：${providerId}（取消重启：发消息前点 ⟳ 或选中后按发送会再提示）`, "warning");
     }
-    showNotice(`切换模型失败：${err.message}`, true);
+    toast(`切换模型失败：${err.message}`, "error");
   }
 });
 
@@ -775,7 +780,7 @@ els.thinking.addEventListener("change", async () => {
       if (data.state?.thinkingLevel) applyThinkingToSelect(data.state.thinkingLevel);
     }
     toast(`思考级别：${els.thinking.value}`);
-  } catch (err) { showNotice(`切换思考级别失败：${err.message}`, true); }
+  } catch (err) { toast(`切换思考级别失败：${err.message}`, "error"); }
 });
 
 // ---- 重启服务 ----
@@ -834,7 +839,7 @@ function loadCommands() {
       const body = await (await fetch("/api/commands", { cache: "no-store" })).json();
       commandCache = Array.isArray(body?.commands) ? body.commands : [];
       commandFetchedAt = Date.now();
-    } catch (err) { showNotice(`读取命令失败：${err.message}`, true); }
+    } catch (err) { toast(`读取命令失败：${err.message}`, "error"); }
     finally { commandInflight = null; }
     return commandCache;
   })();
@@ -1187,7 +1192,7 @@ function titleForSession(sessionId) {
 }
 
 const shell = {
-  toast, confirm: confirmModal, list, modalOpen: () => !els.modal.hidden, setSidebarOpen,
+  toast, refreshToastLayout: () => toaster.refreshLayout?.(), confirm: confirmModal, list, modalOpen: () => !els.modal.hidden, setSidebarOpen,
   isActiveColumn: (col) => !!col && col === activeColumn(),
   setActive: (col) => { if (col && col.key !== activeKey) setActive(col); },
   columnUpdated, refreshChanges: () => { if (panels.isOpen()) void panels.updateDiffBadge(); },
@@ -1218,6 +1223,7 @@ function setActive(col) {
   syncHeaderFromSession(col, { delay: 0 });
   columnUpdated(col);
   panels.maybeRefreshForActiveColumn();
+  toaster.refreshLayout?.();
 }
 
 let changesTimer = null;
@@ -1411,7 +1417,7 @@ async function handleTabClientChange(nextBase) {
 
 async function addColumn() {
   if (columns.length >= MAX_COLUMNS) {
-    showNotice(`已达列上限（最多 ${MAX_COLUMNS} 列${healthMaxEngines ? ` · 引擎上限 ${healthMaxEngines}` : ""}）`, true);
+    toast(`已达列上限（最多 ${MAX_COLUMNS} 列${healthMaxEngines ? ` · 引擎上限 ${healthMaxEngines}` : ""}）`, "warning");
     return null;
   }
   const col = createColumnEntry();
@@ -1490,7 +1496,7 @@ document.addEventListener("keydown", (ev) => {
     const colWithPanel = columns.find((c) => c.commandPanelOpen());
     if (colWithPanel) { ev.preventDefault(); colWithPanel.closeCommandPanel(); return; }
     if (panels.handleEscape()) { ev.preventDefault(); return; }
-    if (toaster.closeTop()) { ev.preventDefault(); return; }
+    if (activeColumn()?.state !== "streaming" && toaster.closeTop()) { ev.preventDefault(); return; }
     const editingCol = columns.find((c) => c.isEditing?.() === true);
     if (editingCol) { ev.preventDefault(); editingCol.cancelEdit(); return; }
     ev.preventDefault();
