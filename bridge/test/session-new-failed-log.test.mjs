@@ -36,7 +36,7 @@ test("session_new_failed：400 目录不存在 → 非 2xx + 结构化日志（c
   const fixture = createFixture("pi-shell-new-failed");
   FIXTURES.push(fixture);
   const projectDir = makeProject(fixture, "proj-a");
-  const bridge = await startBridge(fixture, { portBase: 8150, initialCwd: projectDir });
+  const bridge = await startBridge(fixture, { portBase: 8350, initialCwd: projectDir });
   try {
     assert.equal(bridge.ready.ok, true, `桥未就绪：${bridge.stderr()}`);
     const api = apiFor(bridge.port);
@@ -65,7 +65,7 @@ test("成功路径不写 session_new_failed（合法目录 → 200）", async ()
   const fixture = createFixture("pi-shell-new-ok");
   FIXTURES.push(fixture);
   const projectDir = makeProject(fixture, "proj-b");
-  const bridge = await startBridge(fixture, { portBase: 8170, initialCwd: projectDir });
+  const bridge = await startBridge(fixture, { portBase: 8370, initialCwd: projectDir });
   try {
     assert.equal(bridge.ready.ok, true, `桥未就绪：${bridge.stderr()}`);
     const api = apiFor(bridge.port);
