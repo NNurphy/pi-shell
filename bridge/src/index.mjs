@@ -393,6 +393,14 @@ function noteSessionForEngine(engine, state = null, cwd = null) {
   if (!clientId) return null;
   const file = typeof state?.sessionFile === "string" && state.sessionFile ? state.sessionFile : null;
   if (!file) { forgetRememberedSession(clientId, "no-session-file"); return null; }
+  try {
+    fs.statSync(file);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      forgetRememberedSession(clientId, "session-not-persisted");
+      return null;
+    }
+  }
   return rememberSession(clientId, file, state, cwd ?? engine.extra?.cwd ?? null);
 }
 

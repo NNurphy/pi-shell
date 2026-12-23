@@ -120,7 +120,7 @@ async function waitFor(fn, { ms = 20000, step = 100 } = {}) {
 }
 
 /** 夹具：假 agentDir（install 树 + 假 pi）+ 会话目录 + 项目目录 + 空 MCP 配置 + 独立日志 */
-function buildFixture(tag) {
+function buildFixture(tag, cliScript = FAKE_PI) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `pi-shell-reconnect-${tag}-`)));
   const agentDir = path.join(root, "agent");
   const pkgDir = path.join(agentDir, "install", "releases", "1.5.0", "node_modules", "@earendil-works", "pi-coding-agent");
@@ -131,7 +131,7 @@ function buildFixture(tag) {
     JSON.stringify({ name: "pi-coding-agent", version: "1.5.0", bin: { pi: "cli.js" } }, null, 2),
     "utf8",
   );
-  fs.writeFileSync(path.join(pkgDir, "cli.js"), FAKE_PI, "utf8");
+  fs.writeFileSync(path.join(pkgDir, "cli.js"), cliScript, "utf8");
   fs.writeFileSync(path.join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: {} }, null, 2), "utf8");
 
   const home = path.join(root, "home");
@@ -155,12 +155,13 @@ function buildFixture(tag) {
   const mcpShellConfig = path.join(root, "pi-shell-mcp.json");
   fs.writeFileSync(mcpShellConfig, JSON.stringify({ default: [], rules: [] }, null, 2), "utf8");
   const logFile = path.join(root, "logs", "bridge.log");
+  const lastSessionsFile = path.join(root, "pi-shell-last-sessions.json");
 
-  return { root, agentDir, home, project, sessionsDir, sessionFile, mcpShellConfig, logFile };
+  return { root, agentDir, home, project, sessionsDir, sessionFile, mcpShellConfig, logFile, lastSessionsFile };
 }
 
-async function startBridge(tag, env = {}) {
-  const fixture = buildFixture(tag);
+async function startBridge(tag, env = {}, cliScript = FAKE_PI) {
+  const fixture = buildFixture(tag, cliScript);
   const port = await freePort();
   let stderrText = "";
   const child = spawn(process.execPath, [BRIDGE_ENTRY], {
@@ -173,6 +174,7 @@ async function startBridge(tag, env = {}) {
       PI_SHELL_AGENT_SESSIONS_DIR: "",
       PI_SHELL_MCP_CONFIG: fixture.mcpShellConfig,
       PI_SHELL_ORIGINS_FILE: path.join(fixture.root, "sessions-origins.json"),
+      PI_SHELL_LAST_SESSIONS_FILE: fixture.lastSessionsFile,
       PI_SHELL_LOG_DIR: path.join(fixture.root, "logs"),
       PI_SHELL_LOG_FILE: fixture.logFile,
       PI_SHELL_CWD: fixture.home,
@@ -497,6 +499,57 @@ test("5) 不回归 409：引擎被回收期间别的列打开了同一会话 →
     // B 仍持着该会话（没被抢走）
     const viewB = await bridge.api("/api/session/view", { client: b });
     assert.equal(samePath(viewB.json?.sessionFile, bridge.fixture.sessionFile), true, "B 仍应持着该会话");
+  } finally {
+    await bridge.stop();
+  }
+});
+
+test("6) H-5 空会话预分配未落盘路径 → 不记入记忆、释放后重连不报 NOT_FOUND", { timeout: 120000 }, async () => {
+  const ghostName = "ghost-unpersisted.jsonl";
+  const cliWithGhost = FAKE_PI.replace(
+    'sessionFile = null;\n      sessionId = "fake-session-" + ++seq;',
+    `sessionFile = path.join(runtimeCwd, ${JSON.stringify(ghostName)});\n      sessionId = "fake-session-" + ++seq;`,
+  );
+  const bridge = await startBridge("unpersisted", {}, cliWithGhost);
+  try {
+    const client = "reconnect-unpersisted";
+    await bridge.api("/api/engine/claim", { method: "POST", client, body: { client } });
+    await waitFor(async () => {
+      const { json } = await bridge.api("/api/health", { client });
+      return { ok: json?.pi?.state === "idle" };
+    }, { ms: 30000 });
+
+    // 先打开已落盘的旧会话建立记忆，再新建未落盘空会话 + 改思考级别（触发 noteSessionForEngine）
+    await openFixtureSession(bridge, client);
+    const created = await bridge.api("/api/session/new", { method: "POST", client, body: {} });
+    assert.equal(created.status, 200);
+    await bridge.api("/api/thinking", { method: "POST", client, body: { level: "high" } });
+
+    const ghostPath = path.join(bridge.fixture.project, ghostName);
+    assert.equal(fs.existsSync(ghostPath), false);
+    const saved = fs.existsSync(bridge.fixture.lastSessionsFile)
+      ? JSON.parse(fs.readFileSync(bridge.fixture.lastSessionsFile, "utf8"))
+      : null;
+    assert.equal(saved?.sessions?.[client] ?? null, null, "未落盘空会话不应存入 last-sessions，且应清掉旧记忆");
+
+    // 释放后同 clientId 重连 → 不得出现 session_attach_failed / NOT_FOUND
+    await releaseEngine(bridge, client);
+    const sse = await openSse(bridge, client);
+    try {
+      await bridge.api("/api/engine/claim", { method: "POST", client, body: { client } });
+      await waitFor(async () => {
+        const { json } = await bridge.api("/api/health", { client });
+        return { ok: json?.pi?.state === "idle" };
+      }, { ms: 30000 });
+      await sleep(400);
+      assert.equal(
+        sse.frames.some((f) => f.type === "session_attach_failed"),
+        false,
+        "重连空会话不应广播 session_attach_failed",
+      );
+    } finally {
+      sse.close();
+    }
   } finally {
     await bridge.stop();
   }
