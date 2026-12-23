@@ -151,10 +151,10 @@ export function appendWithRotation(file, line, options = {}) {
   } catch (err) { return { ok: false, rotated, error: errorMessage(err) }; }
 }
 
-/** 异步批量缓冲日志器：内存追踪字节数（免逐行 statSync），常规日志异步合并落盘，关键/退出时 flushSync。 */
+/** 异步批量缓冲日志器：内存追踪字节数（免逐行 statSync），常规日志定时合并落盘，关键/退出时 flushSync。 */
 export function createBufferedLogger(file, { maxMB = DEFAULT_MAX_MB, keep = DEFAULT_KEEP, flushMs = 200 } = {}) {
   const maxBytes = maxBytesFor(maxMB);
-  let trackedBytes = 0, buf = [], timer = null, flushing = false, flushCount = 0;
+  let trackedBytes = 0, buf = [], timer = null, flushing = false, syncGen = 0, flushCount = 0;
   try { trackedBytes = statSyncOrNull(file) ?? 0; } catch {}
 
   const schedule = () => {
@@ -163,33 +163,46 @@ export function createBufferedLogger(file, { maxMB = DEFAULT_MAX_MB, keep = DEFA
     timer.unref?.();
   };
 
+  function drainSync() {
+    if (!buf.length) return true;
+    syncGen += 1;
+    const chunk = buf.splice(0).join("");
+    try {
+      if (trackedBytes > maxBytes) { rotateIfNeeded(file, maxMB, keep); trackedBytes = statSyncOrNull(file) ?? 0; }
+      fs.appendFileSync(file, chunk, "utf8");
+      trackedBytes += Buffer.byteLength(chunk, "utf8");
+      return true;
+    } catch (err) {
+      if (err?.code === "EBUSY" || err?.code === "EPERM") {
+        buf.unshift(chunk);
+        return false;
+      }
+      return true;
+    }
+  }
+
   async function flush() {
     if (flushing || !buf.length) return;
     if (timer) { clearTimeout(timer); timer = null; }
     flushing = true;
     try {
       while (buf.length) {
-        const chunk = buf.splice(0).join("");
-        if (++flushCount >= 64) { flushCount = 0; try { trackedBytes = (await statAsyncOrNull(file)) ?? 0; } catch {} }
-        if (trackedBytes > maxBytes) {
-          await rotateIfNeededAsync(file, maxMB, keep);
-          try { trackedBytes = (await statAsyncOrNull(file)) ?? 0; } catch { trackedBytes = 0; }
+        if (++flushCount >= 64) {
+          flushCount = 0;
+          const gen = syncGen;
+          try {
+            const size = (await statAsyncOrNull(file)) ?? 0;
+            if (gen === syncGen) trackedBytes = size;
+          } catch {}
         }
-        await fsp.appendFile(file, chunk, "utf8");
-        trackedBytes += Buffer.byteLength(chunk, "utf8");
+        if (!buf.length || !drainSync()) break;
       }
-    } catch {} finally { flushing = false; schedule(); }
+    } finally { flushing = false; schedule(); }
   }
 
   function flushSync() {
     if (timer) { clearTimeout(timer); timer = null; }
-    if (!buf.length) return;
-    const chunk = buf.splice(0).join("");
-    try {
-      if (trackedBytes > maxBytes) { rotateIfNeeded(file, maxMB, keep); trackedBytes = statSyncOrNull(file) ?? 0; }
-      fs.appendFileSync(file, chunk, "utf8");
-      trackedBytes += Buffer.byteLength(chunk, "utf8");
-    } catch {}
+    drainSync();
   }
 
   return {
