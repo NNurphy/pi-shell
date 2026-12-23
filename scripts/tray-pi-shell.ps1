@@ -455,18 +455,30 @@ $script:notifyIcon = New-Object System.Windows.Forms.NotifyIcon
 $script:currentIconPath = ''
 
 function Update-TrayIconFromTheme {
+  $light = $true
   try {
-    $light = $true
-    $v = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction Stop).AppsUseLightTheme
-    if ($v -eq 0) { $light = $false }
-    $path = if ($light) { $IconLight } else { $IconDark }
-    if ($script:currentIconPath -ne $path) {
+    $prop = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name 'AppsUseLightTheme' -ErrorAction SilentlyContinue
+    if ($null -ne $prop -and $null -ne $prop.AppsUseLightTheme -and [int]$prop.AppsUseLightTheme -eq 0) {
+      $light = $false
+    }
+  } catch { }
+
+  $path = if ($light) { $IconLight } else { $IconDark }
+  try {
+    if ($script:currentIconPath -ne $path -and (Test-Path -LiteralPath $path)) {
       $old = $script:notifyIcon.Icon
       $script:notifyIcon.Icon = New-Object System.Drawing.Icon($path)
       if ($old) { $old.Dispose() }
       $script:currentIconPath = $path
+    } elseif ($null -eq $script:notifyIcon.Icon) {
+      $script:notifyIcon.Icon = [System.Drawing.SystemIcons]::Application
     }
-  } catch { Log "theme icon switch failed: $($_.Exception.Message)" }
+  } catch {
+    Log "theme icon switch failed: $($_.Exception.Message)"
+    if ($null -eq $script:notifyIcon.Icon) {
+      try { $script:notifyIcon.Icon = [System.Drawing.SystemIcons]::Application } catch { }
+    }
+  }
 }
 Update-TrayIconFromTheme
 $script:notifyIcon.Text = 'pi-shell · 启动中'
@@ -619,6 +631,7 @@ try { [System.Windows.Forms.Application]::Run() }
 finally {
   $timer.Stop(); $timer.Dispose()
   try { $pollPs.Stop(); $pollPs.Dispose(); $pollRs.Close(); $pollRs.Dispose() } catch { }
+  try { if ($menu) { $menu.Dispose() } } catch { }
   try { $script:notifyIcon.Visible = $false; $script:notifyIcon.Dispose() } catch { }
 }
 Log 'tray process exit'
