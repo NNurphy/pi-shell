@@ -92,23 +92,115 @@ export function renderInline(text, parent) {
   return parent;
 }
 
+const MAX_MD_DEPTH = 8;
+const RE_HR = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
+const RE_OL_ITEM = /^(\s*)(\d+)\.\s+(.*)$/;
+const RE_UL_ITEM = /^(\s*)([-*+])\s+(.*)$/;
+const RE_FENCE_OPEN = /^```(\w*)\s*$/;
+const RE_FENCE_CLOSE = /^```\s*$/;
+
+function measureIndent(line) {
+  let n = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === " ") n += 1;
+    else if (ch === "\t") n += 2;
+    else break;
+  }
+  return n;
+}
+
+function stripIndent(line, count) {
+  let removed = 0;
+  let i = 0;
+  while (i < line.length && removed < count) {
+    const ch = line[i];
+    if (ch === " ") { removed += 1; i += 1; }
+    else if (ch === "\t") { removed += 2; i += 1; }
+    else break;
+  }
+  return line.slice(i);
+}
+
+function matchListItem(line) {
+  if (!line || RE_HR.test(line)) return null;
+  const ol = RE_OL_ITEM.exec(line);
+  if (ol) {
+    const indent = measureIndent(ol[1]);
+    if (indent > 3) return null;
+    return { ordered: true, indent, startNum: Number.parseInt(ol[2], 10), text: ol[3] };
+  }
+  const ul = RE_UL_ITEM.exec(line);
+  if (ul) {
+    const indent = measureIndent(ul[1]);
+    if (indent > 3) return null;
+    return { ordered: false, indent, startNum: 1, text: ul[3] };
+  }
+  return null;
+}
+
 const isTableSep = (line) => /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(line) && line.includes("-");
 const splitRow = (line) => line.replace(/^\s*\|/, "").replace(/\|\s*$/, "").split("|").map((s) => s.trim());
-const isBlockStart = (line) => /^(?:```|#{1,6}\s+|>\s?|[-*]\s+|\d+\.\s+)/.test(line);
+const isBlockStart = (line) => /^(?:```|#{1,6}\s+|>\s?)/.test(line) || Boolean(matchListItem(line));
 
-export function renderMarkdown(markdown) {
+function renderListItem(firstLine, contLines, li, depth) {
+  let start = 0;
+  while (start < contLines.length && !contLines[start].trim()) start += 1;
+  let end = contLines.length;
+  while (end > start && !contLines[end - 1].trim()) end -= 1;
+
+  if (start >= end) {
+    renderInline(firstLine, li);
+    return;
+  }
+
+  const hasLeadingBlank = start > 0;
+  const trimmed = contLines.slice(start, end);
+  let minIndent = Infinity;
+  for (const ln of trimmed) {
+    if (ln.trim()) {
+      const ind = measureIndent(ln);
+      if (ind < minIndent) minIndent = ind;
+    }
+  }
+  if (!Number.isFinite(minIndent)) minIndent = 0;
+  const dedented = trimmed.map((ln) => (ln.trim() ? stripIndent(ln, minIndent) : ""));
+  const contText = dedented.join("\n");
+
+  if (!firstLine.trim()) {
+    for (const n of [..._renderMarkdown(contText, depth + 1).childNodes]) li.appendChild(n);
+    return;
+  }
+
+  if (!hasLeadingBlank && matchListItem(dedented[0])) {
+    renderInline(firstLine, li);
+    for (const n of [..._renderMarkdown(contText, depth + 1).childNodes]) li.appendChild(n);
+    return;
+  }
+
+  const combined = hasLeadingBlank ? `${firstLine}\n\n${contText}` : `${firstLine}\n${contText}`;
+  for (const n of [..._renderMarkdown(combined, depth + 1).childNodes]) li.appendChild(n);
+}
+
+function _renderMarkdown(markdown, depth = 0) {
   const frag = document.createDocumentFragment();
-  const lines = String(markdown ?? "").replace(/\r\n/g, "\n").split("\n");
+  const normalized = String(markdown ?? "").replace(/\r\n/g, "\n");
+  if (depth >= MAX_MD_DEPTH) {
+    if (normalized.trim()) frag.appendChild(renderInline(normalized, el("p", "md-p")));
+    return frag;
+  }
+  const lines = normalized.split("\n");
   let i = 0;
 
   while (i < lines.length) {
     const line = lines[i];
-    const fence = /^```(\w*)\s*$/.exec(line);
+    const fence = RE_FENCE_OPEN.exec(line);
+    const listItem = fence ? null : matchListItem(line);
     if (fence) {
       const lang = fence[1] || "";
       const body = [];
       i += 1;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) body.push(lines[i++]);
+      while (i < lines.length && !RE_FENCE_CLOSE.test(lines[i])) body.push(lines[i++]);
       i += 1;
       const wrap = el("div", "code-block", null, { dataset: { role: "code-block" } });
       if (lang) wrap.appendChild(el("div", "code-lang", lang, { dataset: { role: "code-lang" } }));
@@ -141,13 +233,61 @@ export function renderMarkdown(markdown) {
       const quote = el("blockquote", "md-quote", null, { dataset: { role: "blockquote" } });
       const inner = [];
       while (i < lines.length && /^>\s?/.test(lines[i])) inner.push(lines[i++].replace(/^>\s?/, ""));
-      for (const n of [...renderMarkdown(inner.join("\n")).childNodes]) quote.appendChild(n);
+      for (const n of [..._renderMarkdown(inner.join("\n"), depth + 1).childNodes]) quote.appendChild(n);
       frag.appendChild(quote);
-    } else if (/^[-*]\s+/.test(line) || /^\d+\.\s+/.test(line)) {
-      const ordered = /^\d+\.\s+/.test(line);
-      const list = el(ordered ? "ol" : "ul", ordered ? "md-ol" : "md-ul", null, { dataset: { role: ordered ? "ol" : "ul" } });
-      const re = ordered ? /^\d+\.\s+/ : /^[-*]\s+/;
-      while (i < lines.length && re.test(lines[i])) list.appendChild(renderInline(lines[i++].replace(re, ""), el("li")));
+    } else if (listItem) {
+      const ordered = listItem.ordered;
+      const listIndent = listItem.indent;
+      const minChildIndent = listIndent + 2;
+      const startNum = ordered && Number.isInteger(listItem.startNum) && listItem.startNum >= 0 ? listItem.startNum : 1;
+      const list = el(ordered ? "ol" : "ul", ordered ? "md-ol" : "md-ul", null, {
+        dataset: { role: ordered ? "ol" : "ul" },
+        ...(ordered && startNum !== 1 ? { start: startNum } : {}),
+      });
+      if (ordered && startNum !== 1) list.start = startNum;
+
+      let current = listItem;
+      while (current) {
+        i += 1;
+        const contLines = [];
+        let inFence = false;
+        while (i < lines.length) {
+          const ln = lines[i];
+          if (inFence) {
+            contLines.push(ln);
+            if (RE_FENCE_CLOSE.test(ln.trimStart())) inFence = false;
+            i += 1;
+          } else if (!ln.trim()) {
+            let j = i;
+            while (j < lines.length && !lines[j].trim()) j += 1;
+            if (j < lines.length && measureIndent(lines[j]) >= minChildIndent) {
+              while (i < j) contLines.push(lines[i++]);
+            } else {
+              break;
+            }
+          } else if (measureIndent(ln) >= minChildIndent) {
+            contLines.push(ln);
+            if (RE_FENCE_OPEN.test(ln.trimStart())) inFence = true;
+            i += 1;
+          } else {
+            break;
+          }
+        }
+
+        const li = el("li");
+        renderListItem(current.text, contLines, li, depth);
+        list.appendChild(li);
+
+        let j = i;
+        while (j < lines.length && !lines[j].trim()) j += 1;
+        const nextItem = j < lines.length ? matchListItem(lines[j]) : null;
+        if (nextItem && nextItem.ordered === ordered && nextItem.indent < minChildIndent) {
+          i = j;
+          current = nextItem;
+        } else {
+          current = null;
+        }
+      }
       frag.appendChild(list);
     } else if (!line.trim()) {
       i += 1;
@@ -158,4 +298,8 @@ export function renderMarkdown(markdown) {
     }
   }
   return frag;
+}
+
+export function renderMarkdown(markdown) {
+  return _renderMarkdown(markdown, 0);
 }

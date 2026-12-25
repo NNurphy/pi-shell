@@ -1,8 +1,8 @@
 // pi-shell 2.0 · 外壳入口（侧栏 / 顶栏 / 列管理 / 引擎认领 / 偏好 / MCP / 内置命令）
-import { $, el, readStorage, samePath, writeStorage } from "./dom.js";
+import { $, copyText, el, readStorage, samePath, writeStorage } from "./dom.js";
 import { createSessionList } from "./list.js";
 import { getCollapseState } from "./render.js";
-import { hydrateIcons } from "./icons.js";
+import { hydrateIcons, xIcon } from "./icons.js";
 import { createColumn } from "./column.js";
 import { createToaster } from "./toast.js";
 import { createTabIdentity } from "./tab-identity.js";
@@ -10,6 +10,8 @@ import { createResourcesPanel } from "./resources.js";
 import { createCapacityModal, createEnginesPopover, onEngineReleased } from "./engines-ui.js";
 import { createPanels } from "./panels.js";
 import { createProjectPicker } from "./picker.js";
+import { createSettingsModal } from "./notify-ui.js";
+import { initMobile } from "./mobile.js";
 
 const tabIdentity = await createTabIdentity();
 let BASE_CLIENT_ID = tabIdentity.clientId;
@@ -69,6 +71,7 @@ const els = {
   state: $("state"), stateEngines: $("engines"), enginesText: $("engines-text"), wsToggle: $("ws-toggle"),
   wsPath: $("ws-path"), mbTitle: $("mb-title"), mbSub: $("mb-sub"), mbFiles: $("mb-files"),
   openWorkspace: $("open-workspace"), mainArea: $("main-area"), resourcesBadge: $("open-resources-badge"),
+  openSettingsBadge: $("open-settings-badge"), mbNewSession: $("mb-new-session"),
   searchClear: $("search-clear"), reload: $("reload-list"), model: $("model-select"),
   reloadModels: $("reload-models"), thinking: $("thinking-select"), openPalette: $("open-palette"),
   newSession: $("new-session"), brandHome: $("brand-home"), openSettings: $("open-settings"), settings: $("settings"),
@@ -194,6 +197,7 @@ let workspaceRoot = "";
 let lastPiPid = null;
 let lastPiVersion = "";
 let healthMaxEngines = 0;
+let fileOpenAvailable = null;
 const STATE_LABELS = {
   not_started: "未启动", starting: "启动中…", idle: "空闲", streaming: "运行中",
   crashed: "已崩溃，等待重启", failed: "重启超限（请重启服务）", stopping: "停止中",
@@ -884,9 +888,20 @@ function applyPrefs() {
 applyPrefs();
 if (storageBroken) toast("浏览器禁用了 localStorage：偏好只在本次会话生效", "warning");
 
-els.openSettings.addEventListener("click", () => (els.settings.hidden = false));
-els.settingsClose.addEventListener("click", () => (els.settings.hidden = true));
-els.settings?.addEventListener("pointerdown", (ev) => { if (ev.target === els.settings) els.settings.hidden = true; });
+const settingsModal = createSettingsModal({
+  root: els.settings,
+  toast,
+  onConfigChange: (cfg) => {
+    if (!els.openSettingsBadge) return;
+    const on = Boolean(cfg?.enabled && cfg?.webhookUrl);
+    els.openSettingsBadge.hidden = !on;
+    els.openSettingsBadge.textContent = on ? "推送" : "";
+  },
+});
+
+els.openSettings.addEventListener("click", () => settingsModal.open("prefs"));
+els.settingsClose.addEventListener("click", () => settingsModal.close());
+els.settings?.addEventListener("pointerdown", (ev) => { if (ev.target === els.settings) settingsModal.close(); });
 els.prefTheme.addEventListener("change", () => { writePrefs({ ...prefs, theme: els.prefTheme.value }); applyPrefs(); });
 els.prefDensity.addEventListener("change", () => { writePrefs({ ...prefs, density: els.prefDensity.value }); applyPrefs(); });
 els.prefFont.addEventListener("change", () => { writePrefs({ ...prefs, font: els.prefFont.value }); applyPrefs(); });
@@ -1155,24 +1170,186 @@ const activeColumn = () => columns.find((c) => c.key === activeKey) || columns[0
 const columnIndex = (col) => columns.indexOf(col);
 const currentClientId = () => activeColumn()?.clientId || BASE_CLIENT_ID;
 
+const fileLinkBaseName = (p) => String(p || "").replace(/[\\/]+$/, "").split(/[\\/]+/).pop() || String(p || "");
+
+async function openLocalFile(filePath, { mode = "open" } = {}) {
+  const raw = String(filePath || "").trim();
+  if (!raw) return false;
+  try {
+    const res = await panelFetch("/api/file/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: raw, mode }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const code = data?.error?.code;
+      const msg = data?.error?.message || `HTTP_${res.status}`;
+      if (res.status === 403 || code === "FORBIDDEN") fileOpenAvailable = false;
+      const copied = await copyText(raw);
+      toast(
+        res.status === 403 || code === "FORBIDDEN"
+          ? (copied ? `已复制路径：${raw}` : `复制失败：${raw}`)
+          : (copied ? `${msg}，已复制路径：${raw}` : `${msg}：${raw}`),
+        res.status === 403 || code === "FORBIDDEN" ? (copied ? "info" : "error") : "warning",
+      );
+      return false;
+    }
+    if (data?.downgraded) {
+      toast(`可执行/脚本文件，已在资源管理器中定位：${fileLinkBaseName(data.path || raw)}`, "warning");
+    } else if (data?.effectiveMode === "reveal") {
+      toast(`已在资源管理器中定位：${fileLinkBaseName(data.path || raw)}`, "info");
+    } else {
+      toast(`已请求系统打开：${fileLinkBaseName(data.path || raw)}`, "info");
+    }
+    return true;
+  } catch (err) {
+    const copied = await copyText(raw);
+    toast(copied ? `系统打开失败（${err?.message || err}），已复制路径：${raw}` : `系统打开失败：${err?.message || err}`, "warning");
+    return false;
+  }
+}
+
 const panels = createPanels({
   panelJson, getActiveColumn: activeColumn, getWorkspaceRoot: () => workspaceRoot,
-  list, toast, showNotice, setActive: (col) => setActive(col), isMobileLayout,
+  list, toast, showNotice, setActive: (col) => setActive(col),
+  fileOpenAvailable: () => fileOpenAvailable === true, openLocalFile, isMobileLayout,
 });
 const picker = createProjectPicker({
   list, getColumns: () => columns, getActiveColumn: activeColumn,
   getBaseClientId: () => BASE_CLIENT_ID, postJson, toast, showNotice, shortWorkspace,
 });
 
-document.addEventListener("click", (ev) => {
+// 对话内 file:/// 链接：项目内左键直接右侧工作区预览；项目外本机直接系统打开、远程复制路径；悬停浮出复制/预览/打开/定位快捷条
+const filePop = el("div", "file-link-pop", null, {
+  id: "file-link-pop", "data-role": "file-link-pop", role: "toolbar", "aria-label": "文件快捷操作", hidden: true,
+});
+const makePopBtn = (id, role, iconName, title) => {
+  const b = el("button", "file-link-pop-btn", null, {
+    type: "button", id, "data-role": role, "aria-label": title, title,
+  });
+  b.replaceChildren(xIcon(iconName, { size: 12 }));
+  return b;
+};
+const fileCopyBtn = makePopBtn("file-link-copy", "file-link-copy", "copy", "复制路径");
+const filePreviewBtn = makePopBtn("file-link-preview", "file-link-preview", "eye", "在工作区预览");
+const fileOpenBtn = makePopBtn("file-link-open", "file-link-open", "external-link", "用系统默认程序打开");
+const fileRevealBtn = makePopBtn("file-link-reveal", "file-link-reveal", "folder-open", "在资源管理器中显示");
+filePop.append(filePreviewBtn, fileOpenBtn, fileRevealBtn, fileCopyBtn);
+document.body.appendChild(filePop);
+
+let hoverFilePath = "";
+let hoverFileCol = null;
+let hoverHideTimer = 0;
+const canHover = () => window.matchMedia("(hover: hover)").matches;
+const columnForEl = (node) => {
+  const colRoot = node?.closest?.("[data-col-key]");
+  return colRoot ? columns.find((c) => c.key === colRoot.dataset.colKey) ?? null : null;
+};
+const hideFilePop = () => {
+  clearTimeout(hoverHideTimer);
+  hoverHideTimer = 0;
+  hoverFilePath = "";
+  hoverFileCol = null;
+  filePop.hidden = true;
+};
+const scheduleHideFilePop = () => {
+  clearTimeout(hoverHideTimer);
+  hoverHideTimer = setTimeout(hideFilePop, 180);
+};
+const showFilePopFor = (anchor) => {
+  if (!canHover() || !anchor?.dataset?.filePath) return;
+  clearTimeout(hoverHideTimer);
+  hoverFilePath = anchor.dataset.filePath;
+  hoverFileCol = columnForEl(anchor);
+  const inside = panels.isInsideProject(hoverFilePath, hoverFileCol);
+  const canSysOpen = fileOpenAvailable !== false;
+  filePreviewBtn.hidden = !inside;
+  fileOpenBtn.hidden = !canSysOpen;
+  fileRevealBtn.hidden = !canSysOpen;
+  fileCopyBtn.title = `复制路径：${hoverFilePath}`;
+  const r = anchor.getBoundingClientRect();
+  filePop.hidden = false;
+  const popW = filePop.offsetWidth || 88;
+  const popH = filePop.offsetHeight || 26;
+  const preferredLeft = r.right + 6;
+  const left = preferredLeft + popW <= window.innerWidth - 6
+    ? Math.round(preferredLeft)
+    : Math.max(6, Math.round(window.innerWidth - popW - 6));
+  const preferredTop = r.top + (r.height - popH) / 2;
+  const top = preferredLeft + popW <= window.innerWidth - 6
+    ? Math.min(window.innerHeight - popH - 6, Math.max(6, Math.round(preferredTop)))
+    : Math.max(6, Math.round(r.top - popH - 4));
+  filePop.style.left = `${left}px`;
+  filePop.style.top = `${top}px`;
+};
+
+filePop.addEventListener("mouseenter", () => clearTimeout(hoverHideTimer));
+filePop.addEventListener("mouseleave", scheduleHideFilePop);
+fileCopyBtn.addEventListener("click", async (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const pathToCopy = hoverFilePath;
+  if (!pathToCopy) return;
+  const ok = await copyText(pathToCopy);
+  toast(ok ? `已复制路径：${pathToCopy}` : `复制失败：${pathToCopy}`, ok ? "info" : "error");
+});
+filePreviewBtn.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const p = hoverFilePath;
+  const c = hoverFileCol;
+  if (!p) return;
+  hideFilePop();
+  void panels.openFileLink(p, c);
+});
+fileOpenBtn.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const p = hoverFilePath;
+  if (!p) return;
+  hideFilePop();
+  void openLocalFile(p, { mode: "open" });
+});
+fileRevealBtn.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const p = hoverFilePath;
+  if (!p) return;
+  hideFilePop();
+  void openLocalFile(p, { mode: "reveal" });
+});
+document.addEventListener("mouseover", (ev) => {
+  const a = ev.target?.closest?.("a.md-file-link");
+  if (a) showFilePopFor(a);
+});
+document.addEventListener("mouseout", (ev) => {
+  const a = ev.target?.closest?.("a.md-file-link");
+  if (!a) return;
+  const next = ev.relatedTarget;
+  if (next === filePop || filePop.contains?.(next) || a.contains?.(next)) return;
+  scheduleHideFilePop();
+});
+document.addEventListener("scroll", hideFilePop, true);
+
+document.addEventListener("click", async (ev) => {
   const a = ev.target?.closest?.("a.md-file-link");
   if (!a) return;
   ev.preventDefault();
   const filePath = a.dataset.filePath || "";
   if (!filePath) return;
-  const colRoot = a.closest?.("[data-col-key]");
-  const col = colRoot ? columns.find((c) => c.key === colRoot.dataset.colKey) ?? null : null;
-  void panels.openFileLink(filePath, col);
+  const col = columnForEl(a);
+  if (col && col !== activeColumn()) setActive(col);
+  if (panels.isInsideProject(filePath, col)) {
+    void panels.openFileLink(filePath, col);
+    return;
+  }
+  if (fileOpenAvailable !== false) {
+    void openLocalFile(filePath, { mode: "open" });
+  } else {
+    const copied = await copyText(filePath);
+    toast(copied ? `已复制路径：${filePath}` : `复制失败：${filePath}`, copied ? "info" : "error");
+  }
 });
 
 const columnTemplate = (() => {
@@ -1475,11 +1652,15 @@ els.split?.addEventListener("click", (ev) => {
   if (btn) void setColumnCount(Number(btn.dataset.split));
 });
 els.newSession.addEventListener("click", () => activeColumn()?.newSession());
+els.mbNewSession?.addEventListener("click", () => {
+  setSidebarOpen(false);
+  void activeColumn()?.newSession();
+});
 els.brandHome?.addEventListener("click", () => activeColumn()?.brandHome());
 window.__piShellNewSession = () => activeColumn()?.newSession();
 
 // ---- 全局键盘 & 点击正文自动收起未固定侧栏 ----
-els.mainArea?.addEventListener("pointerdown", (ev) => {
+els.mainArea?.addEventListener("click", (ev) => {
   if (ev.target?.closest?.(".sidebar-resizer, .panel-resizer")) return;
   if (!isMobileLayout()) {
     if (!isSidebarCollapsed() && !sidebarPinned) setSidebarCollapsed(true);
@@ -1491,7 +1672,7 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
     if (picker.isOpen()) { ev.preventDefault(); picker.handleEscape(); return; }
     if (!els.modal.hidden) { confirmResolve?.(false); return; }
-    if (els.settings && !els.settings.hidden) { ev.preventDefault(); els.settings.hidden = true; return; }
+    if (settingsModal.isOpen()) { ev.preventDefault(); settingsModal.close(); return; }
     if (sidebarOpen()) { ev.preventDefault(); setSidebarOpen(false); els.toggleSidebar?.focus(); return; }
     const colWithPanel = columns.find((c) => c.commandPanelOpen());
     if (colWithPanel) { ev.preventDefault(); colWithPanel.closeCommandPanel(); return; }
@@ -1502,6 +1683,19 @@ document.addEventListener("keydown", (ev) => {
     ev.preventDefault();
     activeColumn()?.abort();
     return;
+  }
+  if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+    const modalOpen = picker.isOpen() || !els.modal.hidden || settingsModal.isOpen() || mcpPanel.open || ($("resources-panel") && !$("resources-panel").hidden);
+    if (!modalOpen && ev.key === "ArrowUp") {
+      ev.preventDefault();
+      activeColumn()?.turnNav?.jumpPrev?.();
+      return;
+    }
+    if (!modalOpen && ev.key === "ArrowDown") {
+      ev.preventDefault();
+      activeColumn()?.turnNav?.jumpNext?.();
+      return;
+    }
   }
   const mod = ev.ctrlKey || ev.metaKey;
   if (!mod) return;
@@ -1562,6 +1756,7 @@ async function pollHealth() {
     enginesSnapshot = body.engines ?? [];
     healthMaxEngines = Number(body.maxEngines) || 0;
     healthWakeLock = body.wakeLock ?? null;
+    if (typeof body.fileOpenAvailable === "boolean") fileOpenAvailable = body.fileOpenAvailable;
     const pi = body.pi;
     if (pi) {
       if (pi.pid != null) lastPiPid = pi.pid;
@@ -1600,6 +1795,35 @@ function tickStreamingClock() {
   els.state.textContent = `streaming ${fmtElapsed(col.streamStartedAt)}`;
 }
 
+let deepLinkSession = (() => {
+  try { return new URLSearchParams(location.search).get("session") || ""; }
+  catch { return ""; }
+})();
+
+async function tryApplyDeepLink() {
+  if (!deepLinkSession) return;
+  const targetRef = deepLinkSession;
+  deepLinkSession = "";
+  try {
+    history.replaceState(null, "", location.pathname + location.hash);
+  } catch {}
+  const col = activeColumn();
+  if (!col) return;
+  const pools = [list.model.agentSessions ?? [], ...(list.model.groups ?? []).map((g) => g.sessions ?? [])];
+  let matched = null;
+  for (const pool of pools) {
+    matched = pool.find((s) => s && (samePath(s.path, targetRef) || String(s.id) === targetRef));
+    if (matched) break;
+  }
+  if (matched) {
+    await col.openSession(matched);
+    return;
+  }
+  if (/[\\/]|\.jsonl$/i.test(targetRef)) {
+    await col.openSession({ path: targetRef, cwd: "" });
+  }
+}
+
 function startUi() {
   if (started) return;
   started = true;
@@ -1610,8 +1834,13 @@ function startUi() {
   setInterval(tickStreamingClock, 1000);
   void loadModels(activeColumn());
   void loadThinkingLevels();
-  void list.load();
+  void list.load().then(() => void tryApplyDeepLink());
+  void settingsModal.refreshConfig({ silent: true });
   void syncHeaderFromSession(activeColumn(), { delay: 0, force: true });
+}
+
+if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
 
 window.addEventListener("pagehide", () => {
@@ -1688,6 +1917,21 @@ tabIdentity.onConflict((nextId) => void handleTabClientChange(nextId));
   first.connect();
   startUi();
 })();
+
+initMobile({
+  isMobileLayout,
+  getActiveColumn: activeColumn,
+  openNewSession: () => activeColumn()?.newSession(),
+  openSettings: (tab) => settingsModal.open(tab),
+  setSidebarOpen,
+  sidebarOpen,
+  els,
+  toast,
+  refreshModels: () => els.reloadModels?.click(),
+  loadCommands,
+  openWorkspace: (tab) => panels.openWorkspace(tab),
+  closeWorkspace: () => panels.closePanel(),
+});
 
 window.__piShell = {
   get clientId() { return currentClientId(); },
@@ -1778,4 +2022,6 @@ window.__piShell = {
   get workspaceOpen() { return panels.isOpen(); },
   get workspacePinned() { return panels.isPinned(); },
   setWorkspacePinned: (v) => panels.setPinned(v),
+  openSettingsTab: (tab) => settingsModal.open(tab),
+  getTurnNav: () => activeColumn()?.turnNav?.getState?.() ?? null,
 };

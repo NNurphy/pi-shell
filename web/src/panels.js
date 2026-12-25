@@ -1,5 +1,5 @@
 // pi-shell · 右侧工作区侧栏（会话树三档 + 懒加载跳转 / 文件同槽浏览预览 / 彩色 Git Diff）
-import { $, copyText, el, readStorage, writeStorage } from "./dom.js";
+import { $, copyText, el, formatModelBadge, readStorage, writeStorage } from "./dom.js";
 import { xIcon } from "./icons.js";
 import { renderMarkdown } from "./markdown.js";
 import { buildDiffEntries, renderDiffView } from "./diff-view.js";
@@ -26,6 +26,27 @@ const TREE_PAGE = 500;
 const RPANEL_MIN = 300, RPANEL_MAX = 620, RPANEL_DEFAULT = 400;
 const RPANEL_W_KEY = "pi-shell.rightPanelWidth";
 const RPANEL_PIN_KEY = "pi-shell.rightPanelPinned";
+const PREVIEW_WRAP_KEY = "pi-shell.previewWrap";
+
+const isHtmlExt = (p) => /\.html?$/i.test(String(p || ""));
+const isPdfOrMediaMime = (mime) => {
+  const m = String(mime || "").toLowerCase();
+  return m === "application/pdf" || m.startsWith("video/") || m.startsWith("audio/");
+};
+const isPdfOrMediaPath = (p) => /\.(?:pdf|mp4|webm|mov|m4v|mp3|wav|ogg|m4a|flac)$/i.test(String(p || ""));
+const guessMimeFromPath = (p) => {
+  const ext = String(p || "").toLowerCase().split(".").pop();
+  if (ext === "html" || ext === "htm") return "text/html";
+  if (ext === "pdf") return "application/pdf";
+  if (ext === "mp4" || ext === "m4v") return "video/mp4";
+  if (ext === "webm") return "video/webm";
+  if (ext === "mov") return "video/quicktime";
+  if (ext === "mp3") return "audio/mpeg";
+  if (ext === "wav") return "audio/wav";
+  if (ext === "ogg") return "audio/ogg";
+  if (ext === "m4a") return "audio/mp4";
+  return "";
+};
 
 const pathDirname = (p) => { const i = p.lastIndexOf("/"); return i >= 0 ? p.slice(0, i) : ""; };
 const pathBase = (p) => {
@@ -54,6 +75,10 @@ const nodeClock = (ts) => {
 };
 
 function entryLabel(entry) {
+  if (entry?.type === "model_change") {
+    const badge = formatModelBadge(entry.provider, entry.modelId);
+    return badge ? `模型切换 · ${badge.label}` : "模型切换";
+  }
   if (entry?.type !== "message") return TREE_TYPE_LABELS[entry?.type] || "其他节点";
   const role = entry.message?.role || "?";
   const who = role === "user" ? "我" : role === "assistant" ? "AI" : role === "system" ? "系统" : role === "tool" || role === "toolResult" ? "工具" : role;
@@ -134,6 +159,17 @@ function relativeInside(root, abs) {
   return a.toLowerCase().startsWith(`${r.toLowerCase()}/`) ? a.slice(r.length + 1) : null;
 }
 
+function joinAbsolutePath(cwd, relPath) {
+  const rel = String(relPath || "").trim();
+  if (!rel) return String(cwd || "").trim();
+  if (/^(?:[A-Za-z]:[\\/]|\\\\|\/)/.test(rel)) return rel;
+  const base = String(cwd || "").trim().replace(/[\\/]+$/, "");
+  if (!base) return rel;
+  const sep = /^[A-Za-z]:/.test(base) || base.includes("\\") ? "\\" : "/";
+  const cleanRel = rel.replace(/^[\\/]+/, "").replace(/[\\/]+/g, sep);
+  return `${base}${sep}${cleanRel}`;
+}
+
 function panelErrorText(err, prefix) {
   if (err?.status === 409 || err?.code === "ENGINE_NOT_BOUND") return "当前列正在连接或未绑定会话";
   return `${prefix}：${err?.code ? `${err.code} ` : ""}${err?.message || err}`;
@@ -158,6 +194,8 @@ export function createPanels({
   toast,
   showNotice,
   setActive,
+  fileOpenAvailable = () => false,
+  openLocalFile = null,
   isMobileLayout = () => window.matchMedia("(max-width: 768px)").matches,
 }) {
   const panelEl = $("panel");
@@ -408,17 +446,32 @@ export function createPanels({
     const level = branch ? Math.min(record.depth, TREE_INDENT_LEVELS) + 1 : Math.min(record.depth, TREE_INDENT_LEVELS);
     row.style.paddingLeft = `${Math.min(level, TREE_INDENT_LEVELS) * TREE_INDENT_STEP}px`;
     const lblText = entryLabel(record.entry);
-    row.append(
+    const modelBadge = record.entry?.type === "model_change"
+      ? formatModelBadge(record.entry.provider, record.entry.modelId)
+      : record.entry?.type === "message" && record.entry?.message?.role === "assistant"
+        ? formatModelBadge(record.entry.message.provider, record.entry.message.model)
+        : null;
+    const head = el("div", "tree-main");
+    head.append(
       el("span", "tree-time", treeClock(record.entry?.timestamp)),
       el("span", "tree-kind", treeKindSymbol(record.entry)),
-      el("span", "tree-label", lblText, { title: lblText }),
+      el("span", "tree-label", lblText, { title: modelBadge ? `${lblText}（${modelBadge.full}）` : lblText }),
     );
-    if (isLeaf) row.appendChild(el("span", "tree-current", "当前"));
-    if (record.depth > TREE_INDENT_LEVELS) row.appendChild(el("span", "tree-depth", `D${record.depth}`));
+    if (isLeaf) head.appendChild(el("span", "tree-current", "当前"));
     if (record.entry?.type === "message" && record.entry?.message?.role === "user") {
       const btn = el("button", "tree-fork", "fork", { type: "button", "data-fork-entry": record.id });
       btn.addEventListener("click", (ev) => { ev.stopPropagation(); void forkAt(record.id); });
-      row.appendChild(btn);
+      head.appendChild(btn);
+    }
+    row.appendChild(head);
+    const showModelTag = record.entry?.type === "message" && modelBadge;
+    if (showModelTag || record.depth > TREE_INDENT_LEVELS) {
+      const sub = el("div", "tree-sub");
+      if (showModelTag) {
+        sub.appendChild(el("span", "tree-model mono", modelBadge.label, { "data-role": "tree-model", title: `模型：${modelBadge.full}` }));
+      }
+      if (record.depth > TREE_INDENT_LEVELS) sub.appendChild(el("span", "tree-depth", `D${record.depth}`));
+      row.appendChild(sub);
     }
     return row;
   }
@@ -953,13 +1006,29 @@ export function createPanels({
 
     const turnOf = new Map();
     const turnInfo = new Map();
-    let turn = 0, current = null;
+    const modelOf = new Map();
+    let turn = 0, current = null, activeModel = null;
     for (const r of records) {
+      if (r.entry?.type === "model_change") {
+        activeModel = formatModelBadge(r.entry.provider, r.entry.modelId) ?? activeModel;
+        continue;
+      }
       const role = r.entry?.type === "message" ? r.entry.message?.role : null;
-      if (role === "user") { turn += 1; current = { tools: 0, lastAssistant: null }; turnInfo.set(r.id, current); turnOf.set(r.id, turn); }
-      else if (current) {
-        if (role === "tool" || role === "toolResult") current.tools += 1;
-        else if (role === "assistant") current.lastAssistant = r.entry?.timestamp || current.lastAssistant;
+      if (role === "user") {
+        turn += 1;
+        current = { tools: 0, lastAssistant: null, model: activeModel };
+        turnInfo.set(r.id, current);
+        turnOf.set(r.id, turn);
+      } else if (role === "assistant") {
+        const msgModel = formatModelBadge(r.entry.message?.provider, r.entry.message?.model) ?? activeModel;
+        if (msgModel) {
+          modelOf.set(r.id, msgModel);
+          activeModel = msgModel;
+          if (current) current.model = msgModel;
+        }
+        if (current) current.lastAssistant = r.entry?.timestamp || current.lastAssistant;
+      } else if (current && (role === "tool" || role === "toolResult")) {
+        current.tools += 1;
       }
     }
 
@@ -984,14 +1053,25 @@ export function createPanels({
         }
       }
       if (rec.childIds.length > 1) bits.push("含分支");
-      row.append(
-        el("span", "t-rail", null, { "aria-hidden": "true" }),
+      const mb = isUser ? (info?.model ?? null) : (modelOf.get(rec.id) ?? null);
+      const timeStr = rec.entry?.timestamp ? treeClock(rec.entry.timestamp) : "";
+      const metaStr = bits.join(" · ");
+      const mainLine = el("div", "t-main");
+      mainLine.append(
         el("span", "t-no mono", isUser && n ? `#${n}` : ""),
         el("span", "t-badge", isUser ? "我" : "AI"),
         el("span", "t-text", full.slice(0, 160), { title: full }),
-        el("span", "t-time mono", rec.entry?.timestamp ? treeClock(rec.entry.timestamp) : ""),
-        el("span", "t-meta mono", bits.join(" · ")),
       );
+      const body = el("div", "t-body");
+      body.appendChild(mainLine);
+      if (mb || timeStr || metaStr) {
+        const subLine = el("div", "t-sub");
+        if (mb) subLine.appendChild(el("span", "t-model mono", mb.label, { "data-role": "tree-model", title: `模型：${mb.full}` }));
+        if (timeStr) subLine.appendChild(el("span", "t-time mono", timeStr));
+        if (metaStr) subLine.appendChild(el("span", "t-meta mono", metaStr));
+        body.appendChild(subLine);
+      }
+      row.append(el("span", "t-rail", null, { "aria-hidden": "true" }), body);
       const acts = el("span", "t-acts");
       if (isUser) {
         const fork = el("button", "tree-fork", "fork", { type: "button", "data-fork-entry": rec.id, title: "从此处分叉" });
@@ -1155,10 +1235,40 @@ export function createPanels({
     }
   }
 
-  async function previewFile(filePath) {
+  function rawFileUrl(filePath, { download = false } = {}) {
+    const params = new URLSearchParams({ path: String(filePath || "") });
+    const clientId = getActiveColumn()?.clientId;
+    if (clientId) params.set("client", clientId);
+    if (download) params.set("download", "1");
+    return `/api/file/raw?${params.toString()}`;
+  }
+
+  function triggerDownload(url, filename = "") {
+    const a = document.createElement("a");
+    a.href = url;
+    if (filename) a.download = filename;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  function openRawInBrowser(filePath) {
+    window.open(rawFileUrl(filePath), "_blank", "noopener");
+  }
+
+  function readPreviewWrap() {
+    const saved = readStorage(PREVIEW_WRAP_KEY, null);
+    if (saved === "1" || saved === "true") return true;
+    if (saved === "0" || saved === "false") return false;
+    return Boolean(isMobileLayout?.());
+  }
+
+  async function previewFile(filePath, { forceSource = false } = {}) {
     const layout = ensureFileLayout();
     const box = layout.previewBox;
     layout.listScrollTop = layout.listBox.scrollTop;
+    const fileName = pathBase(filePath) || filePath;
     const makeBack = () => {
       const btn = el("button", "pv-back", null, {
         type: "button", "data-role": "preview-back", "aria-label": "返回文件列表", title: "返回目录（Esc）",
@@ -1166,6 +1276,36 @@ export function createPanels({
       btn.append(xIcon("chevron-left", { size: 14 }), el("span", "", "目录"));
       btn.addEventListener("click", () => closeFilePreview());
       return btn;
+    };
+    const makeAct = (iconName, role, label, onClick, extra = null) => {
+      const btn = el("button", "pv-act", null, {
+        type: "button", "data-role": role, "aria-label": label, title: label, ...(extra || {}),
+      });
+      btn.replaceChildren(xIcon(iconName, { size: 14 }));
+      btn.addEventListener("click", onClick);
+      return btn;
+    };
+    const makeHeadActions = (absPath, { extras = [] } = {}) => {
+      const acts = [
+        ...extras,
+        makeAct("copy", "preview-copy-path", "复制绝对路径", async () => {
+          const ok = await copyText(absPath);
+          toast(ok ? `已复制路径：${absPath}` : `复制失败：${absPath}`, ok ? "info" : "error");
+        }),
+      ];
+      if (fileOpenAvailable() && openLocalFile) {
+        acts.push(
+          makeAct("external-link", "preview-open-system", "用系统默认程序打开", () => void openLocalFile(absPath, { mode: "open" })),
+          makeAct("folder-open", "preview-reveal-system", "在资源管理器中显示", () => void openLocalFile(absPath, { mode: "reveal" })),
+        );
+      }
+      return acts;
+    };
+    const makeCardBtn = (text, iconName, role, onClick, cls = "preview-action-btn") => {
+      const b = el("button", cls, null, { type: "button", "data-role": role });
+      b.append(xIcon(iconName, { size: 13 }), el("span", "", text));
+      b.addEventListener("click", onClick);
+      return b;
     };
     const makeClose = () => {
       const btn = el("button", "pv-close", null, {
@@ -1176,55 +1316,152 @@ export function createPanels({
       btn.addEventListener("click", () => closeFilePreview());
       return btn;
     };
-    try {
-      const data = await panelJson(`/api/file?path=${encodeURIComponent(filePath)}`);
-      box.replaceChildren();
-      box.dataset.mime = data.mime;
-      box.dataset.path = filePath;
-      layout.listBox.hidden = true;
-      if (layout.pathBar) layout.pathBar.hidden = true;
-      box.hidden = false;
-
-      const head = el("header", "preview-head");
-      head.append(
-        makeBack(),
-        el("span", "pv-path mono", filePath, { "data-role": "preview-path", title: filePath }),
-        el("span", "pv-dims mono", `${fmtBytes(data.size)} · ${data.mime}`, { "data-role": "preview-dims" }),
-        makeClose(),
-      );
-      box.appendChild(head);
-
-      const mime = String(data.mime || "");
-      if (mime.startsWith("image/")) {
-        box.appendChild(el("img", "msg-image", null, { "data-role": "preview-image", src: `data:${mime};base64,${data.content}` }));
-      } else if (mime.startsWith("text/markdown")) {
-        const md = el("div", "text-block preview-markdown");
-        md.appendChild(renderMarkdown(data.content));
-        box.appendChild(md);
-      } else if (mime.startsWith("text/") || mime.includes("json")) {
-        box.appendChild(el("pre", "preview-code", data.content, { "data-role": "preview-code" }));
-      } else {
-        box.appendChild(el("div", "panel-error", `不支持预览（${mime} / 二进制或过大文件）`));
-      }
-
+    const markActiveRow = () => {
       layout.activePath = filePath;
       for (const row of layout.listBox.querySelectorAll('[data-role="file-item"]')) {
         const on = row.dataset.path === filePath;
         row.classList.toggle("is-active", on);
         row.setAttribute("aria-selected", on ? "true" : "false");
       }
+    };
+    const renderBinaryFallbackCard = (mime, absPath, msgText) => {
+      const card = el("div", "panel-error preview-unsupported", null, { "data-role": "preview-unsupported" });
+      card.appendChild(el("div", "preview-unsupported-msg", msgText));
+      const actRow = el("div", "preview-unsupported-actions");
+      const canBrowser = isPdfOrMediaMime(mime) || isPdfOrMediaPath(filePath);
+      if (canBrowser) {
+        actRow.appendChild(
+          makeCardBtn("浏览器打开", "external-link", "preview-card-browser", () => openRawInBrowser(filePath), "preview-action-btn btn-primary"),
+        );
+      }
+      actRow.appendChild(
+        makeCardBtn(canBrowser ? "下载文件" : "下载到本地", "download", "preview-card-download", () => triggerDownload(rawFileUrl(filePath, { download: true }), fileName), canBrowser ? "preview-action-btn" : "preview-action-btn btn-primary"),
+      );
+      if (fileOpenAvailable() && openLocalFile) {
+        actRow.append(
+          makeCardBtn("用系统打开", "external-link", "preview-card-open", () => void openLocalFile(absPath, { mode: "open" })),
+          makeCardBtn("打开所在文件夹", "folder-open", "preview-card-reveal", () => void openLocalFile(absPath, { mode: "reveal" })),
+        );
+      }
+      actRow.appendChild(
+        makeCardBtn("复制路径", "copy", "preview-card-copy", async () => {
+          const ok = await copyText(absPath);
+          toast(ok ? `已复制路径：${absPath}` : `复制失败：${absPath}`, ok ? "info" : "error");
+        }),
+      );
+      card.appendChild(actRow);
+      return card;
+    };
+
+    const fallbackAbs = joinAbsolutePath(getActiveColumn()?.cwd || getWorkspaceRoot() || "", filePath);
+    try {
+      const data = await panelJson(`/api/file?path=${encodeURIComponent(filePath)}`);
+      const absPath = joinAbsolutePath(data.cwd || getActiveColumn()?.cwd || getWorkspaceRoot() || "", filePath);
+      const mime = String(data.mime || "");
+      const htmlFile = isHtmlExt(filePath);
+      const isImage = mime.startsWith("image/");
+      const isMarkdown = mime.startsWith("text/markdown");
+      const isText = (mime.startsWith("text/") || mime.includes("json")) && !isMarkdown;
+      const showHtmlCard = htmlFile && Boolean(isMobileLayout?.()) && !forceSource;
+
+      box.replaceChildren();
+      box.dataset.mime = mime;
+      box.dataset.path = filePath;
+      layout.listBox.hidden = true;
+      if (layout.pathBar) layout.pathBar.hidden = true;
+      box.hidden = false;
+
+      const extraActs = [];
+      let codeEl = null;
+      if (htmlFile) {
+        extraActs.push(makeAct("external-link", "preview-open-browser", "用浏览器打开", () => openRawInBrowser(filePath)));
+      }
+      if (isImage) {
+        extraActs.push(makeAct("external-link", "preview-open-browser", "新标签看原图", () => openRawInBrowser(filePath)));
+      }
+      if (isText && !showHtmlCard) {
+        const wrapOn = readPreviewWrap();
+        const wrapBtn = makeAct("wrap-text", "preview-wrap-toggle", wrapOn ? "关闭自动换行" : "开启自动换行", () => {
+          const next = !(codeEl?.classList.contains("is-wrapped"));
+          codeEl?.classList.toggle("is-wrapped", next);
+          wrapBtn.setAttribute("aria-pressed", next ? "true" : "false");
+          wrapBtn.classList.toggle("is-active", next);
+          wrapBtn.title = next ? "关闭自动换行" : "开启自动换行";
+          wrapBtn.setAttribute("aria-label", wrapBtn.title);
+          writeStorage(PREVIEW_WRAP_KEY, next ? "1" : "0");
+        }, { "aria-pressed": wrapOn ? "true" : "false" });
+        wrapBtn.classList.toggle("is-active", wrapOn);
+        extraActs.push(wrapBtn);
+      }
+      if (isImage || isText || isMarkdown || htmlFile) {
+        extraActs.push(makeAct("download", "preview-download", "下载文件", () => triggerDownload(rawFileUrl(filePath, { download: true }), fileName)));
+      }
+
+      const head = el("header", "preview-head");
+      head.append(
+        makeBack(),
+        el("span", "pv-path mono", filePath, { "data-role": "preview-path", title: absPath }),
+        el("span", "pv-dims mono", `${fmtBytes(data.size)} · ${mime}`, { "data-role": "preview-dims", title: `${fmtBytes(data.size)} · ${mime}` }),
+        ...makeHeadActions(absPath, { extras: extraActs }),
+        makeClose(),
+      );
+      box.appendChild(head);
+
+      if (showHtmlCard) {
+        const card = el("div", "panel-error preview-unsupported preview-html-card", null, { "data-role": "preview-html-card" });
+        card.appendChild(el("div", "preview-unsupported-title", fileName));
+        card.appendChild(el("div", "preview-unsupported-msg", `HTML 页面 · ${fmtBytes(data.size)}（手机端直接渲染查看更清晰）`));
+        const actRow = el("div", "preview-unsupported-actions");
+        actRow.append(
+          makeCardBtn("在浏览器中渲染打开", "external-link", "preview-html-open", () => openRawInBrowser(filePath), "preview-action-btn btn-primary"),
+          makeCardBtn("查看源码", "file-code", "preview-html-source", () => void previewFile(filePath, { forceSource: true })),
+          makeCardBtn("下载文件", "download", "preview-html-download", () => triggerDownload(rawFileUrl(filePath, { download: true }), fileName)),
+        );
+        card.appendChild(actRow);
+        box.appendChild(card);
+      } else if (isImage) {
+        box.appendChild(el("img", "msg-image", null, { "data-role": "preview-image", src: `data:${mime};base64,${data.content}` }));
+      } else if (isMarkdown) {
+        const md = el("div", "text-block preview-markdown");
+        md.appendChild(renderMarkdown(data.content));
+        box.appendChild(md);
+      } else if (isText) {
+        codeEl = el("pre", `preview-code${readPreviewWrap() ? " is-wrapped" : ""}`, data.content, { "data-role": "preview-code" });
+        box.appendChild(codeEl);
+      } else {
+        box.appendChild(renderBinaryFallbackCard(mime, absPath, `当前侧栏不支持直接预览此类文件（${mime} / 二进制或过大文件）`));
+      }
+
+      markActiveRow();
       box.scrollTop = 0;
-      const code = box.querySelector(".preview-code");
-      if (code) code.scrollTop = 0;
+      if (codeEl) codeEl.scrollTop = 0;
       return true;
     } catch (err) {
       layout.listBox.hidden = true;
       if (layout.pathBar) layout.pathBar.hidden = true;
       box.hidden = false;
       box.replaceChildren();
+      const guessedMime = guessMimeFromPath(filePath);
+      const isTooLargeBinary = err?.code === "BAD_REQUEST" && /8\s*MiB|二进制/i.test(String(err?.message || ""));
+      const extraActs = [
+        ...(isHtmlExt(filePath) || isPdfOrMediaMime(guessedMime) || isPdfOrMediaPath(filePath)
+          ? [makeAct("external-link", "preview-open-browser", "用浏览器打开", () => openRawInBrowser(filePath))]
+          : []),
+        makeAct("download", "preview-download", "下载文件", () => triggerDownload(rawFileUrl(filePath, { download: true }), fileName)),
+      ];
       const head = el("header", "preview-head");
-      head.append(makeBack(), el("span", "grow"), makeClose());
-      box.append(head, panelErrorBox(err, "预览失败", () => previewFile(filePath)));
+      head.append(
+        makeBack(),
+        el("span", "pv-path mono", filePath, { "data-role": "preview-path", title: fallbackAbs }),
+        ...makeHeadActions(fallbackAbs, { extras: extraActs }),
+        makeClose(),
+      );
+      if (isTooLargeBinary) {
+        box.append(head, renderBinaryFallbackCard(guessedMime, fallbackAbs, "文件超过侧栏直接预览上限（8 MiB），可改用浏览器打开或直接下载（最高 32 MiB）"));
+        markActiveRow();
+        return true;
+      }
+      box.append(head, panelErrorBox(err, "预览失败", () => previewFile(filePath, { forceSource })));
       return false;
     }
   }
@@ -1249,6 +1486,13 @@ export function createPanels({
       return (await previewFile(wanted)) === true;
     } catch { return false; }
   }
+
+  const isInsideProject = (filePath, col = null) => {
+    const raw = String(filePath || "").trim();
+    if (!raw) return false;
+    const targetCol = col || getActiveColumn();
+    return relativeInside(targetCol?.cwd, raw) !== null;
+  };
 
   async function openFileLink(filePath, col = null) {
     const raw = String(filePath || "").trim();
@@ -1344,6 +1588,7 @@ export function createPanels({
     openPlanSource,
     openPathInPanel,
     openFileLink,
+    isInsideProject,
     forkAt,
     cloneSession,
     closePanel,

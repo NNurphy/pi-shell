@@ -17,6 +17,7 @@ import { writeTrust } from "./pi-config.mjs";
 import { OriginStore, ToolWindowTracker, classifyOrigin, ORIGINS_FILE_NAME } from "./origins.mjs";
 import { TitleStore, TITLES_FILE_NAME, TITLE_MAX_CHARS, sessionKeyFor } from "./titles.mjs";
 import { DirPicker, listDirs, nativePickerAvailable, NATIVE_PICK_TIMEOUT_MS } from "./dir-browser.mjs";
+import { fileOpenAvailable, openLocalPath } from "./file-open.mjs";
 import { SessionMemoryStore, SESSION_MEMORY_MAX, resolveLastSessionsFile } from "./session-memory.mjs";
 import { McpProjectStore, MCP_PROJECTS_MAX, resolveMcpProjectsFile } from "./mcp-project-memory.mjs";
 import { WorkspaceFiles } from "./files.mjs";
@@ -35,6 +36,7 @@ import { resolveProjectDir, sameProjectDir } from "./project-dir.mjs";
 import { buildSessionView, pickReadEngine, pickSessionEngine } from "./session-view.mjs";
 import { createProcessSnapshotProvider, createSessionTitleReader } from "./engine-stats.mjs";
 import { createWakeLockManager } from "./wake-lock.mjs";
+import { WebhookNotifier, resolveNotifyConfigFile, resolveProvider, validateNotifyConfig } from "./webhook-notify.mjs";
 import { HTTP_STATUS, baseHeaders, sendJson, sendError, sendRpcError, readJsonBody, methodGuard, serveStaticFile } from "./http-utils.mjs";
 
 // ---------- 路径与环境配置 ----------
@@ -232,8 +234,24 @@ function createRpc(engine, cwd) {
   });
   engine.extra?.extStatuses?.clear();
   instance.on("state", ({ from, to, pid }) => {
-    if (to === "streaming") engine.noteStreaming();
-    else if (to === "idle") engine.noteSettled();
+    if (to === "streaming") {
+      engine.noteStreaming();
+      if (!engine.extra.turnStartedAt) {
+        engine.extra.turnStartedAt = Date.now();
+        engine.extra.turnNotified = false;
+        engine.extra.lastAssistantText = "";
+      }
+    } else if (to === "idle") {
+      engine.noteSettled();
+      if (from === "streaming") maybeNotifyTurnComplete(engine, "idle");
+      engine.extra.turnStartedAt = 0;
+    } else if (to === "failed") {
+      engine.extra.turnStartedAt = 0;
+      notifyEngineEvent(engine, "error", {
+        title: "pi-shell 会话异常",
+        summary: `引擎状态变为 failed（${from || "unknown"} → failed）`,
+      });
+    }
     syncWakeLock();
     log("info", "health_state_changed", { engine: engine.id, from, to, pid: pid ?? null });
     broadcastState(engine, from, to);
@@ -245,8 +263,19 @@ function createRpc(engine, cwd) {
     toolWindows.note(record);
     turnChanges.note(engine, record);
     updateExtStatus(engine.extra?.extStatuses, record);
+    if (record?.type === "message_end" || record?.type === "agent_end") {
+      const preview = extractAssistantPreview(record);
+      if (preview) engine.extra.lastAssistantText = preview;
+    }
+    if (record?.type === "agent_end") {
+      maybeNotifyTurnComplete(engine, "agent_end");
+    }
     if (record?.type === "extension_ui_request" && EXT_DIALOG_METHODS.has(record.method)) {
       engine.extra.pendingExtDialogs?.set(record.id, { at: Date.now(), method: record.method });
+      notifyEngineEvent(engine, "needsInput", {
+        title: typeof record.title === "string" && record.title.trim() ? record.title.trim() : "pi-shell 等待你的确认",
+        summary: typeof record.message === "string" && record.message.trim() ? record.message.trim().slice(0, 160) : `需要处理 ${record.method} 对话框`,
+      });
     }
     const frame = broadcast(engine, record);
     if (record?.type === "message_end" && frame) sseTailOf(engine).reset(frame.seq);
@@ -308,6 +337,7 @@ function createEngine(clientId, { owner = clientId, pinned = false, start = true
     cwd, restarting: false, attachToken: 0, pendingExtDialogs: new Map(), sseClients: new Set(),
     noClientSince: 0, claim: null, mcpDir: null, modelsCache: null, extStatuses: new Map(),
     recoveryProbing: false, lastProbeAt: 0,
+    turnStartedAt: 0, turnNotified: false, lastAbortedAt: 0, lastAssistantText: "",
   };
   applyMcpShim(engine);
   engine.rpc = createRpc(engine, engine.extra.cwd);
@@ -333,6 +363,68 @@ const pool = new EnginePool({
 
 const wakeLock = createWakeLockManager({ log });
 const syncWakeLock = () => wakeLock.sync(pool.list());
+
+const NOTIFY_CONFIG_PATH = resolveNotifyConfigFile({ agentDir: AGENT_DIR });
+const webhookNotifier = new WebhookNotifier({ filePath: NOTIFY_CONFIG_PATH, log }).loadSync();
+
+function extractTextContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((part) => part && typeof part === "object" && part.type === "text" && typeof part.text === "string")
+    .map((part) => part.text)
+    .join(" ");
+}
+
+function extractAssistantPreview(record) {
+  let raw = "";
+  if (record?.type === "message_end" && record.message?.role === "assistant") {
+    raw = extractTextContent(record.message.content);
+  } else if (record?.type === "agent_end" && Array.isArray(record.messages)) {
+    for (let i = record.messages.length - 1; i >= 0; i -= 1) {
+      const m = record.messages[i];
+      if (m?.role === "assistant") {
+        raw = extractTextContent(m.content);
+        if (raw.trim()) break;
+      }
+    }
+  }
+  const clean = raw.replace(/\s+/g, " ").trim();
+  return clean ? (clean.length > 160 ? `${clean.slice(0, 159)}…` : clean) : "";
+}
+
+function notifyEngineEvent(engine, event, extra = {}) {
+  void (async () => {
+    const sessionFile = engine?.sessionFile ?? engine?.claimedSessionFile ?? null;
+    const sessionId = engine?.sessionId ?? engine?.rpc?.lastGetState?.sessionId ?? null;
+    const project = path.basename(engine?.extra?.cwd || INITIAL_CWD);
+    const customTitle = sessionFile ? titleStore.get(titleKeyOf(sessionFile)) : null;
+    const sessionTitle = customTitle ?? (await sessionTitles.title(sessionFile, sessionId).catch(() => null)) ?? "";
+    await webhookNotifier.notify({
+      event,
+      engineId: engine?.id ?? "default",
+      project,
+      sessionId,
+      sessionPath: sessionFile,
+      sessionTitle,
+      ...extra,
+    });
+  })().catch((err) => log("warn", "notify_hook_failed", { event, reason: err?.message }));
+}
+
+function maybeNotifyTurnComplete(engine, _source) {
+  const extra = engine?.extra;
+  if (!extra?.turnStartedAt || extra.turnNotified) return;
+  const startedAt = extra.turnStartedAt;
+  extra.turnNotified = true;
+  if (extra.lastAbortedAt && extra.lastAbortedAt >= startedAt) return;
+  const durationMs = Math.max(0, Date.now() - startedAt);
+  notifyEngineEvent(engine, "turnComplete", {
+    title: "pi-shell 任务已完成",
+    summary: extra.lastAssistantText || "",
+    durationMs,
+  });
+}
 
 log("info", "engine_idle_policy", {
   policy: IDLE_POLICY, idleMs: IDLE_POLICY === "never" ? null : pool.idleMs,
@@ -636,10 +728,11 @@ function piHealth(engine) {
   };
 }
 
-function healthBody(clientId) {
+function healthBody(clientId, remoteAddress) {
   const primary = (clientId ? pool.find(clientId) : null) ?? pool.get(DEFAULT_CLIENT) ?? pool.list()[0] ?? bootstrapEngine;
   return {
     ok: true, bind: HOSTS.join(","), hosts: HOSTS, bindKind: BIND.kind,
+    fileOpenAvailable: fileOpenAvailable({ platform: process.platform, remoteAddress }),
     pi: piHealth(primary), engines: withEngineActivity(pool.snapshot()),
     engineCount: pool.size, maxEngines: MAX_ENGINES, wakeLock: wakeLock.status(),
     mcp: { default: [...mcpShell.config.default], rules: mcpShell.config.rules.length, configPath: MCP_CONFIG_PATH },
@@ -990,6 +1083,129 @@ async function handleWorkspaceFileOp(req, res, ctx, op) {
   } catch (err) {
     const code = HTTP_STATUS[err?.code] ? err.code : "PI_ERROR";
     sendError(res, HTTP_STATUS[code], code, err.message);
+  }
+}
+
+const encodeRFC5987 = (value) => encodeURIComponent(value).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+
+async function handleWorkspaceFileRaw(req, res, ctx) {
+  let info;
+  try {
+    info = await workspaceFilesFor(ctx.cwd).resolveFileForRaw(queryParam(req, "path"));
+  } catch (err) {
+    const code = HTTP_STATUS[err?.code] ? err.code : "PI_ERROR";
+    return sendError(res, HTTP_STATUS[code], code, err.message);
+  }
+  const { real, stat, mime, filename } = info;
+  const dlParam = queryParam(req, "download").trim().toLowerCase();
+  const isDownload = dlParam === "1" || dlParam === "true";
+  const ext = path.extname(real).toLowerCase();
+  const isHtml = ext === ".html" || ext === ".htm";
+  const headers = {
+    "Content-Type": isHtml && !isDownload ? "text/html; charset=utf-8" : mime,
+    "Content-Length": stat.size,
+  };
+  if (isDownload) {
+    const asciiFallback = filename.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_");
+    headers["Content-Disposition"] = `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeRFC5987(filename)}`;
+    headers["X-Content-Type-Options"] = "nosniff";
+    headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
+  } else if (isHtml) {
+    headers["Content-Security-Policy"] = "frame-ancestors 'none'";
+  } else {
+    headers["X-Content-Type-Options"] = "nosniff";
+    headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'";
+  }
+  if (req.method === "HEAD") {
+    res.writeHead(200, headers);
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(real);
+  let settled = false;
+  res.on("close", () => { if (!settled && !res.writableEnded) stream.destroy(); });
+  stream.on("error", (err) => {
+    settled = true;
+    log("warn", "file_raw_stream_failed", { reason: err?.code || err?.message });
+    if (!res.headersSent) sendError(res, 500, "PI_ERROR", "文件读取失败");
+    else res.destroy(err);
+  });
+  stream.on("open", () => {
+    res.writeHead(200, headers);
+    stream.pipe(res);
+  });
+  stream.on("end", () => { settled = true; });
+}
+
+function handleNotificationsConfigGet(res) {
+  sendJson(res, 200, {
+    config: webhookNotifier.getConfig(),
+    lastDelivery: webhookNotifier.getLastDelivery(),
+  });
+}
+
+async function handleNotificationsConfigPost(req, res) {
+  const body = await readJsonOrFail(req, res);
+  if (!body) return;
+  try {
+    const config = await webhookNotifier.setConfig(body);
+    sendJson(res, 200, { ok: true, config, lastDelivery: webhookNotifier.getLastDelivery() });
+  } catch (err) {
+    const code = HTTP_STATUS[err?.code] ? err.code : "BAD_REQUEST";
+    sendError(res, HTTP_STATUS[code], code, err?.message || "通知配置保存失败");
+  }
+}
+
+async function handleNotificationsTest(req, res) {
+  const body = await readJsonOrFail(req, res);
+  if (!body) return;
+  const base = webhookNotifier.getConfig();
+  const mergedInput = Object.keys(body).length > 0 ? { ...body, enabled: true } : { ...base, enabled: true };
+  const checked = validateNotifyConfig(mergedInput, base);
+  if (!checked.ok) {
+    const provider = resolveProvider(body.provider ?? base.provider, body.webhookUrl ?? base.webhookUrl);
+    return sendJson(res, 400, { ok: false, provider, status: null, error: checked.error, durationMs: 0 });
+  }
+  const result = await webhookNotifier.notify({
+    event: "test",
+    engineId: "test",
+    project: path.basename(primaryCwd()),
+    sessionId: primaryEngine()?.sessionId ?? "test",
+    sessionTitle: "通知连接测试",
+    title: "pi-shell 通知测试",
+    summary: "如果你收到这条消息，说明 Webhook 推送已配置成功。",
+    durationMs: 0,
+  }, { overrideConfig: checked.config, bypassFilters: true });
+  sendJson(res, 200, result);
+}
+
+async function handleFileOpen(req, res) {
+  const remoteAddress = req.socket?.remoteAddress;
+  if (!fileOpenAvailable({ platform: process.platform, remoteAddress })) {
+    log("warn", "file_open_remote_denied", { remote: remoteAddress ?? null });
+    return sendError(res, 403, "FORBIDDEN", "仅限本机访问时支持用系统程序打开");
+  }
+  const body = await readJsonOrFail(req, res);
+  if (!body) return;
+  let baseDir = "";
+  if (typeof body.path === "string" && body.path.trim() && !path.isAbsolute(body.path.trim())) {
+    try {
+      const ctx = resolvePanelContext(req);
+      if (ctx?.cwd) baseDir = ctx.cwd;
+    } catch {
+      baseDir = primaryCwd();
+    }
+  }
+  try {
+    const result = await openLocalPath({
+      rawPath: body.path,
+      mode: typeof body.mode === "string" ? body.mode : "open",
+      baseDir,
+    });
+    log("info", "file_open", { mode: result.mode, effectiveMode: result.effectiveMode, downgraded: result.downgraded, path: result.path });
+    sendJson(res, 200, result);
+  } catch (err) {
+    sendPanelError(res, err, "系统打开失败");
   }
 }
 
@@ -1952,6 +2168,11 @@ async function handlePrompt(engine, req, res) {
   }
   if (body.streamingBehavior !== undefined) {
     if (!STREAMING_BEHAVIORS.has(body.streamingBehavior)) return sendError(res, 400, "BAD_REQUEST", 'streamingBehavior 只能是 "steer" 或 "followUp"');
+    const curModel = engine.rpc?.lastGetState?.model ?? null;
+    const modelText = `${curModel?.provider ?? ""} ${curModel?.id ?? ""} ${curModel?.api ?? ""}`;
+    if (body.streamingBehavior === "steer" && /(?:^|[\s/])ext-provider(?:-acp)?(?:$|[\s/:-])/i.test(modelText)) {
+      return sendError(res, 400, "BAD_REQUEST", "当前模型（ext-provider-acp）不支持运行中插话（steer），请改用排队（followUp）");
+    }
     params.streamingBehavior = body.streamingBehavior;
   }
   if (planMessage) log("info", "prompt_rewritten", { kind: "plan", engine: engine.id, bytes: planMessage.length });
@@ -1966,6 +2187,7 @@ async function handlePrompt(engine, req, res) {
 
 async function handleAbort(engine, res) {
   if (!requireRpc(engine, res)) return;
+  if (engine.extra) engine.extra.lastAbortedAt = Date.now();
   try {
     await engine.rpc.request("abort");
     log("info", "abort_ok", { engine: engine.id });
@@ -2180,7 +2402,7 @@ const withPanel = (fn) => async ({ req, res }) => {
 };
 
 const ROUTES = new Map([
-  ["/api/health",           [["GET", "HEAD"], ({ res, clientId }) => sendJson(res, 200, healthBody(clientId))]],
+  ["/api/health",           [["GET", "HEAD"], ({ req, res, clientId }) => sendJson(res, 200, healthBody(clientId, req.socket?.remoteAddress))]],
   ["/api/mcp/state",        [["GET", "HEAD"], ({ res, clientId }) => sendJson(res, 200, mcpStateBody(clientId))]],
   ["/api/mcp/config",       ["POST", ({ req, res }) => handleMcpConfigWrite(req, res)]],
   ["/api/engines/stats",    [["GET", "HEAD"], async ({ res }) => sendJson(res, 200, await buildEngineStats())]],
@@ -2218,6 +2440,10 @@ const ROUTES = new Map([
   ["/api/fs/pick-dir",      ["POST", ({ req, res }) => handleFsPickDir(req, res)]],
   ["/api/files",            ["GET", withPanel((ctx, req, res) => handleWorkspaceFileOp(req, res, ctx, "list"))]],
   ["/api/file",             ["GET", withPanel((ctx, req, res) => handleWorkspaceFileOp(req, res, ctx, "read"))]],
+  ["/api/file/raw",         [["GET", "HEAD"], withPanel((ctx, req, res) => handleWorkspaceFileRaw(req, res, ctx))]],
+  ["/api/file/open",        ["POST", ({ req, res }) => handleFileOpen(req, res)]],
+  ["/api/notifications/config", [["GET", "HEAD", "POST"], ({ req, res }) => (req.method === "POST" ? handleNotificationsConfigPost(req, res) : handleNotificationsConfigGet(res))]],
+  ["/api/notifications/test", ["POST", ({ req, res }) => handleNotificationsTest(req, res)]],
   ["/api/plan",             ["GET", withPanel((ctx, req, res) => handlePlan(req, res, ctx))]],
   ["/api/session/open",     ["POST", openSessionRoute]],
   ["/api/session",          ["DELETE", ({ req, res }) => handleSessionDelete(req, res)]],

@@ -1,5 +1,5 @@
 // Entry → DOM renderer (DOM API + textContent only; lazy raw JSON / tool output population).
-import { el } from "./dom.js";
+import { el, formatModelBadge } from "./dom.js";
 import { renderMarkdown } from "./markdown.js";
 
 const MAX_COLLAPSE = 2000;
@@ -236,6 +236,13 @@ export function renderEntry(entry, sessionId) {
   if (duration) {
     if (clock) head.appendChild(el("span", "sep", "·"));
     head.appendChild(el("span", "turn-dur", duration, { dataset: { role: "turn-duration" }, title: "本轮耗时（按条目时间戳推算）" }));
+  }
+  if (msg.role === "assistant") {
+    const modelBadge = formatModelBadge(msg.provider, msg.model);
+    if (modelBadge) {
+      if (clock || duration) head.appendChild(el("span", "sep", "·"));
+      head.appendChild(el("span", "entry-model", modelBadge.label, { dataset: { role: "entry-model" }, title: `模型：${modelBadge.full}` }));
+    }
   }
   root.appendChild(head);
 

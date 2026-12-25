@@ -1,11 +1,12 @@
 // Per-column controller: engine clientId, session stream, live rAF paint, watchdog, plan cards, slash commands, composer resize.
-import { apiFetch, copyText, el as mk, readStorage, samePath, writeStorage } from "./dom.js";
+import { apiFetch, copyText, el as mk, isAgyModel, readStorage, samePath, writeStorage } from "./dom.js";
 import { renderEntry, fmtDuration, fmtClockTime, fmtFullTime, seedToolMeta, noteToolMeta, toolCommand } from "./render.js";
 import { createTranscript } from "./stream.js";
 import { renderMarkdown } from "./markdown.js";
 import { xIcon } from "./icons.js";
 import { createWatchdog, isDataFrame, evaluateTransport } from "./watchdog.js";
 import { createExtStack } from "./ext-dialog.js";
+import { createTurnNav } from "./turn-nav.js";
 
 export { apiFetch };
 
@@ -159,6 +160,73 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   const INPUT_PLACEHOLDER = el.input?.getAttribute("placeholder") || "";
   const PLAN_PLACEHOLDER = "描述要计划的事，例如「做个导出功能」";
 
+  const turnNav = createTurnNav({
+    logWrap: el.logWrap,
+    logEl: el.log,
+    onJumpBottom: () => {
+      pinToBottom();
+    },
+    onNavigate: () => {
+      c.pinned = false;
+      c.pinScrollAt = 0;
+    },
+  });
+  c.turnNav = turnNav;
+
+  const DRAFT_KEY_PREFIX = "pi-shell.draft.";
+  const draftKey = (sid = c.sessionId) => `${DRAFT_KEY_PREFIX}${sid || "new"}`;
+  let draftSaveTimer = 0;
+  function saveDraftNow() {
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = 0;
+    if (!el.input || editState) return;
+    const val = el.input.value;
+    writeStorage(draftKey(), val ? val : null);
+  }
+  function scheduleDraftSave() {
+    if (!el.input || editState) return;
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = setTimeout(saveDraftNow, 250);
+  }
+  function clearDraft(sid = c.sessionId) {
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = 0;
+    writeStorage(draftKey(sid), null);
+  }
+  function restoreDraft(sid = c.sessionId) {
+    if (!el.input || editState || el.input.value) return false;
+    const saved = readStorage(draftKey(sid), "");
+    if (!saved) return false;
+    el.input.value = saved;
+    autoGrowInput();
+    return true;
+  }
+
+  function decorateLongUserMessages(container) {
+    if (!container) return;
+    const blocks = container.querySelectorAll?.(".entry-user .text-block, [data-role=\"user\"].entry .text-block") ?? [];
+    for (const tb of blocks) {
+      if (tb.dataset.longUser === "1") continue;
+      const text = String(tb.textContent || "");
+      const lines = text.split(/\r?\n/).length;
+      if (lines <= 6 && text.length <= 280) continue;
+      const host = tb.closest(".entry-user, [data-role=\"user\"].entry") || tb.parentElement;
+      if (!host) continue;
+      tb.dataset.longUser = "1";
+      tb.dataset.collapsed = "true";
+      const btn = mk("button", "user-fold-toggle", "展开全文", {
+        type: "button",
+        dataset: { role: "user-fold-toggle" },
+      });
+      btn.addEventListener("click", () => {
+        const collapsed = tb.dataset.collapsed !== "false";
+        tb.dataset.collapsed = collapsed ? "false" : "true";
+        btn.textContent = collapsed ? "收起" : "展开全文";
+      });
+      tb.after(btn);
+    }
+  }
+
   // ============================ Composer Height Drag-Resize & Auto-Grow ============================
   let manualComposerH = null;
   const maxComposerH = () => Math.max(260, Math.round(window.innerHeight * 0.55));
@@ -266,15 +334,62 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     shell.columnUpdated(c);
   };
 
+  function syncBehaviorOptions() {
+    if (!el.behavior) return;
+    const ext-provider = isAgyModel(c.model || c.lastSessionState?.model || c.wantModel);
+    const steerOpt = el.behavior.querySelector?.('option[value="steer"]');
+    if (steerOpt) {
+      steerOpt.hidden = ext-provider;
+      steerOpt.disabled = ext-provider;
+    }
+    if (ext-provider && el.behavior.value === "steer") el.behavior.value = "followUp";
+  }
+
+  function effectiveStreamingBehavior(raw) {
+    if (el.behavior.hidden) return undefined;
+    const picked = raw ?? el.behavior.value;
+    if (picked === "steer" && isAgyModel(c.model || c.lastSessionState?.model || c.wantModel)) return "followUp";
+    return picked || "followUp";
+  }
+
+  function syncSendButtonLabel(streaming) {
+    const labelEl = el.send?.querySelector?.(".btn-text");
+    if (!streaming) {
+      if (labelEl) labelEl.textContent = "发送";
+      el.send.title = "发送（Ctrl+Enter）";
+      el.send.setAttribute("aria-label", "发送");
+      return;
+    }
+    const mode = effectiveStreamingBehavior();
+    const isSteer = mode === "steer";
+    if (labelEl) labelEl.textContent = isSteer ? "插入" : "排队";
+    el.send.title = isSteer
+      ? "插话发送（Ctrl+Enter）"
+      : isAgyModel(c.model || c.lastSessionState?.model || c.wantModel)
+        ? "排队发送（Ctrl+Enter · 当前模型不支持插话）"
+        : "排队发送（Ctrl+Enter）";
+    el.send.setAttribute("aria-label", isSteer ? "插入发送" : "排队发送");
+  }
+
   function applyComposerState() {
     syncAllUserActions();
-    if (c.released) { el.send.disabled = el.abort.disabled = el.behavior.hidden = true; el.form.dataset.streaming = "false"; el.input.placeholder = "引擎已释放：从左侧重新打开会话即可恢复"; return; }
+    if (c.released) { el.send.disabled = el.abort.disabled = el.behavior.hidden = true; el.form.dataset.streaming = "false"; syncSendButtonLabel(false); el.input.placeholder = "引擎已释放：从左侧重新打开会话即可恢复"; return; }
     const canSend = c.attachState === "attached" || c.attachState === "idle";
+    const streaming = c.state === "streaming";
     el.send.disabled = !canSend || ["starting", "failed", "stopping"].includes(c.state);
-    el.abort.disabled = el.behavior.hidden = c.state !== "streaming";
-    el.form.dataset.streaming = c.state === "streaming" ? "true" : "false";
-    el.input.placeholder = !canSend ? "只读浏览中：等待接管完成或重试…" : planModeVisible() ? PLAN_PLACEHOLDER : INPUT_PLACEHOLDER;
+    el.abort.disabled = el.behavior.hidden = !streaming;
+    el.form.dataset.streaming = streaming ? "true" : "false";
+    syncBehaviorOptions();
+    syncSendButtonLabel(streaming);
+    const defaultPlaceholder = () => (
+      window.matchMedia?.("(max-width: 768px)")?.matches
+        ? (el.input.dataset.mobilePlaceholder || INPUT_PLACEHOLDER)
+        : (el.input.dataset.desktopPlaceholder || INPUT_PLACEHOLDER)
+    );
+    el.input.placeholder = !canSend ? "只读浏览中：等待接管完成或重试…" : planModeVisible() ? PLAN_PLACEHOLDER : defaultPlaceholder();
   }
+
+  el.behavior?.addEventListener("change", () => syncSendButtonLabel(c.state === "streaming"));
 
   // ============================ HTTP & Ext Dialogs ============================
   c.fetch = (url, init) => apiFetch(clientId, url, init);
@@ -401,7 +516,10 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     c.liveNodes = null;
     resetLive();
     restoreResultCards(data.sessionId);
+    decorateLongUserMessages(body);
     observePinTargets(body);
+    turnNav.refresh();
+    if (restoreScroll) restoreDraft(data.sessionId);
     const saved = restoreScroll ? shell.recallScroll(data.sessionId) : null;
     if (saved && saved.pinned === false && typeof saved.top === "number") {
       el.log.scrollTop = saved.top;
@@ -442,6 +560,8 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     }
     el.log.scrollTop = before + (el.log.scrollHeight - beforeH);
     lazy.body.dataset.entries = String(lazy.entries.length - lazy.renderedFrom);
+    decorateLongUserMessages(lazy.body);
+    turnNav.refresh();
   }
 
   c.revealEntry = async (entryId) => {
@@ -675,6 +795,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     if (hasRunningTool) startDurationTicker();
     if (planRelevant) syncLivePlan();
     if (toolChanged) applyToolNesting();
+    if (list.some((it) => it.kind === "user")) turnNav.refresh();
     autoScrollIfPinned(forceScroll);
   }
 
@@ -721,6 +842,10 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       const idx = c.transcript.items.indexOf(item);
       if (idx >= 0) c.transcript.items.splice(idx, 1);
     } else container.appendChild(rich);
+    if (role === "user") {
+      decorateLongUserMessages(rich.parentElement || el.log);
+      turnNav.refresh();
+    }
     if (aware.planPath && rich.isConnected) mountPlanCard(rich, aware.planPath);
     autoScrollIfPinned();
     return true;
@@ -1007,6 +1132,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       if (session.model?.provider && session.model?.id) c.model = `${session.model.provider}/${session.model.id}`;
       if (session.thinkingLevel) c.thinkingLevel = session.thinkingLevel;
     }
+    applyComposerState();
     shell.columnUpdated(c);
   }
   c.applySessionState = applySessionState;
@@ -1619,13 +1745,21 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     const text = el.input.value.trim(), images = c.attachments.filter((a) => a.kind === "image").map((a) => ({ type: "image", data: a.data, mimeType: a.mimeType }));
     if ((!text && !images.length) || !(await ensureSessionIdentity())) return;
     const message = composeMessage(text), typed = el.input.value;
+    const submitSid = c.sessionId;
     el.input.value = "";
     autoGrowInput();
     c.attachments.length = 0;
     paintAttachments();
     notePlanModeFromText(message);
-    const restore = () => { el.input.value = typed; autoGrowInput(); el.input.focus(); el.input.setSelectionRange(typed.length, typed.length); };
-    await sendMessage(message, { images, streamingBehavior, identityChecked: true, onBusyReject: restore, onUnsent: restore });
+    const restore = () => {
+      el.input.value = typed;
+      autoGrowInput();
+      if (typed) writeStorage(draftKey(submitSid), typed);
+      el.input.focus();
+      el.input.setSelectionRange(typed.length, typed.length);
+    };
+    const sent = await sendMessage(message, { images, streamingBehavior, identityChecked: true, onBusyReject: restore, onUnsent: restore });
+    if (sent) clearDraft(submitSid);
   };
 
   c.abort = async () => {
@@ -1637,7 +1771,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     catch (err) { shell.toast?.(`中止失败：${err.message}`, "error"); }
   };
 
-  el.form.addEventListener("submit", (ev) => { ev.preventDefault(); c.submitPrompt(el.behavior.hidden ? undefined : el.behavior.value); });
+  el.form.addEventListener("submit", (ev) => { ev.preventDefault(); c.submitPrompt(effectiveStreamingBehavior()); });
 
   // ============================ User Message Actions ============================
   const userActions = new WeakMap();
@@ -2012,6 +2146,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   el.input.addEventListener("input", () => {
     autoGrowInput();
+    scheduleDraftSave();
     if (cmd.justPasted) { cmd.justPasted = false; return; }
     const query = slashQuery(el.input.value);
     if (query == null) closeCommandPanel({ focus: false });
@@ -2025,7 +2160,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     if (ev.key !== "Enter" || !(ev.ctrlKey || ev.metaKey) || el.send.disabled) return;
     ev.preventDefault();
     closeCommandPanel({ focus: false });
-    c.submitPrompt(el.behavior.hidden ? undefined : el.behavior.value);
+    c.submitPrompt(effectiveStreamingBehavior());
   });
 
   Object.assign(c, { openCommandPanel, closeCommandPanel, toggleCommandPanel, commandPanelOpen: () => cmd.open, commandPanelContains: (n) => (el.cmdPanel && el.cmdPanel.contains(n)) || el.form.contains(n) });
@@ -2051,6 +2186,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       resetLive();
       el.log.replaceChildren();
       clearResultCards();
+      turnNav.refresh();
       const welcome = mk("div", "welcome", null, { dataset: { role: "welcome-new" } });
       welcome.append(mk("p", null, "从左侧选择一个会话，或直接在下方输入消息开始新会话。"), mk("p", "muted", "空会话不落盘：发出第一条消息后才会出现在左侧列表（H-5）。"));
       el.log.appendChild(welcome);
@@ -2120,9 +2256,32 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   c.refreshHeadStreaming = () => { el.root.dataset.streaming = c.state === "streaming" ? "true" : "false"; };
   c.focus = () => { el.input.focus(); };
   c.paintAttachments = paintAttachments;
+  c.getDraftValue = () => el.input?.value ?? "";
+  c.setDraftValue = (val) => {
+    if (!el.input) return;
+    el.input.value = String(val ?? "");
+    el.input.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  c.getLatestAssistantText = () => {
+    const blocks = el.log?.querySelectorAll?.('.entry-assistant .text-block, [data-role="assistant"].entry .text-block, [data-role="live-assistant"] .msg-body');
+    if (!blocks || !blocks.length) return "";
+    return String(blocks[blocks.length - 1]?.textContent || "").trim();
+  };
+  c.submitComposer = () => el.form?.requestSubmit?.();
+  c.openSlashPalette = () => {
+    if (!el.input) return;
+    if (!/^\/\S*$/.test(el.input.value)) {
+      el.input.value = "/";
+      autoGrowInput();
+    }
+    void openCommandPanel({ query: slashQuery(el.input.value) ?? "" });
+  };
+  c.triggerImageAttach = () => el.imageInput?.click();
+  c.triggerFileAttach = () => el.fileInput?.click();
 
   applyComposerState();
   paintAttachments();
   c.paintHead(0);
+  turnNav.refresh();
   return c;
 }

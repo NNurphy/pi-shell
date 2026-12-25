@@ -49,6 +49,24 @@ export function samePath(a, b) {
   return norm(a) === norm(b);
 }
 
+export function formatModelBadge(provider, modelId) {
+  const id = String(modelId ?? "").trim();
+  const prov = String(provider ?? "").trim();
+  if (!id && !prov) return null;
+  if (id.includes("/")) {
+    const parts = id.split("/");
+    return { label: parts.slice(1).join("/") || id, full: id };
+  }
+  return { label: id || prov, full: prov && id ? `${prov}/${id}` : (id || prov) };
+}
+
+export function isAgyModel(model) {
+  const text = typeof model === "string"
+    ? model
+    : `${model?.provider ?? ""} ${model?.id ?? ""} ${model?.api ?? ""}`;
+  return /(?:^|[\s/])ext-provider(?:-acp)?(?:$|[\s/:-])/i.test(text);
+}
+
 export function apiFetch(clientId, url, init = {}) {
   const headers = new Headers(init.headers || undefined);
   if (clientId) headers.set("X-Pi-Shell-Client", clientId);

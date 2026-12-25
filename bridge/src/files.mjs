@@ -4,6 +4,7 @@ import path from "node:path";
 
 export const TEXT_MAX_BYTES = 1024 * 1024;
 export const BINARY_MAX_BYTES = 8 * 1024 * 1024;
+export const RAW_MAX_BYTES = 32 * 1024 * 1024;
 
 const TEXT_EXT = new Set([
   ".md", ".markdown", ".txt", ".log", ".json", ".jsonl", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
@@ -16,10 +17,15 @@ const MIME = {
   ".txt": "text/plain; charset=utf-8", ".log": "text/plain; charset=utf-8", ".ts": "text/plain; charset=utf-8",
   ".json": "application/json; charset=utf-8", ".jsonl": "application/json; charset=utf-8",
   ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8", ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8", ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
   ".yml": "application/yaml; charset=utf-8", ".yaml": "application/yaml; charset=utf-8",
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
   ".webp": "image/webp", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".pdf": "application/pdf",
+  ".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg",
+  ".zip": "application/zip",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 };
 
 const err = (code, message) => Object.assign(new Error(message), { code });
@@ -57,6 +63,16 @@ export class WorkspaceFiles {
     }
     entries.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1));
     return { path: path.relative(root, real).split(path.sep).join("/"), entries };
+  }
+
+  async resolveFileForRaw(relPath) {
+    if (typeof relPath !== "string" || !relPath) throw err("BAD_REQUEST", "path 必填");
+    const { real, stat } = await this.resolveSafe(relPath);
+    if (!stat.isFile()) throw err("BAD_REQUEST", "不是文件");
+    if (stat.size > RAW_MAX_BYTES) throw err("BAD_REQUEST", `文件超过 32 MiB（${stat.size} 字节）`);
+    const ext = path.extname(real).toLowerCase();
+    const mime = MIME[ext] || "application/octet-stream";
+    return { real, stat, mime, filename: path.basename(real) };
   }
 
   async read(relPath) {

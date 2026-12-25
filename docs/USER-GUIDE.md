@@ -153,6 +153,8 @@
 
 **边界**：只走加密 tailnet，不开公网、不做端口转发；`PI_SHELL_BIND=0.0.0.0` 会**拒绝启动**（除非你显式 `PI_SHELL_ALLOW_LAN=1`）。手机丢了就去 Tailscale 管理台把那台设备移除。完整步骤见 `docs/RUNBOOK.md` §6。
 
+> **想要无地址栏的独立 App（Android PWA）？** 在电脑上开启 `tailscale serve --bg 7788` 获取受信任 HTTPS 地址后，即可在 Android Chrome/Edge 安装到主屏幕；同时支持配置单向 Webhook 推送（长任务完成 / 等待人工确认直达会话）。完整步骤见 [`docs/MOBILE-PWA-GUIDE.md`](MOBILE-PWA-GUIDE.md)。
+
 ---
 
 ## 7. 我要翻分支 / 从某句话重开（会话树）
@@ -383,6 +385,7 @@ RPC 模式的降级：整块自定义面板、footer/header、主题切换等在
 | 架构与代码地图 | `docs/ARCHITECTURE.md` |
 | 怎么运维/排障/发布/回滚/手机访问/MCP | `docs/RUNBOOK.md` |
 | 做了什么、有什么限制 | `RELEASE-NOTES.md`、`CHANGELOG.md` |
+| Android 无地址栏 PWA 与 Webhook 消息推送 | `docs/MOBILE-PWA-GUIDE.md` |
 | 契约（端点/错误码/硬事实） | `docs/03-design.md` |
 | 视觉与组件规范 | `docs/DESIGN-SYSTEM.md`、`docs/design/LAYOUT.md` |
 | 验收证据（截图/脚本/数值） | `docs/screenshots/` |
@@ -724,3 +727,13 @@ v1.5.0 起**模型清单直接读磁盘**，所以判断标准变简单了：
 - **打开旧会话默认直达底部**：打开长历史会话或从其它会话切换回来时直接停在最底部最新消息处，且在状态条变化或侧栏收放时继续保持贴底；只有你自己向上翻看历史时才停在对应位置。
 - **输入框上方·唯一状态条**：断线重连、只读/接管中、目录缺失重定位与引擎释放提示合并为与输入框同宽对齐的唯一横幅，同一时刻只展示最关键的一条。
 - **右下角轻气泡与居中「回到底部」**：新建会话提示、已恢复上次会话、已中止与各类操作反馈统一收归右下角气泡（生成中按 `Esc` 优先中止，不被气泡拦截）；「回到底部」位于对话区底部正中，并在窄屏气泡撑宽时自动往上让位，互不遮挡。
+
+---
+
+## 35. Android 独立 PWA、消息推送与移动端长任务增强
+
+- **Android 独立 PWA（无地址栏全屏 App）**：内置 Web App Manifest、Service Worker 与自适应圆角图标（`icon-192` / `icon-512` / `icon-maskable-512`）。配合 `tailscale serve --bg 7788`（或 Caddy / Cloudflare Tunnel）提供的受信任 HTTPS 地址，在 Android Chrome/Edge 点击「安装应用」或「设置 → 手机端 / PWA → 安装到主屏幕」即可安装。详见 [`docs/MOBILE-PWA-GUIDE.md`](MOBILE-PWA-GUIDE.md)。
+- **单向 Webhook 推送提醒**：在「工作区 → 偏好设置 → 消息推送」配置企业微信（群机器人）、飞书（自定义机器人）、钉钉（自定义机器人）、Bark 或通用 JSON Webhook，长任务完成或等待人工确认时自动推送。填写「外部访问地址（Public Base URL）」后，点通知可直达对应会话；保存前可点「发送测试」验证。
+- **全屏草稿纸**：手机端支持展开全屏草稿纸进行语音输入 + 二次编辑 + 上文速览，草稿自动保存防丢。
+- **长对话快速跳轮**：手机与桌面双端均可一键跳转到指定提问轮次；桌面端还支持快捷键 `Alt+↑` / `Alt+↓`。
+- **文件格式智能查看**：HTML 文件支持原生浏览器渲染预览；代码与文本支持一键软换行；二进制文件支持直接下载到手机本地查看。

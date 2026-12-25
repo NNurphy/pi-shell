@@ -881,3 +881,18 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 - **统一列内状态条 `.col-status`**：将 `#reconnect`、`#attach-banner` 与 `#notice` 合并到与正文同宽（`max-width: var(--content-max)`）的 `.col-status` 容器，由 `syncStatusStrip()` 按 `Connection > Attach > Notice` 互斥显示；一次性轻提示全部改走 `shell.toast()`。
 - **居中「回到底部」与气泡自动避让**：`#jump-bottom` 移至 `.log-wrap` 底部居中；`createToaster()` 通过 `dockBoundaryOf` 计算 `--dock-h`、通过 `jumpZoneOf` 计算 `--jump-toast-offset`，在窄屏或水平重叠时自动抬高 `#jump-bottom`；`main.js` 在 `activeColumn()?.state === "streaming"` 时让 `Esc` 优先中止生成。
 
+
+### 24.6 Android PWA、消息推送、快速跳轮与移动增强
+
+- **PWA 静态资产**：
+  - `web/manifest.webmanifest`：声明 `display: "standalone"`、`theme_color: "#235a9b"`、`background_color: "#0d1117"` 与三档图标引用。
+  - `web/icons/icon-192.png`、`web/icons/icon-512.png`、`web/icons/icon-maskable-512.png`：匹配 `web/favicon.svg` 品牌蓝底 `#235a9b` 与亮白 `#f2f7ff` π 标识；`maskable` 版本为全出血背景，主图形收敛在 Android 自适应图标安全区内。
+  - `web/sw.js`：最小 Service Worker（`skipWaiting` + `clients.claim`）；仅处理同源非 `/api/` 的 GET 请求并走网络优先直连（保障更新即时生效、绝不拦截 `/api/events` SSE）；仅在 `request.mode === "navigate"` 彻底失败时返回离线兜底页（提示后台服务暂时不可达并提供重载按钮）。
+- **后端新增端点与模块**：
+  - `GET /api/file/raw`：按工作区安全校验输出原始文件内容与 MIME 响应头，供 HTML 原生浏览器预览与移动端二进制文件直接下载。
+  - `GET /api/notifications/config` / `POST /api/notifications/config` / `POST /api/notifications/test`：单向 Webhook 通知配置读取、校验保存与测试发送接口。
+  - `bridge/src/webhook-notify.mjs`：多渠道单向 Webhook 投递模块（企业微信群机器人、飞书自定义机器人、钉钉自定义机器人、Bark、通用 JSON Webhook），支持结合 Public Base URL 生成目标会话深链接。
+- **前端新增模块**：
+  - `web/src/turn-nav.js`：双端长对话快速跳轮导航组件（桌面端补充 `Alt+↑` / `Alt+↓` 快捷键）。
+  - `web/src/notify-ui.js`：「工作区 → 偏好设置 → 消息推送」设置与「发送测试」交互界面。
+  - `web/src/mobile.css` / `web/src/mobile.js`：移动端体验增强（PWA 安装引导入口、全屏草稿纸含语音输入/二次编辑/上文速览/草稿自动防丢、文件智能查看与软换行开关）。
