@@ -1,5 +1,22 @@
 **简体中文** · [English](README.en.md)
 
+> [!IMPORTANT]
+> **📣 公测预览分支 `preview/mobile-pwa-v2.2`（暂未合入 `main`）——欢迎协作者测试体验 & 提单！**
+>
+> 本分支包含面向手机与桌面长任务的新一轮体验升级，现开放给协作者与用户先行体验，**遇到任何界面细节、交互手感、兼容问题或功能建议，欢迎直接 [提交 Issue](https://github.com/NNurphy/pi-shell/issues/new) 反馈！**
+>
+> **本次预览重点变化（基于 `v2.1.1`）**：
+> - **Android 移动端体验重塑 & 无地址栏独立 PWA**：新增 `manifest.webmanifest` / `sw.js` / 自适应图标；非全屏抽屉、紧凑高密度阅读排版、超长用户消息自动折叠、双模式输入 + 适配软键盘的全屏草稿纸（语音输入 + 二次编辑 + 上文速览 + 草稿自动缓存）、顶栏标题快捷面板（模型 / 思考强度 / 会话操作）。安装指南见 [`docs/MOBILE-PWA-GUIDE.md`](docs/MOBILE-PWA-GUIDE.md)。
+> - **单向 Webhook 消息推送提醒**：在「工作区 → 偏好设置 → 消息推送」可视化配置企业微信 / 飞书 / 钉钉 / Bark / 通用 JSON Webhook，支持长任务完成 / 等待确认提醒与深链接直达对应会话。
+> - **双端长对话快速跳轮 & Markdown 有序列表修复**：桌面与手机均支持一键跳轮（桌面支持 `Alt+↑` / `Alt+↓`）；修复松散列表、嵌套列表与代码块打断有序列表编号的问题。
+> - **文件格式智能查看与本机打开**：新增 `/api/file/raw`（HTML 浏览器渲染预览、代码软换行、二进制文件直接下载）；本机访问支持系统应用打开文件链接与悬停快捷条；消息流与会话树展示模型徽章。
+>
+> **快速切到本分支体验**：
+> ```bash
+> git fetch origin preview/mobile-pwa-v2.2
+> git checkout preview/mobile-pwa-v2.2
+> ```
+
 <p align="center"><img src="web/favicon.svg" width="96" alt="pi-shell"></p>
 
 # pi-shell
@@ -8,7 +25,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node: ≥22.19](https://img.shields.io/badge/node-%E2%89%A522.19-green.svg)](https://nodejs.org)
-[![Tests: 459/459](https://img.shields.io/badge/tests-459%2F459-brightgreen.svg)](bridge/test)
+[![Tests: 490/490](https://img.shields.io/badge/tests-490%2F490-brightgreen.svg)](bridge/test)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-success.svg)](bridge/package.json)
 [![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-tested-informational.svg)](#常见问题)
 
