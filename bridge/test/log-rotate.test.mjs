@@ -8,6 +8,7 @@ import {
   DEFAULT_KEEP,
   DEFAULT_MAX_MB,
   appendWithRotation,
+  createBufferedLogger,
   formatBytes,
   formatRotationLine,
   maxBytesFor,
@@ -190,4 +191,49 @@ test("辅助函数：formatBytes / formatRotationLine", () => {
   assert.equal(formatBytes(5 * MB), "5.00MB");
   const line = formatRotationLine("C:/x/a.log", "C:/x/a.log.1", 42, new Date("2026-01-02T03:04:05.000Z"));
   assert.equal(line, "2026-01-02T03:04:05.000Z|info|log_rotated|from=C:/x/a.log to=C:/x/a.log.1 bytes=42");
+});
+
+test("createBufferedLogger：flush 异步轮转/等待期间调用 flushSync 不丢行、不重复、不乱序", async () => {
+  const dir = tmpDir("buffered-race");
+  const file = path.join(dir, "bridge.log");
+  try {
+    // 极小阈值触发异步轮转 await 窗口
+    fs.writeFileSync(file, "seed-line-that-exceeds-tiny-limit\n", "utf8");
+    const logger = createBufferedLogger(file, { maxMB: 10 / MB, keep: 3, flushMs: 500 });
+    logger.write("seq=1");
+    logger.write("seq=2");
+    // 立即发起异步 flush（会进入 rotateIfNeededAsync await）
+    const p = logger.flush();
+    // 紧接着同步写关键事件（flushSync 不得提前插队，也不得与异步 flush 重复/丢行）
+    logger.write("seq=3|warn|session_new_failed", { sync: true });
+    logger.write("seq=4");
+    logger.flushSync();
+    await p;
+    await logger.flush();
+
+    const readLines = (fp) => (fs.existsSync(fp) ? fs.readFileSync(fp, "utf8").split(/\r?\n/).filter(Boolean) : []);
+    const allLines = [...readLines(`${file}.3`), ...readLines(`${file}.2`), ...readLines(`${file}.1`), ...readLines(file)];
+    const seqLines = allLines.filter((l) => l.startsWith("seq="));
+    assert.deepEqual(seqLines, ["seq=1", "seq=2", "seq=3|warn|session_new_failed", "seq=4"]);
+    assert.equal(seqLines.filter((l) => l.includes("session_new_failed")).length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  }
+});
+
+test("createBufferedLogger：常规 write 后立即 flushSync 落盘且不重复、不乱序", async () => {
+  const dir = tmpDir("buffered-sync");
+  const file = path.join(dir, "bridge.log");
+  try {
+    const logger = createBufferedLogger(file, { maxMB: 5, keep: 3, flushMs: 1 });
+    logger.write("alpha");
+    const p = logger.flush();
+    logger.write("beta", { sync: true });
+    logger.flushSync();
+    await p;
+    const lines = fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean);
+    assert.deepEqual(lines, ["alpha", "beta"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  }
 });
