@@ -181,7 +181,12 @@ export class PiRpc extends EventEmitter {
     child.stdout.on("data", (chunk) => this._onStdoutData(chunk));
     child.stdout.on("error", (err) => this.log("warn", "pi_stdout_error", { reason: err?.code || err?.message }));
     child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk) => { const t = String(chunk).trim(); if (t) this.log("warn", "pi_stderr", { text: t.slice(0, 600) }); });
+    child.stderr.on("data", (chunk) => {
+      const t = String(chunk).trim();
+      if (!t) return;
+      this.log("warn", "pi_stderr", { text: t.slice(0, 600) });
+      this.emit("stderr", t);
+    });
     child.stderr.on("error", (err) => this.log("warn", "pi_stderr_error", { reason: err?.code || err?.message }));
     child.stdin.on("error", (err) => {
       this.log("warn", "pi_stdin_error", { pid: this.childPid, reason: err?.code || err?.message });

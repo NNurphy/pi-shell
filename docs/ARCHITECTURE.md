@@ -1,7 +1,7 @@
 # ARCHITECTURE · 架构与代码地图
 
-> 适用范围：**pi-shell v2.1.1**（对称推挤双侧栏 + 一体式工作区 + 彩色 Git Diff + 60s 断连回收 + 贴底稳态与统一状态/气泡布局：bridge + 原生 ESM 前端，运行于本机官方 pi 1.9.1）
-> 最后更新：2026-12-17（2.1.1 生效；取消 `.entry` 占位高度估算与 `ResizeObserver` 贴底稳态、`.col-status` 三合一状态条、气泡防遮挡与居中 `#jump-bottom`，§24.5）
+> 适用范围：**pi-shell v2.2.0**（Android 移动端重塑与 PWA + 单向 Webhook 推送 + 双端跳轮 + 文件智能打开/直出 + 模型徽标与列表修复 + 通用会话模型一致性守卫：bridge + 原生 ESM 前端，运行于本机官方 pi 1.9.1）
+> 最后更新：2026-12-26（v2.2.0 生效；见 §24.6–§24.7；2.1.1：取消 `.entry` 占位高度估算与 `ResizeObserver` 贴底稳态、`.col-status` 三合一状态条、气泡防遮挡与居中 `#jump-bottom`，§24.5）
 > 维护者：开发 Agent（下一任）
 >
 > **维护约定**：每次小版本发版（`x.Y.0`）必须更新本文的版本号与新增机制小节（见 `docs/RUNBOOK.md` §3）。
@@ -881,3 +881,17 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 - **统一列内状态条 `.col-status`**：将 `#reconnect`、`#attach-banner` 与 `#notice` 合并到与正文同宽（`max-width: var(--content-max)`）的 `.col-status` 容器，由 `syncStatusStrip()` 按 `Connection > Attach > Notice` 互斥显示；一次性轻提示全部改走 `shell.toast()`。
 - **居中「回到底部」与气泡自动避让**：`#jump-bottom` 移至 `.log-wrap` 底部居中；`createToaster()` 通过 `dockBoundaryOf` 计算 `--dock-h`、通过 `jumpZoneOf` 计算 `--jump-toast-offset`，在窄屏或水平重叠时自动抬高 `#jump-bottom`；`main.js` 在 `activeColumn()?.state === "streaming"` 时让 `Esc` 优先中止生成。
 
+
+### 24.6 Android PWA、消息推送、快速跳轮与移动增强（v2.2.0）
+
+- **PWA 静态资产**：web/manifest.webmanifest、三档自适应图标（icon-192 / icon-512 / icon-maskable-512）与最小 web/sw.js（仅处理同源非 /api/ GET 网络优先，离线导航兜底）。
+- **后端新增端点与模块**：GET /api/file/raw（32MiB 工作区沙箱直出）、GET/POST /api/notifications/config、POST /api/notifications/test 与 ridge/src/webhook-notify.mjs（企微/飞书/钉钉/Bark/通用 JSON Webhook + 深链接）。
+- **前端新增模块**：web/src/turn-nav.js（双端跳轮 + Alt+↑/↓）、web/src/notify-ui.js、web/src/mobile.css / web/src/mobile.js（PWA 引导、全屏草稿纸、长消息折叠、智能文件查看与软换行）。
+
+### 24.7 通用会话模型一致性守卫、串行切换与文件直开（v2.2.0）
+
+- **单引擎串行会话切换（ridge/src/session-open-coordinator.mjs）**：所有 switch_session 入口收口至 ttachCoordinator.runSwitch()，同一引擎最多 1 个切换在飞，同目标复用等待。
+- **通用模型核对与追回（ridge/src/session-model-guard.mjs）**：零特定 provider/扩展硬编码。切换前解析期望模型，切换后比对并最多重试 1 次 set_model 追回；失败时记录并广播 session_model_fallback、保护原期望模型不被覆写。
+- **前端回退保护与防盲跑（web/src/column.js / web/src/main.js）**：回退态禁止覆盖 c.wantModel，.col-status 显示醒目告警条，点击发送弹出一次确认；思考级别变更不误清告警，会话复用透传回退态。
+- **可观测性（ridge/src/index.mjs / ridge/src/rpc.mjs）**：extension_error 记录 extensionPath、event 与截断 error 摘要；stderr 命中 Could not restore model 记录 pi_model_fallback_stderr。
+- **本地文件打开、模型徽标与 Markdown 列表（ridge/src/file-open.mjs / web/src/markdown.js）**：本机回环支持通过系统默认应用打开文件链接；对话流与两行会话树展示模型徽标；递归解析松散/嵌套列表并保留 <ol start>。

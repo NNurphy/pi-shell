@@ -132,24 +132,50 @@ export class SessionOpenCoordinator {
     st.timer = timer;
   }
 
-  _dispatch(engine, st) {
-    if (st.inFlight || !st.pending) return;
-    const target = st.pending.path;
-    if (engine.extra?.restarting) {
-      st.pending = null;
-      this.log("info", "session_open_coalesce_dropped", { engine: engine.id, file: target, reason: "restarting" });
-      this.onDrop?.(engine, target, "restarting");
-      return;
+  async runSwitch(engine, sessionPath, fn, { reuseSame = true, yieldToPending = false } = {}) {
+    const st = this._state(engine);
+    while (st.inFlight) {
+      if (reuseSame && samePath(st.inFlight.path, sessionPath) && !st.pending) {
+        this.log("info", "session_switch_reused_inflight", { engine: engine.id, file: sessionPath });
+        const landed = await st.inFlight.promise.catch(() => null);
+        return { reused: true, landed };
+      }
+      if (yieldToPending && st.pending && !samePath(st.pending.path, sessionPath)) {
+        this.log("info", "session_switch_yielded_to_pending", { engine: engine.id, file: sessionPath, pending: st.pending.path });
+        return { superseded: true, landed: null };
+      }
+      await st.inFlight.promise.catch(() => null);
+      if (yieldToPending && st.pending && !samePath(st.pending.path, sessionPath)) {
+        this.log("info", "session_switch_yielded_to_pending", { engine: engine.id, file: sessionPath, pending: st.pending.path });
+        return { superseded: true, landed: null };
+      }
     }
-    const waitedMs = this.now() - (st.pending.at ?? this.now());
-    st.pending = null;
-    st.inFlight = { path: target, startedAt: this.now() };
+
+    if (st.pending && reuseSame && samePath(st.pending.path, sessionPath)) {
+      if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+      this.log("info", "session_switch_reused_pending", { engine: engine.id, file: sessionPath });
+      this._dispatch(engine, st);
+      if (st.inFlight) {
+        const landed = await st.inFlight.promise.catch(() => null);
+        return { reused: true, landed };
+      }
+      return { reused: true, landed: null };
+    }
+
+    if (st.pending && yieldToPending) {
+      this.log("info", "session_switch_yielded_to_pending", { engine: engine.id, file: sessionPath, pending: st.pending.path });
+      return { superseded: true, landed: null };
+    }
+
+    const startedAt = this.now();
     st.switches += 1;
     let landed = null;
-    Promise.resolve()
-      .then(() => this.runAttach(engine, target))
-      .then((res) => { landed = res && typeof res === "object" ? (res.landed ?? null) : null; })
-      .catch((err) => { this.log("warn", "session_open_dispatch_failed", { engine: engine.id, file: target, reason: err?.message }); })
+    const promise = Promise.resolve()
+      .then(() => fn())
+      .then((res) => {
+        landed = res && typeof res === "object" ? (res.landed ?? null) : null;
+        return res;
+      })
       .finally(() => {
         st.inFlight = null;
         st.lastDoneAt = this.now();
@@ -164,6 +190,42 @@ export class SessionOpenCoordinator {
         }
         this._notifySettled(st);
       });
+    st.inFlight = { path: sessionPath, startedAt, promise };
+    return await promise;
+  }
+
+  _dispatch(engine, st) {
+    if (st.inFlight || !st.pending) return;
+    const target = st.pending.path;
+    if (engine.extra?.restarting) {
+      st.pending = null;
+      this.log("info", "session_open_coalesce_dropped", { engine: engine.id, file: target, reason: "restarting" });
+      this.onDrop?.(engine, target, "restarting");
+      return;
+    }
+    const waitedMs = this.now() - (st.pending.at ?? this.now());
+    st.pending = null;
+    st.switches += 1;
+    let landed = null;
+    const promise = Promise.resolve()
+      .then(() => this.runAttach(engine, target))
+      .then((res) => { landed = res && typeof res === "object" ? (res.landed ?? null) : null; return landed; })
+      .catch((err) => { this.log("warn", "session_open_dispatch_failed", { engine: engine.id, file: target, reason: err?.message }); return null; })
+      .finally(() => {
+        st.inFlight = null;
+        st.lastDoneAt = this.now();
+        if (st.pending) {
+          const next = st.pending.path;
+          if (samePath(next, landed)) {
+            st.pending = null;
+            this.log("info", "session_open_coalesce_reused", { engine: engine.id, file: next, switches: st.switches });
+          } else {
+            this._dispatch(engine, st);
+          }
+        }
+        this._notifySettled(st);
+      });
+    st.inFlight = { path: target, startedAt: this.now(), promise };
     this.log("info", "session_open_dispatch", { engine: engine.id, file: target, waitedMs, switches: st.switches });
   }
 }

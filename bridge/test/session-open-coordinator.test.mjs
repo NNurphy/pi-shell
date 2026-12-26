@@ -288,3 +288,65 @@ test("flush：引擎离池（forget）时立刻唤醒等待者，状态整条消
   assert.equal(flushed.ok, true);
   assert.equal(c.stats(engine).switches, 0, "forget 之后状态整条清空");
 });
+
+test("runSwitch：同文件复用在飞 attach，不同文件严格串行不并发", async () => {
+  const runner = makeRunner();
+  const c = new SessionOpenCoordinator({ runAttach: runner.runAttach, settleMs: 0 });
+  const engine = engineOf();
+
+  // 1) open() 正在切 a.jsonl；同文件 runSwitch 直接复用，不重复派发
+  c.open(engine, "C:/sessions/a.jsonl");
+  await sleep(10);
+  assert.deepEqual(runner.calls, ["C:/sessions/a.jsonl"]);
+
+  const reusedPromise = c.runSwitch(engine, "C:/sessions/a.jsonl", async () => {
+    throw new Error("should not execute duplicate switch");
+  }, { reuseSame: true, yieldToPending: true });
+
+  runner.release("C:/sessions/a.jsonl");
+  const reused = await reusedPromise;
+  assert.equal(reused.reused, true);
+  assert.equal(reused.landed, "C:/sessions/a.jsonl");
+  assert.equal(runner.calls.length, 1);
+
+  // 2) 不同文件 runSwitch 必须等待在飞结束再执行（并发数始终 <= 1）
+  let active = 0;
+  let maxActive = 0;
+  const order = [];
+  const p1 = c.runSwitch(engine, "C:/sessions/b.jsonl", async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    order.push("b-start");
+    await sleep(30);
+    order.push("b-end");
+    active -= 1;
+    return { landed: "C:/sessions/b.jsonl" };
+  });
+  const p2 = c.runSwitch(engine, "C:/sessions/c.jsonl", async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    order.push("c-start");
+    await sleep(10);
+    order.push("c-end");
+    active -= 1;
+    return { landed: "C:/sessions/c.jsonl" };
+  }, { reuseSame: false });
+
+  await Promise.all([p1, p2]);
+  assert.equal(maxActive, 1, "同一引擎任意时刻最多只有 1 个 switch 在飞");
+  assert.deepEqual(order, ["b-start", "b-end", "c-start", "c-end"]);
+
+  // 3) yieldToPending: 有更新的 pending open 时，restore 主动让位
+  const slow = c.runSwitch(engine, "C:/sessions/d.jsonl", async () => {
+    await sleep(30);
+    return { landed: "C:/sessions/d.jsonl" };
+  });
+  c.open(engine, "C:/sessions/e.jsonl");
+  const yielded = await c.runSwitch(engine, "C:/sessions/f.jsonl", async () => {
+    throw new Error("should yield to pending open");
+  }, { reuseSame: true, yieldToPending: true });
+  assert.equal(yielded.superseded, true);
+  await slow;
+  runner.release("C:/sessions/e.jsonl");
+  await c.flush(engine);
+});

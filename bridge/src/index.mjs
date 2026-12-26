@@ -17,6 +17,7 @@ import { writeTrust } from "./pi-config.mjs";
 import { OriginStore, ToolWindowTracker, classifyOrigin, ORIGINS_FILE_NAME } from "./origins.mjs";
 import { TitleStore, TITLES_FILE_NAME, TITLE_MAX_CHARS, sessionKeyFor } from "./titles.mjs";
 import { DirPicker, listDirs, nativePickerAvailable, NATIVE_PICK_TIMEOUT_MS } from "./dir-browser.mjs";
+import { fileOpenAvailable, openLocalPath } from "./file-open.mjs";
 import { SessionMemoryStore, SESSION_MEMORY_MAX, resolveLastSessionsFile } from "./session-memory.mjs";
 import { McpProjectStore, MCP_PROJECTS_MAX, resolveMcpProjectsFile } from "./mcp-project-memory.mjs";
 import { WorkspaceFiles } from "./files.mjs";
@@ -25,6 +26,7 @@ import { TurnChanges } from "./turn-changes.mjs";
 import { Engine, EnginePool, DEFAULT_CLIENT, DEFAULT_ADOPT_GRACE_MS, resolveMaxEngines, resolveIdlePolicy, resolveDetachIdleMs, DEFAULT_IDLE_MS } from "./engines.mjs";
 import { SseTail, DEFAULT_MAX_BYTES } from "./sse-tail.mjs";
 import { SessionOpenCoordinator, resolveSettleMs } from "./session-open-coordinator.mjs";
+import { parseModelFallbackStderr, switchAndVerifySession } from "./session-model-guard.mjs";
 import { createMcpShim, listAvailableServers, loadShellMcpConfig, resolveMcpServers, shellMcpConfigPath, validateShellMcpConfig, writeShellMcpConfig } from "./mcp-config.mjs";
 import { diskModelFiles, getModelsConfig, invalidateModelsConfig, listDiskModels } from "./models-config.mjs";
 import { snapshotFrames, updateExtStatus } from "./ext-status.mjs";
@@ -35,6 +37,7 @@ import { resolveProjectDir, sameProjectDir } from "./project-dir.mjs";
 import { buildSessionView, pickReadEngine, pickSessionEngine } from "./session-view.mjs";
 import { createProcessSnapshotProvider, createSessionTitleReader } from "./engine-stats.mjs";
 import { createWakeLockManager } from "./wake-lock.mjs";
+import { WebhookNotifier, resolveNotifyConfigFile, resolveProvider, validateNotifyConfig } from "./webhook-notify.mjs";
 import { HTTP_STATUS, baseHeaders, sendJson, sendError, sendRpcError, readJsonBody, methodGuard, serveStaticFile } from "./http-utils.mjs";
 
 // ---------- 路径与环境配置 ----------
@@ -232,26 +235,69 @@ function createRpc(engine, cwd) {
   });
   engine.extra?.extStatuses?.clear();
   instance.on("state", ({ from, to, pid }) => {
-    if (to === "streaming") engine.noteStreaming();
-    else if (to === "idle") engine.noteSettled();
+    if (to === "streaming") {
+      engine.noteStreaming();
+      if (!engine.extra.turnStartedAt) {
+        engine.extra.turnStartedAt = Date.now();
+        engine.extra.turnNotified = false;
+        engine.extra.lastAssistantText = "";
+      }
+    } else if (to === "idle") {
+      engine.noteSettled();
+      if (from === "streaming") maybeNotifyTurnComplete(engine, "idle");
+      engine.extra.turnStartedAt = 0;
+    } else if (to === "failed") {
+      engine.extra.turnStartedAt = 0;
+      notifyEngineEvent(engine, "error", {
+        title: "pi-shell 会话异常",
+        summary: `引擎状态变为 failed（${from || "unknown"} → failed）`,
+      });
+    }
     syncWakeLock();
     log("info", "health_state_changed", { engine: engine.id, from, to, pid: pid ?? null });
     broadcastState(engine, from, to);
   });
   instance.on("record", (record) => {
     // 跳过高频流式 delta 日志，避免每秒数百次磁盘写
-    if (record?.type !== "message_update") log("info", "pi_record", { engine: engine.id, type: record?.type });
+    if (record?.type !== "message_update") {
+      const extErr = record?.type === "extension_error"
+        ? {
+            extensionPath: typeof record.extensionPath === "string" ? record.extensionPath.slice(0, 240) : undefined,
+            event: typeof record.event === "string" ? record.event.slice(0, 240) : undefined,
+            error: typeof record.error === "string" ? record.error.slice(0, 240) : undefined,
+          }
+        : undefined;
+      log("info", "pi_record", { engine: engine.id, type: record?.type, ...extErr });
+    }
     instance.noteEvent(record);
     toolWindows.note(record);
     turnChanges.note(engine, record);
     updateExtStatus(engine.extra?.extStatuses, record);
+    if (record?.type === "message_end" || record?.type === "agent_end") {
+      const preview = extractAssistantPreview(record);
+      if (preview) engine.extra.lastAssistantText = preview;
+    }
+    if (record?.type === "agent_end") {
+      maybeNotifyTurnComplete(engine, "agent_end");
+    }
     if (record?.type === "extension_ui_request" && EXT_DIALOG_METHODS.has(record.method)) {
       engine.extra.pendingExtDialogs?.set(record.id, { at: Date.now(), method: record.method });
+      notifyEngineEvent(engine, "needsInput", {
+        title: typeof record.title === "string" && record.title.trim() ? record.title.trim() : "pi-shell 等待你的确认",
+        summary: typeof record.message === "string" && record.message.trim() ? record.message.trim().slice(0, 160) : `需要处理 ${record.method} 对话框`,
+      });
     }
     const frame = broadcast(engine, record);
     if (record?.type === "message_end" && frame) sseTailOf(engine).reset(frame.seq);
   });
   instance.on("late_response", (ev) => onLateResponse(engine, instance, ev));
+  instance.on("stderr", (text) => {
+    const parsed = parseModelFallbackStderr(text);
+    if (parsed) {
+      log("warn", "pi_model_fallback_stderr", { engine: engine.id, from: parsed.from, to: parsed.to });
+      if (engine.extra) engine.extra.lastModelFallbackStderr = { ...parsed, at: Date.now() };
+    }
+  });
   return instance;
 }
 
@@ -307,7 +353,8 @@ function createEngine(clientId, { owner = clientId, pinned = false, start = true
   engine.extra = {
     cwd, restarting: false, attachToken: 0, pendingExtDialogs: new Map(), sseClients: new Set(),
     noClientSince: 0, claim: null, mcpDir: null, modelsCache: null, extStatuses: new Map(),
-    recoveryProbing: false, lastProbeAt: 0,
+    recoveryProbing: false, lastProbeAt: 0, lastModelFallbackStderr: null, modelFallback: null,
+    turnStartedAt: 0, turnNotified: false, lastAbortedAt: 0, lastAssistantText: "",
   };
   applyMcpShim(engine);
   engine.rpc = createRpc(engine, engine.extra.cwd);
@@ -333,6 +380,68 @@ const pool = new EnginePool({
 
 const wakeLock = createWakeLockManager({ log });
 const syncWakeLock = () => wakeLock.sync(pool.list());
+
+const NOTIFY_CONFIG_PATH = resolveNotifyConfigFile({ agentDir: AGENT_DIR });
+const webhookNotifier = new WebhookNotifier({ filePath: NOTIFY_CONFIG_PATH, log }).loadSync();
+
+function extractTextContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((part) => part && typeof part === "object" && part.type === "text" && typeof part.text === "string")
+    .map((part) => part.text)
+    .join(" ");
+}
+
+function extractAssistantPreview(record) {
+  let raw = "";
+  if (record?.type === "message_end" && record.message?.role === "assistant") {
+    raw = extractTextContent(record.message.content);
+  } else if (record?.type === "agent_end" && Array.isArray(record.messages)) {
+    for (let i = record.messages.length - 1; i >= 0; i -= 1) {
+      const m = record.messages[i];
+      if (m?.role === "assistant") {
+        raw = extractTextContent(m.content);
+        if (raw.trim()) break;
+      }
+    }
+  }
+  const clean = raw.replace(/\s+/g, " ").trim();
+  return clean ? (clean.length > 160 ? `${clean.slice(0, 159)}…` : clean) : "";
+}
+
+function notifyEngineEvent(engine, event, extra = {}) {
+  void (async () => {
+    const sessionFile = engine?.sessionFile ?? engine?.claimedSessionFile ?? null;
+    const sessionId = engine?.sessionId ?? engine?.rpc?.lastGetState?.sessionId ?? null;
+    const project = path.basename(engine?.extra?.cwd || INITIAL_CWD);
+    const customTitle = sessionFile ? titleStore.get(titleKeyOf(sessionFile)) : null;
+    const sessionTitle = customTitle ?? (await sessionTitles.title(sessionFile, sessionId).catch(() => null)) ?? "";
+    await webhookNotifier.notify({
+      event,
+      engineId: engine?.id ?? "default",
+      project,
+      sessionId,
+      sessionPath: sessionFile,
+      sessionTitle,
+      ...extra,
+    });
+  })().catch((err) => log("warn", "notify_hook_failed", { event, reason: err?.message }));
+}
+
+function maybeNotifyTurnComplete(engine, _source) {
+  const extra = engine?.extra;
+  if (!extra?.turnStartedAt || extra.turnNotified) return;
+  const startedAt = extra.turnStartedAt;
+  extra.turnNotified = true;
+  if (extra.lastAbortedAt && extra.lastAbortedAt >= startedAt) return;
+  const durationMs = Math.max(0, Date.now() - startedAt);
+  notifyEngineEvent(engine, "turnComplete", {
+    title: "pi-shell 任务已完成",
+    summary: extra.lastAssistantText || "",
+    durationMs,
+  });
+}
 
 log("info", "engine_idle_policy", {
   policy: IDLE_POLICY, idleMs: IDLE_POLICY === "never" ? null : pool.idleMs,
@@ -365,16 +474,19 @@ process.on("exit", () => {
 
 // ---------- 会话记忆 & Header 读取 ----------
 
-function rememberSession(clientId, sessionFile, state = null, cwd = null) {
+function rememberSession(clientId, sessionFile, state = null, cwd = null, { preserveModel = false, expectedModel = null, expectedThinking = null } = {}) {
   if (!clientId || typeof sessionFile !== "string" || !sessionFile) return null;
   const prev = lastSessionByClient.get(clientId) ?? null;
+  const samePrev = prev?.path && samePath(prev.path, sessionFile);
+  const keptModel = expectedModel ?? (samePrev ? prev?.model : null) ?? null;
+  const keptThinking = expectedThinking ?? (samePrev ? prev?.thinkingLevel : null) ?? null;
   const record = {
     path: path.resolve(sessionFile),
     cwd: typeof cwd === "string" && cwd ? path.resolve(cwd) : (prev?.cwd ?? null),
-    model: state?.model && typeof state.model === "object"
+    model: !preserveModel && state?.model && typeof state.model === "object"
       ? { provider: state.model.provider ?? null, id: state.model.id ?? null, name: state.model.name ?? null }
-      : (prev?.model ?? null),
-    thinkingLevel: typeof state?.thinkingLevel === "string" ? state.thinkingLevel : (prev?.thinkingLevel ?? null),
+      : keptModel,
+    thinkingLevel: !preserveModel && typeof state?.thinkingLevel === "string" ? state.thinkingLevel : keptThinking,
     at: Date.now(),
   };
   lastSessionByClient.set(clientId, record);
@@ -388,12 +500,12 @@ function forgetRememberedSession(clientId, reason = "") {
   return had;
 }
 
-function noteSessionForEngine(engine, state = null, cwd = null) {
+function noteSessionForEngine(engine, state = null, cwd = null, opts = {}) {
   const clientId = engine?.owner ?? engine?.id ?? null;
   if (!clientId) return null;
   const file = typeof state?.sessionFile === "string" && state.sessionFile ? state.sessionFile : null;
   if (!file) { forgetRememberedSession(clientId, "no-session-file"); return null; }
-  return rememberSession(clientId, file, state, cwd ?? engine.extra?.cwd ?? null);
+  return rememberSession(clientId, file, state, cwd ?? engine.extra?.cwd ?? null, opts);
 }
 
 function readSessionCwdSync(filePath) {
@@ -636,10 +748,11 @@ function piHealth(engine) {
   };
 }
 
-function healthBody(clientId) {
+function healthBody(clientId, remoteAddress) {
   const primary = (clientId ? pool.find(clientId) : null) ?? pool.get(DEFAULT_CLIENT) ?? pool.list()[0] ?? bootstrapEngine;
   return {
     ok: true, bind: HOSTS.join(","), hosts: HOSTS, bindKind: BIND.kind,
+    fileOpenAvailable: fileOpenAvailable({ platform: process.platform, remoteAddress }),
     pi: piHealth(primary), engines: withEngineActivity(pool.snapshot()),
     engineCount: pool.size, maxEngines: MAX_ENGINES, wakeLock: wakeLock.status(),
     mcp: { default: [...mcpShell.config.default], rules: mcpShell.config.rules.length, configPath: MCP_CONFIG_PATH },
@@ -993,6 +1106,129 @@ async function handleWorkspaceFileOp(req, res, ctx, op) {
   }
 }
 
+const encodeRFC5987 = (value) => encodeURIComponent(value).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+
+async function handleWorkspaceFileRaw(req, res, ctx) {
+  let info;
+  try {
+    info = await workspaceFilesFor(ctx.cwd).resolveFileForRaw(queryParam(req, "path"));
+  } catch (err) {
+    const code = HTTP_STATUS[err?.code] ? err.code : "PI_ERROR";
+    return sendError(res, HTTP_STATUS[code], code, err.message);
+  }
+  const { real, stat, mime, filename } = info;
+  const dlParam = queryParam(req, "download").trim().toLowerCase();
+  const isDownload = dlParam === "1" || dlParam === "true";
+  const ext = path.extname(real).toLowerCase();
+  const isHtml = ext === ".html" || ext === ".htm";
+  const headers = {
+    "Content-Type": isHtml && !isDownload ? "text/html; charset=utf-8" : mime,
+    "Content-Length": stat.size,
+  };
+  if (isDownload) {
+    const asciiFallback = filename.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_");
+    headers["Content-Disposition"] = `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeRFC5987(filename)}`;
+    headers["X-Content-Type-Options"] = "nosniff";
+    headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
+  } else if (isHtml) {
+    headers["Content-Security-Policy"] = "frame-ancestors 'none'";
+  } else {
+    headers["X-Content-Type-Options"] = "nosniff";
+    headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'";
+  }
+  if (req.method === "HEAD") {
+    res.writeHead(200, headers);
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(real);
+  let settled = false;
+  res.on("close", () => { if (!settled && !res.writableEnded) stream.destroy(); });
+  stream.on("error", (err) => {
+    settled = true;
+    log("warn", "file_raw_stream_failed", { reason: err?.code || err?.message });
+    if (!res.headersSent) sendError(res, 500, "PI_ERROR", "文件读取失败");
+    else res.destroy(err);
+  });
+  stream.on("open", () => {
+    res.writeHead(200, headers);
+    stream.pipe(res);
+  });
+  stream.on("end", () => { settled = true; });
+}
+
+function handleNotificationsConfigGet(res) {
+  sendJson(res, 200, {
+    config: webhookNotifier.getConfig(),
+    lastDelivery: webhookNotifier.getLastDelivery(),
+  });
+}
+
+async function handleNotificationsConfigPost(req, res) {
+  const body = await readJsonOrFail(req, res);
+  if (!body) return;
+  try {
+    const config = await webhookNotifier.setConfig(body);
+    sendJson(res, 200, { ok: true, config, lastDelivery: webhookNotifier.getLastDelivery() });
+  } catch (err) {
+    const code = HTTP_STATUS[err?.code] ? err.code : "BAD_REQUEST";
+    sendError(res, HTTP_STATUS[code], code, err?.message || "通知配置保存失败");
+  }
+}
+
+async function handleNotificationsTest(req, res) {
+  const body = await readJsonOrFail(req, res);
+  if (!body) return;
+  const base = webhookNotifier.getConfig();
+  const mergedInput = Object.keys(body).length > 0 ? { ...body, enabled: true } : { ...base, enabled: true };
+  const checked = validateNotifyConfig(mergedInput, base);
+  if (!checked.ok) {
+    const provider = resolveProvider(body.provider ?? base.provider, body.webhookUrl ?? base.webhookUrl);
+    return sendJson(res, 400, { ok: false, provider, status: null, error: checked.error, durationMs: 0 });
+  }
+  const result = await webhookNotifier.notify({
+    event: "test",
+    engineId: "test",
+    project: path.basename(primaryCwd()),
+    sessionId: primaryEngine()?.sessionId ?? "test",
+    sessionTitle: "通知连接测试",
+    title: "pi-shell 通知测试",
+    summary: "如果你收到这条消息，说明 Webhook 推送已配置成功。",
+    durationMs: 0,
+  }, { overrideConfig: checked.config, bypassFilters: true });
+  sendJson(res, 200, result);
+}
+
+async function handleFileOpen(req, res) {
+  const remoteAddress = req.socket?.remoteAddress;
+  if (!fileOpenAvailable({ platform: process.platform, remoteAddress })) {
+    log("warn", "file_open_remote_denied", { remote: remoteAddress ?? null });
+    return sendError(res, 403, "FORBIDDEN", "仅限本机访问时支持用系统程序打开");
+  }
+  const body = await readJsonOrFail(req, res);
+  if (!body) return;
+  let baseDir = "";
+  if (typeof body.path === "string" && body.path.trim() && !path.isAbsolute(body.path.trim())) {
+    try {
+      const ctx = resolvePanelContext(req);
+      if (ctx?.cwd) baseDir = ctx.cwd;
+    } catch {
+      baseDir = primaryCwd();
+    }
+  }
+  try {
+    const result = await openLocalPath({
+      rawPath: body.path,
+      mode: typeof body.mode === "string" ? body.mode : "open",
+      baseDir,
+    });
+    log("info", "file_open", { mode: result.mode, effectiveMode: result.effectiveMode, downgraded: result.downgraded, path: result.path });
+    sendJson(res, 200, result);
+  } catch (err) {
+    sendPanelError(res, err, "系统打开失败");
+  }
+}
+
 const PLAN_MAX_BYTES = 2 * 1024 * 1024;
 const PLAN_EXTS = new Set([".md", ".markdown", ".txt"]);
 const planErr = (code, message) => Object.assign(new Error(message), { code });
@@ -1217,32 +1453,35 @@ async function handleEngineRestart(req, res, headerClient) {
     let sessionKept = false, restoredFile = null, sessionId = null;
     if (sessionFile && fs.existsSync(sessionFile)) {
       try {
-        const switched = await engine.rpc.request("switch_session", { sessionPath: sessionFile }, { timeoutMs: 60000 });
-        if (switched?.cancelled !== true) {
-          const state = await engine.rpc.request("get_state");
-          engine.rpc.noteGetState(state);
-          const attached = state?.sessionFile ? path.resolve(state.sessionFile) : null;
-          sessionKept = !!attached && attached.toLowerCase() === sessionFile.toLowerCase();
-          if (sessionKept) { restoredFile = attached; sessionId = state?.sessionId ?? null; engine.extra.claim = attached; }
+        const res = await attachCoordinator.runSwitch(
+          engine,
+          sessionFile,
+          () => runSwitchAndVerify(engine, sessionFile, {
+            clientId: targetClient,
+            memory: lastSessionByClient.get(targetClient) ?? null,
+            reason: "mcp-switch",
+            timeoutMs: 60000,
+          }),
+          { reuseSame: false },
+        );
+        if (res?.ok && res?.landed) {
+          sessionKept = true;
+          restoredFile = res.landed;
+          sessionId = res.state?.sessionId ?? null;
+          engine.extra.claim = restoredFile;
         }
       } catch (err) {
         log("warn", "engine_restart_session_restore_failed", { engine: engine.id, file: sessionFile, reason: err?.code || err?.message });
       }
     }
-    if (!sessionKept) engine.extra.claim = null;
-    if (sessionKept) {
-      applySessionCwd(engine, await readSessionCwd(restoredFile), restoredFile);
-      noteSessionForEngine(engine, { sessionFile: restoredFile, model: engine.rpc.lastGetState?.model ?? null, thinkingLevel: engine.rpc.lastGetState?.thinkingLevel ?? null }, engine.extra.cwd);
-    } else {
+    if (!sessionKept) {
+      engine.extra.claim = null;
       forgetRememberedSession(engine.owner ?? engine.id, "engine-restart-new-session");
     }
 
     const ms = Date.now() - startedAt;
     const newPid = engine.rpc.snapshot().pid;
-    if (sessionKept) {
-      const leaf = await readAttachLeafId(engine, restoredFile, "engine-restart");
-      broadcast(engine, { type: "session_attached", sessionFile: restoredFile, sessionId, leafId: leaf.leafId, ms });
-    } else if (sessionFile) {
+    if (!sessionKept && sessionFile) {
       broadcast(engine, { type: "session_attach_failed", sessionFile, code: "RESTART_RESTORE_FAILED", reason: "未能恢复原会话，已落新会话", ms });
     }
     log("info", "engine_restart_done", { client: targetClient, engine: engine.id, mcp: desired, oldPid, newPid, sessionKept, ms });
@@ -1276,7 +1515,12 @@ async function restartEngineForModels(engine) {
     if (engine.rpc.state !== "idle") throw new Error(`pi 未进入 idle（state=${engine.rpc.state}）`);
     log("info", "models_reload_engine_restarted", { engine: engine.id, client: engine.owner ?? engine.id, oldPid, newPid: engine.rpc.snapshot().pid, sessionFile });
     if (sessionFile && fs.existsSync(sessionFile)) {
-      const landed = await attachSession(engine, sessionFile, { reason: "models-reload" });
+      const landed = await attachCoordinator.runSwitch(
+        engine,
+        sessionFile,
+        () => attachSession(engine, sessionFile, { reason: "models-reload" }),
+        { reuseSame: true },
+      );
       if (!landed?.landed) engine.extra.claim = null;
     } else if (sessionFile) engine.extra.claim = null;
   } finally {
@@ -1373,6 +1617,7 @@ async function handleSetModel(engine, req, res) {
     const model = await engine.rpc.request("set_model", { provider, modelId });
     const state = await engine.rpc.request("get_state");
     engine.rpc.noteGetState(state);
+    if (engine.extra) engine.extra.modelFallback = null;
     noteSessionForEngine(engine, state, engine.extra?.cwd ?? null);
     log("info", "model_set", { provider, modelId: model?.id ?? modelId });
     sendJson(res, 200, { ok: true, model: model ?? null, state: { model: state?.model ?? null, thinkingLevel: state?.thinkingLevel ?? null } });
@@ -1399,7 +1644,9 @@ async function handleSetThinking(engine, req, res) {
     await engine.rpc.request("set_thinking_level", { level: body.level });
     const state = await engine.rpc.request("get_state");
     engine.rpc.noteGetState(state);
-    noteSessionForEngine(engine, state, engine.extra?.cwd ?? null);
+    const fb = engine.extra?.modelFallback ?? null;
+    const preserveFallbackModel = Boolean(fb && state?.sessionFile && samePath(fb.sessionFile, state.sessionFile));
+    noteSessionForEngine(engine, state, engine.extra?.cwd ?? null, preserveFallbackModel ? { preserveModel: true, expectedModel: fb.expected } : {});
     const levels = await engine.rpc.request("get_available_thinking_levels").catch(() => null);
     log("info", "thinking_set", { level: body.level });
     sendJson(res, 200, { ok: true, state: { thinkingLevel: state?.thinkingLevel ?? null }, levels: levels?.levels ?? null });
@@ -1488,6 +1735,27 @@ async function readAttachLeafId(engine, sessionFile, source) {
   }
 }
 
+function runSwitchAndVerify(engine, sessionFile, { clientId = null, memory = null, reason = "attach", restored = false, timeoutMs = 60000, isSuperseded = () => false } = {}) {
+  return switchAndVerifySession({
+    engine,
+    clientId,
+    sessionFile,
+    memory,
+    reason,
+    restored,
+    timeoutMs,
+    readSessionCwd,
+    applySessionCwd,
+    readAttachLeafId,
+    noteSessionForEngine,
+    resetSseTail,
+    broadcast,
+    log,
+    samePath,
+    isSuperseded,
+  });
+}
+
 async function attachSession(engine, sessionPath, { cancelledByPrecheck = false, reason = "" } = {}) {
   const rpc = engine.rpc;
   const startedAt = Date.now();
@@ -1497,45 +1765,29 @@ async function attachSession(engine, sessionPath, { cancelledByPrecheck = false,
     return { landed: null };
   }
   const token = ++engine.extra.attachToken;
-  const phases = { switchMs: 0, stateMs: 0, cwdMs: 0, leafMs: 0 };
+  const clientId = engine.owner ?? engine.id;
   engine.beginBusy();
   syncWakeLock();
   try {
-    resetSseTail(engine, "switch_session");
-    const tSwitch = Date.now();
-    const switched = await rpc.request("switch_session", { sessionPath });
-    phases.switchMs = Date.now() - tSwitch;
-    if (token !== engine.extra.attachToken) return { landed: null, superseded: true };
-    if (switched?.cancelled === true) {
-      broadcast(engine, { type: "session_attach_failed", sessionFile: sessionPath, code: "CANCELLED", reason: "扩展取消了切换", ms: Date.now() - startedAt });
-      log("info", "session_attach_failed", { engine: engine.id, file: sessionPath, reason: "cancelled", ms: Date.now() - startedAt });
+    const res = await runSwitchAndVerify(engine, sessionPath, {
+      clientId,
+      memory: lastSessionByClient.get(clientId) ?? null,
+      reason: reason || "switch_session",
+      isSuperseded: () => token !== engine.extra.attachToken || engine.rpc !== rpc,
+    });
+    if (res.superseded) return { landed: null, superseded: true };
+    if (!res.ok) {
+      broadcast(engine, { type: "session_attach_failed", sessionFile: sessionPath, code: res.code || "PI_ERROR", reason: res.reason || "接管失败", ms: Date.now() - startedAt });
+      log("info", "session_attach_failed", { engine: engine.id, file: sessionPath, code: res.code || null, reason: res.reason || "failed", ms: Date.now() - startedAt });
       return { landed: null };
     }
-    const tState = Date.now();
-    const state = await rpc.request("get_state");
-    phases.stateMs = Date.now() - tState;
-    rpc.noteGetState(state);
-    engine.extra.claim = state?.sessionFile ? path.resolve(state.sessionFile) : sessionPath;
-    const tCwd = Date.now();
-    const sessionCwd = await readSessionCwd(engine.extra.claim);
-    phases.cwdMs = Date.now() - tCwd;
-    if (token !== engine.extra.attachToken) return { landed: null, superseded: true };
-    applySessionCwd(engine, sessionCwd, engine.extra.claim);
-    noteSessionForEngine(engine, state, engine.extra.cwd);
-    const tLeaf = Date.now();
-    const leaf = await readAttachLeafId(engine, engine.extra.claim, "attach");
-    phases.leafMs = Date.now() - tLeaf;
-    const ms = Date.now() - startedAt;
-    broadcast(engine, { type: "session_attached", sessionFile: sessionPath, sessionId: state?.sessionId ?? null, leafId: leaf.leafId, ms });
-    log("info", "session_attached", { engine: engine.id, sessionId: state?.sessionId ?? null, ms, entries: leaf.entries, entriesVia: "file" });
-    log("info", "attach_phases", { engine: engine.id, file: sessionPath, ...phases, totalMs: ms });
-    return { landed: engine.extra.claim };
+    log("info", "session_attached", { engine: engine.id, sessionId: res.state?.sessionId ?? null, ms: res.ms, entries: res.leaf?.entries ?? 0, entriesVia: "file", modelFallback: res.modelFallback });
+    return { landed: res.landed };
   } catch (err) {
-    if (token !== engine.extra.attachToken) return { landed: null, superseded: true };
+    if (token !== engine.extra.attachToken || engine.rpc !== rpc) return { landed: null, superseded: true };
     const code = /working directory does not exist/i.test(err?.message || "") ? "CONFLICT" : err?.code || "PI_ERROR";
     broadcast(engine, { type: "session_attach_failed", sessionFile: sessionPath, code, reason: err?.message || "接管失败", ms: Date.now() - startedAt });
     log("warn", "session_attach_failed", { engine: engine.id, file: sessionPath, code, reason: err?.message, ms: Date.now() - startedAt });
-    log("warn", "attach_phases", { engine: engine.id, file: sessionPath, ...phases, totalMs: Date.now() - startedAt, failed: true });
     return { landed: null };
   } finally {
     engine.endBusy();
@@ -1606,18 +1858,22 @@ async function handleSessionOpen(engine, body, sessionPath, res) {
   }
 
   const attachedFile = rpc?.lastGetState?.sessionFile ? path.resolve(rpc.lastGetState.sessionFile) : null;
-  if (attachCoordinator.idle(engine) && rpc && !rpc.failed && attachedFile === sessionPath && rpc.state !== "starting") {
+  if (attachCoordinator.idle(engine) && rpc && !rpc.failed && attachedFile && samePath(attachedFile, sessionPath) && rpc.state !== "starting") {
     try {
       const state = await rpc.request("get_state");
       rpc.noteGetState(state);
       const view = await readSessionEntries(sessionPath);
       engine.extra.claim = sessionPath;
       applySessionCwd(engine, await readSessionCwd(sessionPath), sessionPath);
-      noteSessionForEngine(engine, state, engine.extra.cwd);
-      log("info", "session_open_reused", { engine: engine.id, sessionId: state?.sessionId ?? null, entries: view.entries.length, entriesVia: "file" });
+      const fb = engine.extra?.modelFallback && samePath(engine.extra.modelFallback.sessionFile, sessionPath)
+        ? engine.extra.modelFallback
+        : null;
+      noteSessionForEngine(engine, state, engine.extra.cwd, fb ? { preserveModel: true, expectedModel: fb.expected } : {});
+      log("info", "session_open_reused", { engine: engine.id, sessionId: state?.sessionId ?? null, entries: view.entries.length, entriesVia: "file", modelFallback: Boolean(fb) });
       return sendJson(res, 200, {
         mode: "live", cancelled: false, attach: "attached",
         sessionId: state?.sessionId ?? null, sessionFile: sessionPath, state, entries: view.entries, leafId: view.leafId,
+        ...(fb ? { modelFallback: fb } : {}),
       });
     } catch {}
   }
@@ -1750,6 +2006,7 @@ async function restartEngineForCwd(engine, nextCwd) {
     await engine.rpc.stop("session-new-cwd");
     engine.extra.cwd = nextCwd;
     engine.extra.claim = null;
+    engine.extra.modelFallback = null;
     forgetRememberedSession(engine.owner ?? engine.id, "session-new-cwd");
     resetSseTail(engine, "engine-restart");
     const projectMcp = mcpProjects.get(nextCwd)?.servers ?? null;
@@ -1807,6 +2064,7 @@ async function handleNewSession(engine, req, res) {
     const state = await engine.rpc.request("get_state");
     engine.rpc.noteGetState(state);
     engine.extra.claim = state?.sessionFile ? path.resolve(state.sessionFile) : null;
+    if (engine.extra) engine.extra.modelFallback = null;
     noteSessionForEngine(engine, state, engine.extra.cwd);
     log("info", "session_created", { engine: engine.id, sessionId: state?.sessionId ?? null, cwd: engine.extra.cwd });
     sendJson(res, 200, { sessionId: state?.sessionId ?? null, cwd: engine.extra.cwd, state });
@@ -1870,7 +2128,12 @@ async function runLocalImport(engine, args) {
   await fsp.mkdir(destDir, { recursive: true });
   const dest = path.join(destDir, `${header.id}.jsonl`);
   await fsp.writeFile(dest, text, "utf8");
-  const landed = await attachSession(engine, dest, { reason: "builtin-import" });
+  const landed = await attachCoordinator.runSwitch(
+    engine,
+    dest,
+    () => attachSession(engine, dest, { reason: "builtin-import" }),
+    { reuseSame: true },
+  );
   log("info", "builtin_import", { from: src, to: dest, cwd, landed: landed?.landed ?? null });
   return { sessionFile: dest, cwd, landed: landed?.landed ?? null };
 }
@@ -1952,6 +2215,11 @@ async function handlePrompt(engine, req, res) {
   }
   if (body.streamingBehavior !== undefined) {
     if (!STREAMING_BEHAVIORS.has(body.streamingBehavior)) return sendError(res, 400, "BAD_REQUEST", 'streamingBehavior 只能是 "steer" 或 "followUp"');
+    const curModel = engine.rpc?.lastGetState?.model ?? null;
+    const modelText = `${curModel?.provider ?? ""} ${curModel?.id ?? ""} ${curModel?.api ?? ""}`;
+    if (body.streamingBehavior === "steer" && /(?:^|[\s/])ext-provider(?:-acp)?(?:$|[\s/:-])/i.test(modelText)) {
+      return sendError(res, 400, "BAD_REQUEST", "当前模型（ext-provider-acp）不支持运行中插话（steer），请改用排队（followUp）");
+    }
     params.streamingBehavior = body.streamingBehavior;
   }
   if (planMessage) log("info", "prompt_rewritten", { kind: "plan", engine: engine.id, bytes: planMessage.length });
@@ -1966,6 +2234,7 @@ async function handlePrompt(engine, req, res) {
 
 async function handleAbort(engine, res) {
   if (!requireRpc(engine, res)) return;
+  if (engine.extra) engine.extra.lastAbortedAt = Date.now();
   try {
     await engine.rpc.request("abort");
     log("info", "abort_ok", { engine: engine.id });
@@ -1998,38 +2267,6 @@ function scheduleEngineRestore(engine, clientId, memory) {
   });
 }
 
-async function restoreModelAndThinking(engine, clientId, memory, state) {
-  const rpc = engine.rpc;
-  if (!rpc || !memory) return state;
-  let changed = false;
-  const want = memory.model;
-  if (want?.provider && want?.id) {
-    const cur = state?.model ?? null;
-    if (!cur || cur.provider !== want.provider || cur.id !== want.id) {
-      try {
-        await rpc.request("set_model", { provider: want.provider, modelId: want.id });
-        changed = true;
-        log("info", "engine_restore_model", { client: clientId, engine: engine.id, provider: want.provider, modelId: want.id });
-      } catch (err) {
-        log("warn", "engine_restore_model_failed", { client: clientId, engine: engine.id, provider: want.provider, modelId: want.id, reason: err?.code || err?.message });
-      }
-    }
-  }
-  if (memory.thinkingLevel && state?.thinkingLevel && state.thinkingLevel !== memory.thinkingLevel) {
-    try {
-      await rpc.request("set_thinking_level", { level: memory.thinkingLevel });
-      changed = true;
-      log("info", "engine_restore_thinking", { client: clientId, engine: engine.id, level: memory.thinkingLevel });
-    } catch (err) {
-      log("warn", "engine_restore_thinking_failed", { client: clientId, engine: engine.id, level: memory.thinkingLevel, reason: err?.code || err?.message });
-    }
-  }
-  if (!changed) return state;
-  const refreshed = await rpc.request("get_state").catch(() => null);
-  if (refreshed) { rpc.noteGetState(refreshed); return refreshed; }
-  return state;
-}
-
 async function restoreEngineSession(engine, clientId, memory) {
   const sessionFile = memory?.path ?? null;
   if (!engine || !sessionFile) return;
@@ -2041,23 +2278,20 @@ async function restoreEngineSession(engine, clientId, memory) {
 
 async function restoreEngineSessionInner(engine, clientId, memory, sessionFile) {
   const startedAt = Date.now();
-  const token = ++engine.extra.attachToken;
-  attachCoordinator.reset(engine, "engine-restore");
   const rpc = engine.rpc;
-  const superseded = () => token !== engine.extra.attachToken || engine.rpc !== rpc;
   const failed = (code, reason) => {
     broadcast(engine, { type: "session_attach_failed", sessionFile, code, reason, ms: Date.now() - startedAt });
     log("warn", "engine_restore_failed", { client: clientId, engine: engine.id, sessionFile, code, reason });
     if (code === "NOT_FOUND") forgetRememberedSession(clientId, "session-file-missing");
-    else if (code !== "PI_NOT_READY" && rpc && !rpc.failed) noteSessionForEngine(engine, rpc.lastGetState ?? null, engine.extra.cwd);
+    else if (code !== "PI_NOT_READY" && rpc && !rpc.failed) noteSessionForEngine(engine, rpc.lastGetState ?? null, engine.extra.cwd, { preserveModel: true });
   };
 
   if (!rpc) return failed("PI_NOT_READY", "pi 未就绪");
   try { await waitForState(rpc, (r) => r.state === "idle" || r.state === "failed", 45000); } catch {
-    if (!superseded()) failed("PI_NOT_READY", "pi 未在 45s 内就绪");
+    if (engine.rpc === rpc) failed("PI_NOT_READY", "pi 未在 45s 内就绪");
     return;
   }
-  if (superseded()) return void log("info", "engine_restore_superseded", { client: clientId, engine: engine.id, sessionFile });
+  if (engine.rpc !== rpc) return void log("info", "engine_restore_superseded", { client: clientId, engine: engine.id, sessionFile });
   if (rpc.state === "failed") return failed("PI_NOT_READY", "pi 启动失败");
   if (!(await fsp.stat(sessionFile).then((s) => s.isFile(), () => false))) return failed("NOT_FOUND", "原会话文件已删除或移动");
 
@@ -2067,26 +2301,47 @@ async function restoreEngineSessionInner(engine, clientId, memory, sessionFile) 
   if (claimed && !samePath(claimed, sessionFile)) return void log("info", "engine_restore_skipped", { client: clientId, engine: engine.id, sessionFile, claimed });
 
   try {
-    resetSseTail(engine, "engine-restore");
-    if (!engine.extra.claim) engine.extra.claim = sessionFile;
-    const switched = await rpc.request("switch_session", { sessionPath: sessionFile }, { timeoutMs: 60000 });
-    if (superseded()) return void log("info", "engine_restore_superseded", { client: clientId, engine: engine.id, sessionFile });
-    if (switched?.cancelled === true) { engine.extra.claim = null; return failed("CANCELLED", "扩展取消了切换"); }
+    const res = await attachCoordinator.runSwitch(
+      engine,
+      sessionFile,
+      () => {
+        const token = ++engine.extra.attachToken;
+        if (!engine.extra.claim) engine.extra.claim = sessionFile;
+        return runSwitchAndVerify(engine, sessionFile, {
+          clientId,
+          memory,
+          reason: "engine-restore",
+          restored: true,
+          timeoutMs: 60000,
+          isSuperseded: () => token !== engine.extra.attachToken || engine.rpc !== rpc,
+        });
+      },
+      { reuseSame: true, yieldToPending: true },
+    );
 
-    let state = await rpc.request("get_state");
-    rpc.noteGetState(state);
-    const attached = state?.sessionFile ? path.resolve(state.sessionFile) : sessionFile;
-    if (!samePath(attached, sessionFile)) { engine.extra.claim = null; return failed("RESTORE_MISMATCH", `pi 实际附着到 ${attached}`); }
-    engine.extra.claim = attached;
-    const cwd = applySessionCwd(engine, await readSessionCwd(attached), attached) ?? engine.extra.cwd;
-    state = await restoreModelAndThinking(engine, clientId, memory, state);
-    const leaf = await readAttachLeafId(engine, attached, "reconnect-restore");
-    const ms = Date.now() - startedAt;
-    broadcast(engine, { type: "session_attached", sessionFile: attached, sessionId: state?.sessionId ?? null, leafId: leaf.leafId, ms, restored: true });
-    log("info", "engine_restored", { client: clientId, engine: engine.id, sessionFile: attached, cwd, sessionId: state?.sessionId ?? null, ms });
-    noteSessionForEngine(engine, state, cwd);
+    if (res?.reused) {
+      log("info", "engine_restore_reused", { client: clientId, engine: engine.id, sessionFile, landed: res.landed ?? null });
+      return;
+    }
+    if (res?.superseded) {
+      log("info", "engine_restore_superseded", { client: clientId, engine: engine.id, sessionFile });
+      return;
+    }
+    if (!res?.ok) {
+      engine.extra.claim = null;
+      return failed(res?.code || "PI_ERROR", res?.reason || "恢复原会话失败");
+    }
+    log("info", "engine_restored", {
+      client: clientId,
+      engine: engine.id,
+      sessionFile: res.landed,
+      cwd: engine.extra?.cwd ?? null,
+      sessionId: res.state?.sessionId ?? null,
+      ms: res.ms,
+      modelFallback: res.modelFallback,
+    });
   } catch (err) {
-    if (superseded()) return;
+    if (engine.rpc !== rpc) return;
     engine.extra.claim = null;
     failed(/working directory does not exist/i.test(err?.message || "") ? "CONFLICT" : err?.code || "PI_ERROR", err?.message || "恢复原会话失败");
   }
@@ -2180,7 +2435,7 @@ const withPanel = (fn) => async ({ req, res }) => {
 };
 
 const ROUTES = new Map([
-  ["/api/health",           [["GET", "HEAD"], ({ res, clientId }) => sendJson(res, 200, healthBody(clientId))]],
+  ["/api/health",           [["GET", "HEAD"], ({ req, res, clientId }) => sendJson(res, 200, healthBody(clientId, req.socket?.remoteAddress))]],
   ["/api/mcp/state",        [["GET", "HEAD"], ({ res, clientId }) => sendJson(res, 200, mcpStateBody(clientId))]],
   ["/api/mcp/config",       ["POST", ({ req, res }) => handleMcpConfigWrite(req, res)]],
   ["/api/engines/stats",    [["GET", "HEAD"], async ({ res }) => sendJson(res, 200, await buildEngineStats())]],
@@ -2218,6 +2473,10 @@ const ROUTES = new Map([
   ["/api/fs/pick-dir",      ["POST", ({ req, res }) => handleFsPickDir(req, res)]],
   ["/api/files",            ["GET", withPanel((ctx, req, res) => handleWorkspaceFileOp(req, res, ctx, "list"))]],
   ["/api/file",             ["GET", withPanel((ctx, req, res) => handleWorkspaceFileOp(req, res, ctx, "read"))]],
+  ["/api/file/raw",         [["GET", "HEAD"], withPanel((ctx, req, res) => handleWorkspaceFileRaw(req, res, ctx))]],
+  ["/api/file/open",        ["POST", ({ req, res }) => handleFileOpen(req, res)]],
+  ["/api/notifications/config", [["GET", "HEAD", "POST"], ({ req, res }) => (req.method === "POST" ? handleNotificationsConfigPost(req, res) : handleNotificationsConfigGet(res))]],
+  ["/api/notifications/test", ["POST", ({ req, res }) => handleNotificationsTest(req, res)]],
   ["/api/plan",             ["GET", withPanel((ctx, req, res) => handlePlan(req, res, ctx))]],
   ["/api/session/open",     ["POST", openSessionRoute]],
   ["/api/session",          ["DELETE", ({ req, res }) => handleSessionDelete(req, res)]],

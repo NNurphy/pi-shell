@@ -10,6 +10,7 @@ export const MIME = {
   ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml",
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
   ".webp": "image/webp", ".ico": "image/x-icon", ".woff2": "font/woff2",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".txt": "text/plain; charset=utf-8", ".md": "text/markdown; charset=utf-8",
 };
 
@@ -86,7 +87,12 @@ async function sendFile(res, filePath, log) {
     return sendError(res, 500, "PI_ERROR", "static read failed");
   }
   const type = MIME[path.extname(filePath).toLowerCase()] || "application/octet-stream";
-  res.writeHead(200, baseHeaders({ "Content-Type": type, "Content-Length": data.length }));
+  const headers = { "Content-Type": type, "Content-Length": data.length };
+  if (path.basename(filePath) === "sw.js") {
+    headers["Cache-Control"] = "no-cache";
+    headers["Service-Worker-Allowed"] = "/";
+  }
+  res.writeHead(200, baseHeaders(headers));
   res.end(res.req?.method === "HEAD" ? undefined : data);
 }
 

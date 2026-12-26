@@ -3,6 +3,22 @@
 > 适用范围：pi-shell 发布记录
 > 维护约定：格式 `## vX.Y.Z · YYYY-MM-DD`，只记“能力 / 限制 / 不兼容变更”，细节见 `RELEASE-NOTES.md`。
 
+## v2.2.0 · 2026-12-26
+
+**Android 移动端重塑与独立 PWA、单向 Webhook 推送、双端快速跳轮、文件智能打开/分流、模型徽标、Markdown 列表修复与通用会话模型一致性守卫**（零不兼容变更）。
+
+### 能力
+
+1. **Android 移动端重塑与独立 PWA**：内置 Web App Manifest、最小 Service Worker 与三档自适应图标；新增移动端抽屉、高密度消息排版、长消息折叠、全屏草稿纸（语音输入/二次编辑/上文速览/草稿防丢）、安全区修复与 docs/MOBILE-PWA-GUIDE.md。
+2. **单向 Webhook 推送与双端快速跳轮**：支持企业微信/飞书/钉钉/Bark/通用 JSON Webhook（含 ?session= 深链接与「发送测试」）；新增双端快速跳轮目录与桌面 Alt+↑/↓。
+3. **文件智能打开、预览直出与格式分流**：本机回环支持系统默认应用打开文件链接与悬停快捷操作；新增 GET /api/file/raw 支持 HTML 原生渲染、代码软换行与二进制直下。
+4. **模型徽标、两行树节点与 Markdown 列表修复**：对话流与两行会话树展示模型徽标，修复流式发送按钮与不支持运行中插话场景的 steer 拦截，修复松散/嵌套/带 <ol start> 的有序列表渲染。
+5. **通用会话模型一致性守卫与串行切换**：所有 switch_session 入口收口为每引擎串行队列；切换后自动核对并追回期望模型，失败时显式告警、保护原期望模型并在发送前二次确认；补齐 extension_error 正文摘要日志。
+
+### 不兼容变更
+
+无（新增 GET /api/file/raw、GET/POST /api/notifications/config、POST /api/notifications/test 与 SSE 事件 session_model_fallback）。
+
 ## v2.1.1 · 2026-12-17
 
 **存量长会话默认稳稳贴底 + 统一列内状态条、右下角气泡与居中「回到底部」防遮挡**（零不兼容变更）。

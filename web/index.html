@@ -2,11 +2,19 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f7f8fa" media="(prefers-color-scheme: light)" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>pi-shell</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/icon-192.png" />
     <link rel="stylesheet" href="/src/tokens.css" />
     <link rel="stylesheet" href="/src/style.css" />
+    <link rel="stylesheet" href="/src/mobile.css" />
   </head>
   <body>
     <header class="bar">
@@ -69,6 +77,7 @@
         <div class="sidebar-head">
           <span class="sb-title">会话列表</span>
           <span class="grow"></span>
+          <button id="mb-new-session" class="iconbtn mb-only" type="button" aria-label="新建会话" title="新建会话"><span class="ico" data-icon="plus" data-icon-size="14"></span></button>
           <button id="reload-list" class="iconbtn" type="button" aria-label="刷新会话列表" title="重新扫描会话目录"><span class="ico" data-icon="refresh" data-icon-size="14"></span></button>
           <button id="pin-sidebar" class="iconbtn pin-btn" type="button" aria-pressed="false" aria-label="固定会话列表" title="固定左侧栏（固定后点击正文不自动收起）"><span class="ico" data-icon="pin" data-icon-size="14"></span></button>
           <button id="collapse-sidebar" class="iconbtn sidebar-collapse-btn" type="button" aria-label="收起会话列表" aria-expanded="true" title="收起会话列表 (Ctrl+B)"><span class="ico" data-icon="close" data-icon-size="14"></span></button>
@@ -161,6 +170,9 @@
                     </div>
                     <select id="behavior" class="behavior" data-role="behavior" title="运行中的发送方式" hidden><option value="steer">插入 steer</option><option value="followUp">排队 followUp</option></select>
                     <span class="grow"></span>
+                    <button type="button" class="iconbtn mb-expand-btn" data-role="composer-expand" aria-label="全屏编辑长消息" title="全屏草稿纸编辑">
+                      <span class="ico" data-icon="expand" data-icon-size="15"></span>
+                    </button>
                     <button type="button" id="abort" class="btn-danger" data-role="abort" aria-label="中止" title="中止本轮（Esc）" disabled><span class="ico" data-icon="stop"></span><span class="btn-text">中止</span></button>
                     <button type="submit" id="send" class="btn-primary" data-role="send" aria-label="发送" title="发送（Ctrl+Enter）"><span class="ico" data-icon="send"></span><span class="btn-text">发送</span></button>
                   </div>
@@ -201,9 +213,10 @@
               <span class="ico" data-icon="slash" data-icon-size="14"></span>
               <span>命令面板</span>
             </button>
-            <button id="open-settings" class="rp-tile" type="button" title="偏好设置">
+            <button id="open-settings" class="rp-tile" type="button" title="偏好设置 / 消息推送 / 手机端">
               <span class="ico" data-icon="settings" data-icon-size="14"></span>
               <span>偏好设置</span>
+              <span id="open-settings-badge" class="rp-badge is-ok" hidden></span>
             </button>
           </div>
           <button id="restart-bridge" class="rp-restart-btn" type="button" title="重启后台服务（由守护进程自动拉起新代码）">
@@ -228,21 +241,99 @@
     </div>
 
     <div id="settings" class="settings" hidden>
-      <div class="settings-box">
-        <h2>偏好设置</h2>
-        <label>主题
-          <select id="pref-theme"><option value="system">跟随系统</option><option value="light">亮色</option><option value="dark">暗色</option></select>
-        </label>
-        <label>密度
-          <select id="pref-density"><option value="comfortable">舒适</option><option value="compact">紧凑</option></select>
-        </label>
-        <label>字号
-          <select id="pref-font"><option value="small">小（13px）</option><option value="normal">标准（15px）</option><option value="large">大（17px）</option></select>
-        </label>
-        <label class="check"><input id="pref-hints" type="checkbox" /> 显示快捷键提示</label>
-        <p class="settings-note">偏好存于浏览器 localStorage；刷新保持。快捷键：Ctrl+B 侧栏 · Ctrl+K 命令面板 · Ctrl+U 注入文件 · Esc 中止。</p>
+      <div class="settings-box" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <h2 id="settings-title">设置</h2>
+        <div class="settings-tabs" role="tablist" aria-label="设置分类">
+          <button type="button" class="settings-tab is-active" role="tab" data-settings-tab="prefs" aria-selected="true">外观偏好</button>
+          <button type="button" class="settings-tab" role="tab" data-settings-tab="notify" aria-selected="false">
+            <span class="ico" data-icon="bell" data-icon-size="13"></span>
+            <span>消息推送</span>
+          </button>
+          <button type="button" class="settings-tab" role="tab" data-settings-tab="pwa" aria-selected="false">
+            <span class="ico" data-icon="smartphone" data-icon-size="13"></span>
+            <span>手机端 / PWA</span>
+          </button>
+        </div>
+
+        <section class="settings-pane" role="tabpanel" data-settings-pane="prefs">
+          <label>主题
+            <select id="pref-theme"><option value="system">跟随系统</option><option value="light">亮色</option><option value="dark">暗色</option></select>
+          </label>
+          <label>密度
+            <select id="pref-density"><option value="comfortable">舒适</option><option value="compact">紧凑</option></select>
+          </label>
+          <label>字号
+            <select id="pref-font"><option value="small">小（13px）</option><option value="normal">标准（15px）</option><option value="large">大（17px）</option></select>
+          </label>
+          <label class="check"><input id="pref-hints" type="checkbox" /> 显示快捷键提示</label>
+          <p class="settings-note">偏好存于浏览器 localStorage；刷新保持。快捷键：Ctrl+B 侧栏 · Ctrl+K 命令面板 · Ctrl+U 注入文件 · Alt+↑/↓ 切换轮次 · Esc 中止。</p>
+          <div class="settings-pane-actions">
+            <button id="settings-reset" type="button">恢复默认</button>
+          </div>
+        </section>
+
+        <section class="settings-pane" role="tabpanel" data-settings-pane="notify" hidden>
+          <label class="check"><input id="notify-enabled" type="checkbox" /> 启用 Webhook 推送</label>
+          <label>推送渠道
+            <select id="notify-provider">
+              <option value="auto">自动识别</option>
+              <option value="wecom">企业微信</option>
+              <option value="feishu">飞书</option>
+              <option value="dingtalk">钉钉</option>
+              <option value="bark">Bark</option>
+              <option value="generic">通用 JSON</option>
+            </select>
+          </label>
+          <label>Webhook 地址
+            <input id="notify-url" type="url" spellcheck="false" autocomplete="off" placeholder="粘贴群机器人 Webhook 地址（仅保存在本机）" />
+          </label>
+          <label>外部访问地址（可选，用于点击消息直达会话）
+            <div class="settings-input-row">
+              <input id="notify-base-url" type="url" spellcheck="false" autocomplete="off" placeholder="例如 https://my-pc.tailnet.ts.net" />
+              <button id="notify-use-origin" type="button">填入当前地址</button>
+            </div>
+          </label>
+          <div class="settings-checks">
+            <label class="check"><input id="notify-ev-complete" type="checkbox" checked /> 任务完成时推送</label>
+            <label class="check"><input id="notify-ev-input" type="checkbox" checked /> 等待人工确认/弹窗时推送</label>
+            <label class="check"><input id="notify-ev-error" type="checkbox" checked /> 引擎异常时推送</label>
+          </div>
+          <div class="settings-num-row">
+            <label>最短耗时阈值（秒）
+              <input id="notify-min-sec" type="number" min="0" max="3600" value="10" />
+            </label>
+            <label>防刷屏冷却（秒）
+              <input id="notify-cooldown-sec" type="number" min="0" max="3600" value="15" />
+            </label>
+          </div>
+          <p id="notify-status" class="mcp-status" data-role="notify-status" hidden></p>
+          <div class="settings-pane-actions">
+            <button id="notify-test" type="button">发送测试</button>
+            <button id="notify-save" class="btn-primary" type="button">保存推送设置</button>
+          </div>
+        </section>
+
+        <section class="settings-pane" role="tabpanel" data-settings-pane="pwa" hidden>
+          <p id="pwa-status" class="mcp-status" data-role="pwa-status"></p>
+          <div class="settings-pwa-actions">
+            <button id="pwa-install-btn" class="btn-primary" type="button" disabled>安装到主屏幕</button>
+          </div>
+          <div class="settings-pwa-guide">
+            <p class="settings-note"><strong>开启手机端无框全屏（HTTPS 推荐方式）：</strong></p>
+            <ol class="settings-steps">
+              <li>登录 Tailscale <strong>网页管理后台</strong> <code>https://login.tailscale.com/admin/dns</code>（注意：不在手机或电脑客户端软件内），开启 <strong>MagicDNS</strong> 与底部 <strong>HTTPS Certificates → Enable HTTPS</strong>。</li>
+              <li>运行下方命令，为本机 7788 端口生成私密 HTTPS 访问地址。</li>
+              <li>使用 <strong>Android Chrome</strong> 或 <strong>Microsoft Edge</strong> 打开生成的 HTTPS 地址（国产系统自带浏览器通常不支持无框 PWA 安装），点击浏览器右上角 <code>⋮ → 安装应用</code> 或下方「安装到主屏幕」。</li>
+            </ol>
+            <div class="settings-cmd-row">
+              <code class="mono">tailscale serve --bg 7788</code>
+              <button id="pwa-copy-cmd" type="button">复制命令</button>
+            </div>
+            <p class="settings-note">详细步骤见仓库文档 <code>docs/MOBILE-PWA-GUIDE.md</code>。</p>
+          </div>
+        </section>
+
         <div class="settings-actions">
-          <button id="settings-reset" type="button">恢复默认</button>
           <button id="settings-close" type="button">关闭</button>
         </div>
       </div>
