@@ -3,6 +3,20 @@
 > 适用范围：pi-shell 发布记录
 > 维护约定：格式 `## vX.Y.Z · YYYY-MM-DD`，只记“能力 / 限制 / 不兼容变更”，细节见 `RELEASE-NOTES.md`。
 
+## v2.2.1 · 2026-12-26
+
+**热修：根治在旧会话中跨目录/同目录新建会话被自动恢复劫持回旧会话的严重竞态，并同步修复侧栏旧会话状态残留**（零不兼容变更）。
+
+### 能力与修复
+
+1. **桥端新建会话全程串行化与重启期硬拦截**：`bridge/src/index.mjs` 中 `handleNewSession` 全程保持 `restarting` 锁、递增 `attachToken` 并纳入 `attachCoordinator.runSwitch` 串行队列；`handleSessionOpen` 在入口及异步读盘前后拦截 `restarting` 返回 `503 PI_NOT_READY`；`bridge_state` 帧增量透出 `restarting` 标志。
+2. **前端防误恢复、漂移拦截与侧栏即时同步**：`web/src/column.js` 在 `cwdPending` / `engineRestarting` 期间短路自动恢复与补齐请求，新建会话完成时回填 `bridgeSessionId` 并立即静默刷新左侧会话列表清除原会话「本壳打开」标记；空新会话遇到异常 `session_attached` 时在发送前硬拦截，防止串台落入旧会话。
+3. **回归测试**：新增 `bridge/test/new-session-race.test.mjs`（跨目录重启并发 open 拦截、同目录在途慢 switch_session 串行作废与前端防护契约）。
+
+### 不兼容变更
+
+无（`bridge_state` SSE 帧向后兼容地增量附带 `restarting: boolean`）。
+
 ## v2.2.0 · 2026-12-26
 
 **Android 移动端重塑与独立 PWA、单向 Webhook 推送、双端快速跳轮、文件智能打开/分流、模型徽标、Markdown 列表修复与通用会话模型一致性守卫**（零不兼容变更）。

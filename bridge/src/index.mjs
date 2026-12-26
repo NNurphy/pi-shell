@@ -654,7 +654,14 @@ function broadcast(engine, payload) {
 }
 
 const broadcastState = (engine, from = null, to = engine?.rpc?.state ?? "not_started") =>
-  broadcast(engine, { type: "bridge_state", pi: piHealth(engine), from, to, session: sessionInfo(engine) });
+  broadcast(engine, {
+    type: "bridge_state",
+    pi: piHealth(engine),
+    from,
+    to,
+    session: sessionInfo(engine),
+    restarting: Boolean(engine?.extra?.restarting),
+  });
 
 const TURN_SNAPSHOT_ROOT = path.resolve(process.env.PI_SHELL_TURN_SNAPSHOTS || path.join(PROJECT_ROOT, "backups", "turn-snapshots"));
 const turnChanges = new TurnChanges({
@@ -817,6 +824,7 @@ function openEventStream(req, res, engine) {
   sseWrite(res, {
     seq: nextSseSeq(engine), engine: engine.owner ?? engine.id, type: "bridge_state",
     pi: piHealth(engine), from: null, to: engine.rpc?.state ?? "not_started", session: sessionInfo(engine),
+    restarting: Boolean(engine?.extra?.restarting),
   });
   for (const frame of snapshotFrames(engine.extra?.extStatuses)) {
     sseWrite(res, { seq: nextSseSeq(engine), engine: engine.owner ?? engine.id, ...frame });
@@ -1494,6 +1502,7 @@ async function handleEngineRestart(req, res, headerClient) {
     sendError(res, 502, "PI_ERROR", `切换 MCP 失败：${err.message}`);
   } finally {
     engine.extra.restarting = false;
+    broadcastState(engine, null, engine.rpc?.state ?? "not_started");
   }
 }
 
@@ -1525,6 +1534,7 @@ async function restartEngineForModels(engine) {
     } else if (sessionFile) engine.extra.claim = null;
   } finally {
     engine.extra.restarting = false;
+    broadcastState(engine, null, engine.rpc?.state ?? "not_started");
   }
 }
 
@@ -1843,6 +1853,10 @@ async function openSessionRoute({ req, res, clientId }) {
 }
 
 async function handleSessionOpen(engine, body, sessionPath, res) {
+  if (engine.extra.restarting) {
+    log("warn", "session_open_blocked_restarting", { engine: engine.id, file: sessionPath, phase: "entry" });
+    return sendError(res, 503, "PI_NOT_READY", "引擎正在切换目录或重建会话，请稍候重试");
+  }
   const rpc = engine.rpc;
 
   const owner = pool.sessionOwner(sessionPath, { except: engine.id });
@@ -1861,8 +1875,16 @@ async function handleSessionOpen(engine, body, sessionPath, res) {
   if (attachCoordinator.idle(engine) && rpc && !rpc.failed && attachedFile && samePath(attachedFile, sessionPath) && rpc.state !== "starting") {
     try {
       const state = await rpc.request("get_state");
+      if (engine.extra.restarting || engine.rpc !== rpc) {
+        log("warn", "session_open_blocked_restarting", { engine: engine.id, file: sessionPath, phase: "reuse" });
+        return sendError(res, 503, "PI_NOT_READY", "引擎正在切换目录或重建会话，请稍候重试");
+      }
       rpc.noteGetState(state);
       const view = await readSessionEntries(sessionPath);
+      if (engine.extra.restarting || engine.rpc !== rpc) {
+        log("warn", "session_open_blocked_restarting", { engine: engine.id, file: sessionPath, phase: "reuse-after-read" });
+        return sendError(res, 503, "PI_NOT_READY", "引擎正在切换目录或重建会话，请稍候重试");
+      }
       engine.extra.claim = sessionPath;
       applySessionCwd(engine, await readSessionCwd(sessionPath), sessionPath);
       const fb = engine.extra?.modelFallback && samePath(engine.extra.modelFallback.sessionFile, sessionPath)
@@ -1882,13 +1904,16 @@ async function handleSessionOpen(engine, body, sessionPath, res) {
   try { view = await readSessionEntries(sessionPath); } catch (err) {
     return sendError(res, HTTP_STATUS[err?.code] || 400, err?.code || "BAD_REQUEST", err?.message);
   }
-  engine.extra.claim = sessionPath;
-
   const sessionCwd = await readSessionCwd(sessionPath);
   let cwdMissing = false;
   if (sessionCwd) {
     try { cwdMissing = !(await fsp.stat(sessionCwd)).isDirectory(); } catch { cwdMissing = true; }
   }
+  if (engine.extra.restarting || engine.rpc !== rpc) {
+    log("warn", "session_open_blocked_restarting", { engine: engine.id, file: sessionPath, phase: "before-enqueue" });
+    return sendError(res, 503, "PI_NOT_READY", "引擎正在切换目录或重建会话，请稍候重试");
+  }
+  engine.extra.claim = sessionPath;
 
   const decision = rpc && !cwdMissing ? attachCoordinator.open(engine, sessionPath) : null;
   const superseded = decision?.action === "superseded";
@@ -1995,9 +2020,9 @@ async function handleSessionsRelocate(req, res) {
   }
 }
 
-async function restartEngineForCwd(engine, nextCwd) {
+async function restartEngineForCwd(engine, nextCwd, { manageRestartFlag = true } = {}) {
   const oldPid = engine.rpc?.snapshot?.().pid ?? null;
-  engine.extra.restarting = true;
+  if (manageRestartFlag) engine.extra.restarting = true;
   engine.extra.attachToken += 1;
   attachCoordinator.reset(engine, "session-new-cwd");
   engine.extra.pendingExtDialogs?.clear();
@@ -2020,7 +2045,7 @@ async function restartEngineForCwd(engine, nextCwd) {
     if (engine.rpc.state !== "idle") throw new Error(`pi 未进入 idle（state=${engine.rpc.state}）`);
     log("info", "session_new_cwd_restart_done", { engine: engine.id, cwd: nextCwd, oldPid, newPid: engine.rpc.snapshot().pid, mcp: engine.mcp });
   } finally {
-    engine.extra.restarting = false;
+    if (manageRestartFlag) engine.extra.restarting = false;
   }
 }
 
@@ -2046,31 +2071,53 @@ async function handleNewSession(engine, req, res) {
   if (rpc0.state === "streaming" || rpc0.lastGetState?.isStreaming === true) return fail(409, "CONFLICT", "正在运行中：请先中止再新建会话");
   if (engine.extra.restarting) return fail(503, "PI_NOT_READY", "引擎正在重启中");
 
-  if (nextCwd && !sameProjectDir(nextCwd, engine.extra.cwd)) {
-    try { await restartEngineForCwd(engine, nextCwd); } catch (err) {
-      log("error", "session_new_cwd_restart_failed", { engine: engine.id, to: nextCwd, reason: err?.code || err?.message });
-      return fail(502, "PI_ERROR", `切换目录失败：${err.message}`);
-    }
-  }
+  // 整个跨目录重启 + new_session 期间保持 restarting 锁、递增 attachToken 并串行化于 attachCoordinator，
+  // 杜绝旧会话的自动恢复或并发 /api/session/open 插队把新会话劫持回旧会话。
+  engine.extra.restarting = true;
+  engine.extra.attachToken += 1;
+  attachCoordinator.reset(engine, "new-session");
   try {
-    resetSseTail(engine, "new_session");
-    attachCoordinator.reset(engine, "new-session");
-    turnChanges.clearEngine(engine);
-    const data = await engine.rpc.request("new_session");
-    if (data?.cancelled === true) {
+    if (nextCwd && !sameProjectDir(nextCwd, engine.extra.cwd)) {
+      try { await restartEngineForCwd(engine, nextCwd, { manageRestartFlag: false }); } catch (err) {
+        log("error", "session_new_cwd_restart_failed", { engine: engine.id, to: nextCwd, reason: err?.code || err?.message });
+        return fail(502, "PI_ERROR", `切换目录失败：${err.message}`);
+      }
+    }
+    const created = await attachCoordinator.runSwitch(
+      engine,
+      null,
+      async () => {
+        resetSseTail(engine, "new_session");
+        attachCoordinator.reset(engine, "new-session");
+        turnChanges.clearEngine(engine);
+        const data = await engine.rpc.request("new_session");
+        if (data?.cancelled === true) return { cancelled: true, state: null, landed: null };
+        const state = await engine.rpc.request("get_state");
+        engine.rpc.noteGetState(state);
+        engine.extra.claim = state?.sessionFile ? path.resolve(state.sessionFile) : null;
+        if (engine.extra) engine.extra.modelFallback = null;
+        noteSessionForEngine(engine, state, engine.extra.cwd);
+        return { cancelled: false, state, landed: engine.extra.claim };
+      },
+      { reuseSame: false },
+    );
+    if (created?.cancelled === true) {
       log("warn", "session_new_cancelled", { engine: engine.id, reason: "extension" });
       return fail(409, "CONFLICT", "扩展取消了新建会话");
     }
-    const state = await engine.rpc.request("get_state");
-    engine.rpc.noteGetState(state);
-    engine.extra.claim = state?.sessionFile ? path.resolve(state.sessionFile) : null;
-    if (engine.extra) engine.extra.modelFallback = null;
-    noteSessionForEngine(engine, state, engine.extra.cwd);
+    const state = created?.state ?? null;
     log("info", "session_created", { engine: engine.id, sessionId: state?.sessionId ?? null, cwd: engine.extra.cwd });
+    engine.extra.restarting = false;
+    broadcastState(engine, null, engine.rpc?.state ?? "idle");
     sendJson(res, 200, { sessionId: state?.sessionId ?? null, cwd: engine.extra.cwd, state });
   } catch (err) {
     const code = HTTP_STATUS[err?.code] ? err.code : "PI_ERROR";
     fail(HTTP_STATUS[code], code, err?.message || "pi 请求失败");
+  } finally {
+    if (engine.extra.restarting) {
+      engine.extra.restarting = false;
+      broadcastState(engine, null, engine.rpc?.state ?? "not_started");
+    }
   }
 }
 

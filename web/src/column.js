@@ -149,7 +149,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     healthRow: null, healthAt: 0, lastEngineHealth: null, recovering: false, recoveryPending: false,
     recoveryReason: "", recoveryClearTimer: null, recoveryText: "", bridgeDownWaiting: false, bridgeDownNotified: false,
     needsAuthoritativeReload: false, reloadPending: false, reloading: false, lastResume: null, truncatedNotice: false,
-    bridgeSessionId: null, wantModel: null, wantThinking: null, restoreInflight: null, restoreTriedFor: null,
+    bridgeSessionId: null, bridgeDriftFile: null, engineRestarting: false, wantModel: null, wantThinking: null, restoreInflight: null, restoreTriedFor: null,
     restorePrefsPending: false, applyingWanted: false, restoreCheckPending: false, branchSwitching: 0,
     restoreCheckTimer: null, restoreAttempts: 0, retryAttempt: 0, retryTimer: null, backfilling: false,
     widgetLines: [], extStatuses: new Map(), extStatus: "", enginePid: null,
@@ -516,6 +516,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       }
       Object.assign(c, {
         sessionId: data.sessionId, lastTurn: null, bridgeSessionId: data.state?.sessionId ?? c.bridgeSessionId,
+        bridgeDriftFile: null,
         sessionPath: session.path, cwd: session.cwd || data.cwd || "", lastEntryId: data.leafId ?? null,
         title: session.title || String(data.sessionId || "").slice(0, 8) || "会话", titleFromExt: false, restoreTriedFor: null,
       });
@@ -1398,7 +1399,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   document.addEventListener("visibilitychange", onVisibilityChange);
 
   async function backfill() {
-    if (!c.lastEntryId || !c.sessionPath) return;
+    if (!c.lastEntryId || !c.sessionPath || c.cwdPending) return;
     try {
       const res = await c.fetch(`/api/session/entries?since=${encodeURIComponent(c.lastEntryId)}`), data = await res.json();
       if (!res.ok) return;
@@ -1420,7 +1421,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   async function authoritativeReload(reason = "settled") {
     if (c.reloading) { c.reloadPending = true; return false; }
-    if (!c.sessionPath) return false;
+    if (!c.sessionPath || c.cwdPending) return false;
     c.reloading = true;
     c.needsAuthoritativeReload = false;
     const scrollBefore = el.log.scrollTop, wasPinned = c.pinned;
@@ -1441,11 +1442,15 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   c.authoritativeReload = authoritativeReload;
 
   // ============================ Reconnect Restore & SSE Connect ============================
-  const needsRestore = () => Boolean(c.sessionPath && !c.released && !c.restoreInflight && c.attachState !== "viewing" && (!c.bridgeSessionId || !c.sessionId || String(c.bridgeSessionId) !== String(c.sessionId)));
+  const needsRestore = () => Boolean(
+    c.sessionPath && !c.released && !c.cwdPending && !c.engineRestarting && !c.restoreInflight
+    && c.attachState !== "viewing"
+    && (!c.bridgeSessionId || !c.sessionId || String(c.bridgeSessionId) !== String(c.sessionId))
+  );
   c.needsRestore = needsRestore;
 
   function maybeAutoRestore(reason) {
-    if ((c.branchSwitching || 0) > 0 || !needsRestore() || c.restoreTriedFor === c.sessionPath || ["starting", "not_started", "streaming"].includes(c.state)) return false;
+    if (c.cwdPending || c.engineRestarting || (c.branchSwitching || 0) > 0 || !needsRestore() || c.restoreTriedFor === c.sessionPath || ["starting", "not_started", "streaming"].includes(c.state)) return false;
     c.restoreTriedFor = c.sessionPath;
     c.restoreAttempts += 1;
     void restoreSession(reason);
@@ -1566,6 +1571,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       if (frame.type === "engine_health") return handleEngineHealth(frame);
       if (frame.type === "resume") return handleResume(frame);
       if (frame.type === "bridge_state") {
+        c.engineRestarting = frame.restarting === true;
         if (frame.session && "sessionId" in frame.session) c.bridgeSessionId = frame.session.sessionId ?? null;
         if (Number.isInteger(frame.pi?.pid)) {
           if (c.enginePid != null && frame.pi.pid !== c.enginePid) clearExtStatuses();
@@ -1596,7 +1602,16 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         return;
       }
       if (frame.type === "session_attached") {
-        if ((c.sessionPath && frame.sessionFile && !samePath(frame.sessionFile, c.sessionPath)) || !c.sessionPath) return;
+        if (!c.sessionPath) {
+          if (frame.sessionId) c.bridgeSessionId = frame.sessionId;
+          if (frame.sessionFile) c.bridgeDriftFile = frame.sessionFile;
+          return;
+        }
+        if (frame.sessionFile && !samePath(frame.sessionFile, c.sessionPath)) {
+          if (frame.sessionId) c.bridgeSessionId = frame.sessionId;
+          return;
+        }
+        c.bridgeDriftFile = null;
         c.sessionId = frame.sessionId ?? c.sessionId;
         if (frame.sessionId) c.bridgeSessionId = frame.sessionId;
         c.lastEntryId = frame.leafId ?? c.lastEntryId;
@@ -1631,7 +1646,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         return;
       }
       if (frame.type === "turn_changes") { if (Number.isInteger(frame.turn)) c.lastTurn = frame.turn; if (frame.phase !== "start") shell.refreshChanges?.(); return; }
-      if (frame.type === "resync") { if (c.sessionPath) c.openSession({ path: c.sessionPath, cwd: c.cwd }); return; }
+      if (frame.type === "resync") { if (c.sessionPath && !c.cwdPending) c.openSession({ path: c.sessionPath, cwd: c.cwd }); return; }
       if (frame.type === "extension_ui_request") return c.handleExtRequest(frame);
       if (frame.type === "rpc_reconciled") {
         if (frame.ok === true) { if (/504|超时/.test(String(el.notice?.textContent ?? ""))) c.showNotice(""); c.refreshStats?.(); shell.syncHeaderFromSession?.(c, { delay: 0 }); }
@@ -1780,6 +1795,14 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   // ============================ Send / Abort ============================
   async function ensureSessionIdentity() {
+    if (c.cwdPending) {
+      c.showNotice("正在切换目录并新建会话，请稍候再发送", true);
+      return false;
+    }
+    if (!c.sessionId && !c.sessionPath && c.bridgeDriftFile) {
+      c.showNotice("后端引擎已切到其他会话，为避免串台已拦截发送：请重新点「新会话」或点左侧列表刷新", true);
+      return false;
+    }
     if (c.attachState !== "attached") return true;
     let bridgeId = c.bridgeSessionId;
     if (!bridgeId && c.sessionPath) {
@@ -2293,9 +2316,18 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   c.createSession = async (cwd) => {
     if (!(await ensureEngine(() => c.createSession(cwd)))) return null;
     c.cwdPending = true;
+    c.openSeq = (c.openSeq || 0) + 1;
+    c.restoreCheckPending = false;
+    clearTimeout(c.restoreCheckTimer);
+    c.restoreCheckTimer = null;
     try {
       const data = await c.postJson("/api/session/new", cwd ? { cwd } : {});
-      Object.assign(c, { sessionId: null, sessionPath: null, lastTurn: null, title: "新会话", titleFromExt: false, cwd: data?.cwd || data?.state?.cwd || c.cwd, lastEntryId: null, restoreTriedFor: null });
+      c.openSeq = (c.openSeq || 0) + 1;
+      Object.assign(c, {
+        sessionId: null, sessionPath: null, lastTurn: null, title: "新会话", titleFromExt: false,
+        cwd: data?.cwd || data?.state?.cwd || c.cwd, lastEntryId: null, restoreTriedFor: null,
+        bridgeSessionId: data?.sessionId ?? data?.state?.sessionId ?? null, bridgeDriftFile: null,
+      });
       resetLive();
       el.log.replaceChildren();
       clearResultCards();
@@ -2307,6 +2339,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       el.sessionBar.hidden = false;
       el.stats.hidden = true;
       shell.list.setCurrent(null);
+      void shell.list.load(undefined, { silent: true });
       c.setAttachState("attached");
       c.clearModelFallback();
       applySessionState(data?.state);

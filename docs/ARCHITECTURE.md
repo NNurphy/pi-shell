@@ -789,7 +789,7 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 
 ### 22.1 引擎资源入口统一与释放零盲等
 
-- **桥侧观测**（ridge/src/index.mjs）：/api/engines/stats 优先取 	itleStore 自定义标题（回落 .jsonl 首条摘要），sessionFile 兜底取 claimedSessionFile，并增量返回 isCustomTitle、sseCount、cwd。
+- **桥侧观测**（bridge/src/index.mjs）：/api/engines/stats 优先取 	itleStore 自定义标题（回落 .jsonl 首条摘要），sessionFile 兜底取 claimedSessionFile，并增量返回 isCustomTitle、sseCount、cwd。
 - **统一纯函数与动作**（web/src/engines-ui.js）：顶栏 #engines 浮层、满池引导 #capacity-modal 与「资源」面板共用同一套排序（  标签页已关且非流式 → 1 其它标签页/后台流式 → 2 当前页列）与释放广播（BroadcastChannel("pi-shell-engines") + localStorage 兜底）。
 - **零盲等唤醒**：释放后立即清除本地阻塞并触发重认领（本页释放 / 跨标签页广播 / 页面切回可见 / health 看到空位）；已释放列发起新会话/打开会话前先 claim，不再误报忙碌或请求 404 的 session/view。
 
@@ -800,7 +800,7 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 
 ### 22.3 Windows 任务运行防休眠
 
-- 模块：ridge/src/wake-lock.mjs（零第三方依赖），仅在 process.platform === "win32" 且未设 PI_SHELL_WAKE_LOCK=0 时启用。
+- 模块：bridge/src/wake-lock.mjs（零第三方依赖），仅在 process.platform === "win32" 且未设 PI_SHELL_WAKE_LOCK=0 时启用。
 - **激活条件**：countActiveEngines() 仅统计 streaming / starting / usy 引擎，**idlePolicy=never 的闲置引擎不占锁**。
 - **零孤儿与省电边界**：按需拉起单个隐藏 PowerShell 进程，调用 SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED = 0x80000001)，**严禁传 ES_DISPLAY_REQUIRED（ x00000002）** 以允许熄屏锁屏；辅助进程阻塞在 [Console]::In.ReadLine()，桥空闲去抖（PI_SHELL_WAKE_LOCK_DELAY_MS 默认 5000ms）或桥崩溃/被杀造成 stdin EOF 时，在 inally 中调用 SetThreadExecutionState(0x80000000) 并退出。
 - **可见性**：/api/health 与 /api/engines/stats 增量返回 wakeLock 快照；web/src/main.js 的 #engines.title 与 scripts/tray-pi-shell.ps1（遵守 NotifyIcon.Text 63 字符上限）展示防休眠状态。
@@ -885,13 +885,19 @@ POST /api/fs/pick-dir               本机原生文件夹弹窗（只有 loopbac
 ### 24.6 Android PWA、消息推送、快速跳轮与移动增强（v2.2.0）
 
 - **PWA 静态资产**：web/manifest.webmanifest、三档自适应图标（icon-192 / icon-512 / icon-maskable-512）与最小 web/sw.js（仅处理同源非 /api/ GET 网络优先，离线导航兜底）。
-- **后端新增端点与模块**：GET /api/file/raw（32MiB 工作区沙箱直出）、GET/POST /api/notifications/config、POST /api/notifications/test 与 ridge/src/webhook-notify.mjs（企微/飞书/钉钉/Bark/通用 JSON Webhook + 深链接）。
+- **后端新增端点与模块**：GET /api/file/raw（32MiB 工作区沙箱直出）、GET/POST /api/notifications/config、POST /api/notifications/test 与 bridge/src/webhook-notify.mjs（企微/飞书/钉钉/Bark/通用 JSON Webhook + 深链接）。
 - **前端新增模块**：web/src/turn-nav.js（双端跳轮 + Alt+↑/↓）、web/src/notify-ui.js、web/src/mobile.css / web/src/mobile.js（PWA 引导、全屏草稿纸、长消息折叠、智能文件查看与软换行）。
 
 ### 24.7 通用会话模型一致性守卫、串行切换与文件直开（v2.2.0）
 
-- **单引擎串行会话切换（ridge/src/session-open-coordinator.mjs）**：所有 switch_session 入口收口至 ttachCoordinator.runSwitch()，同一引擎最多 1 个切换在飞，同目标复用等待。
-- **通用模型核对与追回（ridge/src/session-model-guard.mjs）**：零特定 provider/扩展硬编码。切换前解析期望模型，切换后比对并最多重试 1 次 set_model 追回；失败时记录并广播 session_model_fallback、保护原期望模型不被覆写。
+- **单引擎串行会话切换（bridge/src/session-open-coordinator.mjs）**：所有 switch_session 入口收口至 attachCoordinator.runSwitch()，同一引擎最多 1 个切换在飞，同目标复用等待。
+- **通用模型核对与追回（bridge/src/session-model-guard.mjs）**：零特定 provider/扩展硬编码。切换前解析期望模型，切换后比对并最多重试 1 次 set_model 追回；失败时记录并广播 session_model_fallback、保护原期望模型不被覆写。
 - **前端回退保护与防盲跑（web/src/column.js / web/src/main.js）**：回退态禁止覆盖 c.wantModel，.col-status 显示醒目告警条，点击发送弹出一次确认；思考级别变更不误清告警，会话复用透传回退态。
-- **可观测性（ridge/src/index.mjs / ridge/src/rpc.mjs）**：extension_error 记录 extensionPath、event 与截断 error 摘要；stderr 命中 Could not restore model 记录 pi_model_fallback_stderr。
-- **本地文件打开、模型徽标与 Markdown 列表（ridge/src/file-open.mjs / web/src/markdown.js）**：本机回环支持通过系统默认应用打开文件链接；对话流与两行会话树展示模型徽标；递归解析松散/嵌套列表并保留 <ol start>。
+- **可观测性（bridge/src/index.mjs / bridge/src/rpc.mjs）**：extension_error 记录 extensionPath、event 与截断 error 摘要；stderr 命中 Could not restore model 记录 pi_model_fallback_stderr。
+- **本地文件打开、模型徽标与 Markdown 列表（bridge/src/file-open.mjs / web/src/markdown.js）**：本机回环支持通过系统默认应用打开文件链接；对话流与两行会话树展示模型徽标；递归解析松散/嵌套列表并保留 <ol start>。
+
+### 24.8 新建会话串行化、重启期拦截与侧栏即时同步（v2.2.1）
+
+- **桥端全程重启锁与串行化（bridge/src/index.mjs）**：handleNewSession 在跨目录重启与 new_session 全程保持 engine.extra.restarting = true、递增 attachToken 并经 attachCoordinator.runSwitch 串行化；handleSessionOpen 在入口及异步读盘前后拦截 restarting 返回 503 PI_NOT_READY；bridge_state 帧透出 restarting 标志并在收尾补发权威状态。
+- **前端防误恢复、漂移拦截与列表同步（web/src/column.js）**：needsRestore / maybeAutoRestore / backfill / authoritativeReload / resync 在 cwdPending 或 engineRestarting 时短路；createSession 递增 openSeq、清掉 restoreCheckTimer、写入 bridgeSessionId 并立即静默刷新侧栏列表；空新会话遇到异常 session_attached 记录 bridgeDriftFile 并在发送前硬拦截。
+- **回归测试**：bridge/test/new-session-race.test.mjs 覆盖跨目录重启并发 open 拦截、同目录在途慢 switch_session 串行作废与前端契约断言。
