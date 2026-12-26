@@ -50,7 +50,7 @@ if ($cmd) {
       (Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'),
       (Join-Path $env:LOCALAPPDATA 'Tailscale\tailscale.exe')
     )) {
-    if ($candidate -and (Test-Path $candidate)) { $ts = $candidate; break }
+    if ($candidate -and (Test-Path -LiteralPath $candidate)) { $ts = $candidate; break }
   }
 }
 
@@ -115,10 +115,10 @@ if ($rule) {
   Line "      如果手机 curl/浏览器打不通、而本机 curl 100.x 正常，才需要下面这条规则。"
 }
 
-$profile = $null
-try { $profile = Get-NetFirewallProfile -Profile Private -ErrorAction SilentlyContinue } catch { $profile = $null }
-if ($profile) {
-  Line "Private 配置文件入站默认动作 : $($profile.DefaultInboundAction)（DefaultInboundAction=Block 时，未放行端口会被丢弃）"
+$fwProfile = $null
+try { $fwProfile = Get-NetFirewallProfile -Profile Private -ErrorAction SilentlyContinue } catch { $fwProfile = $null }
+if ($fwProfile) {
+  Line "Private 配置文件入站默认动作 : $($fwProfile.DefaultInboundAction)（DefaultInboundAction=Block 时，未放行端口会被丢弃）"
 }
 
 if ($Apply) {
