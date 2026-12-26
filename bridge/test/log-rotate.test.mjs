@@ -8,6 +8,7 @@ import {
   DEFAULT_KEEP,
   DEFAULT_MAX_MB,
   appendWithRotation,
+  createBufferedLogger,
   formatBytes,
   formatRotationLine,
   maxBytesFor,
@@ -181,6 +182,55 @@ test("异步入口同文件串行：并发调用不会产生多余历史", async
   assert.deepEqual(actions, ["none", "rotated"]);
   assert.deepEqual(rotatedFiles(dir), ["bridge.log.1"]);
   assert.match(fs.readFileSync(file, "utf8"), /log_rotated/);
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+});
+
+test("缓冲日志器：极小阈值轮转期间并发 write(sync)/flush/flushSync 严格保序零丢零重", async () => {
+  const dir = tmpDir("buffered-rotate-race");
+  const file = path.join(dir, "bridge.log");
+  const logger = createBufferedLogger(file, { maxMB: 0.00001, keep: 20, flushMs: 5 });
+  logger.write("seq=1");
+  const p1 = logger.flush();
+  logger.write("seq=2", { sync: true });
+  logger.write("seq=3");
+  const p2 = logger.flush();
+  logger.write("seq=4", { sync: true });
+  await Promise.all([p1, p2]);
+  logger.flushSync();
+
+  const archives = fs
+    .readdirSync(dir)
+    .map((name) => {
+      const hit = /^bridge\.log\.(\d+)$/.exec(name);
+      return hit ? { file: path.join(dir, name), index: Number(hit[1]) } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.index - a.index);
+  assert.ok(archives.length >= 1, "极小阈值应触发轮转生成归档文件");
+  const ordered = [...archives.map((item) => item.file), file];
+  const seqs = [];
+  for (const f of ordered) {
+    if (!fs.existsSync(f)) continue;
+    for (const line of fs.readFileSync(f, "utf8").split(/\r?\n/)) {
+      const hit = /seq=(\d+)/.exec(line);
+      if (hit) seqs.push(Number(hit[1]));
+    }
+  }
+  assert.deepEqual(seqs, [1, 2, 3, 4]);
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+});
+
+test("缓冲日志器：flush() 后再 write+flushSync()，先入队批次先落盘", async () => {
+  const dir = tmpDir("buffered-order");
+  const file = path.join(dir, "bridge.log");
+  const logger = createBufferedLogger(file, { maxMB: 5, keep: 5, flushMs: 50 });
+  logger.write("alpha");
+  const pending = logger.flush();
+  logger.write("beta", { sync: true });
+  await pending;
+  logger.flushSync();
+  const lines = fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean);
+  assert.deepEqual(lines, ["alpha", "beta"]);
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 });
 

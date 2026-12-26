@@ -64,7 +64,7 @@ export function isAgyModel(model) {
   const text = typeof model === "string"
     ? model
     : `${model?.provider ?? ""} ${model?.id ?? ""} ${model?.api ?? ""}`;
-  return /(?:^|[\s/])ext-provider(?:-acp)?(?:$|[\s/:-])/i.test(text);
+  return /(?:^|[\s/])extProvider(?:-acp)?(?:$|[\s/:-])/i.test(text);
 }
 
 export function apiFetch(clientId, url, init = {}) {

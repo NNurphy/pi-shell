@@ -130,7 +130,7 @@ test("W4d engine_health 是桥的结论帧，不算数据帧（不能靠它清�
 test("W5 v2.0 长等待防误报：ping 属于控制帧，SSE 传输存活时（transportSilentMs<=阈值）绝不误触发重连", () => {
   assert.equal(CONTROL_FRAME_TYPES.has("ping"), true);
   assert.equal(isDataFrame({ type: "ping", ts: T0 }), false);
-  // 场景：ext-provider-wait 定时唤醒 / 长 bash / 慢思考：无数据帧 60s，但 15s SSE ping 持续到达（transportSilentMs=8s）
+  // 场景：extProvider-wait 定时唤醒 / 长 bash / 慢思考：无数据帧 60s，但 15s SSE ping 持续到达（transportSilentMs=8s）
   const alive = evaluateTransport({
     streamingFromHealth: true,
     bridgeSilentMs: 12000,

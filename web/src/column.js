@@ -391,13 +391,13 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
 
   function syncBehaviorOptions() {
     if (!el.behavior) return;
-    const ext-provider = isAgyModel(c.model || c.lastSessionState?.model || c.wantModel);
+    const noSteer = isAgyModel(c.model || c.lastSessionState?.model || c.wantModel);
     const steerOpt = el.behavior.querySelector?.('option[value="steer"]');
     if (steerOpt) {
-      steerOpt.hidden = ext-provider;
-      steerOpt.disabled = ext-provider;
+      steerOpt.hidden = noSteer;
+      steerOpt.disabled = noSteer;
     }
-    if (ext-provider && el.behavior.value === "steer") el.behavior.value = "followUp";
+    if (noSteer && el.behavior.value === "steer") el.behavior.value = "followUp";
   }
 
   function effectiveStreamingBehavior(raw) {
@@ -426,14 +426,21 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     el.send.setAttribute("aria-label", isSteer ? "插入发送" : "排队发送");
   }
 
+  const isBusyState = (st = c.state) => st === "streaming" || st === "compacting";
+
   function applyComposerState() {
     syncAllUserActions();
-    if (c.released) { el.send.disabled = el.abort.disabled = el.behavior.hidden = true; el.form.dataset.streaming = "false"; syncSendButtonLabel(false); el.input.placeholder = "引擎已释放：从左侧重新打开会话即可恢复"; return; }
+    if (c.released) { el.send.disabled = el.abort.disabled = el.behavior.hidden = true; el.form.dataset.streaming = "false"; el.form.dataset.compacting = "false"; syncSendButtonLabel(false); el.input.placeholder = "引擎已释放：从左侧重新打开会话即可恢复"; return; }
     const canSend = c.attachState === "attached" || c.attachState === "idle";
     const streaming = c.state === "streaming";
-    el.send.disabled = !canSend || ["starting", "failed", "stopping"].includes(c.state);
-    el.abort.disabled = el.behavior.hidden = !streaming;
-    el.form.dataset.streaming = streaming ? "true" : "false";
+    const compacting = c.state === "compacting";
+    const abortable = streaming || compacting;
+    el.send.disabled = !canSend || compacting || ["starting", "failed", "stopping"].includes(c.state);
+    el.abort.disabled = !abortable;
+    el.behavior.hidden = !streaming;
+    el.form.dataset.streaming = abortable ? "true" : "false";
+    el.form.dataset.compacting = compacting ? "true" : "false";
+    el.abort.title = compacting ? "中止上下文压缩（Esc）" : "中止本轮（Esc）";
     syncBehaviorOptions();
     syncSendButtonLabel(streaming);
     const defaultPlaceholder = () => (
@@ -441,7 +448,13 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         ? (el.input.dataset.mobilePlaceholder || INPUT_PLACEHOLDER)
         : (el.input.dataset.desktopPlaceholder || INPUT_PLACEHOLDER)
     );
-    el.input.placeholder = !canSend ? "只读浏览中：等待接管完成或重试…" : planModeVisible() ? PLAN_PLACEHOLDER : defaultPlaceholder();
+    el.input.placeholder = !canSend
+      ? "只读浏览中：等待接管完成或重试…"
+      : compacting
+        ? "正在压缩上下文…可点「中止」或按 Esc 取消"
+        : planModeVisible()
+          ? PLAN_PLACEHOLDER
+          : defaultPlaceholder();
   }
 
   el.behavior?.addEventListener("change", () => syncSendButtonLabel(c.state === "streaming"));
@@ -481,7 +494,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   }
 
   c.requestOpen = async (session) => {
-    if (c.state !== "streaming") return c.openSession(session);
+    if (!isBusyState()) return c.openSession(session);
     const ok = await shell.confirm("当前回答正在生成，切换会话会中止它（这一轮未落盘的部分不会保留）。继续？", { title: "切换会话", confirmText: "继续", cancelText: "取消" });
     return ok ? c.openSession(session) : undefined;
   };
@@ -511,7 +524,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         c.released = false;
         c.claimPending = false;
         c.showNotice("");
-        c.paintStatus({ state: data?.state?.isStreaming ? "streaming" : "idle" });
+        c.paintStatus({ state: data?.state?.isCompacting ? "compacting" : data?.state?.isStreaming ? "streaming" : "idle" });
         c.connect();
       }
       Object.assign(c, {
@@ -1222,8 +1235,17 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     if (pi && Array.isArray(pi.mcp)) c.mcp = [...pi.mcp];
     if (next) {
       c.state = next;
-      if (next === "streaming" && c.streamStartedAt == null) c.streamStartedAt = Date.now();
-      if (next !== "streaming") c.streamStartedAt = null;
+      if (isBusyState(next) && c.streamStartedAt == null) c.streamStartedAt = Date.now();
+      if (!isBusyState(next)) c.streamStartedAt = null;
+      if (next === "compacting") {
+        if (el.notice?.dataset.kind !== "error") {
+          c.showNotice("正在压缩上下文…可随时点「中止」或按 Esc 取消", "info");
+          c._compactingNotice = true;
+        }
+      } else if (c._compactingNotice) {
+        c._compactingNotice = false;
+        if (el.notice?.dataset.kind !== "error") c.showNotice("");
+      }
     }
     applyComposerState();
     applySessionState(session);
@@ -1343,7 +1365,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     if (c.released) return;
     const wd = c.watchdog.state(), now = Date.now(), sseSilentMs = wd.lastDataAt ? Math.max(0, now - wd.lastDataAt) : 0;
     const transportSilentMs = wd.lastTransportAt ? Math.max(0, now - wd.lastTransportAt) : sseSilentMs;
-    const verdict = evaluateTransport({ streamingFromHealth: c.healthRow?.state === "streaming", bridgeSilentMs: c.healthRow?.silentMs, sseSilentMs, transportSilentMs, sseSilentThresholdMs: wd.idleMs });
+    const verdict = evaluateTransport({ streamingFromHealth: isBusyState(c.healthRow?.state), bridgeSilentMs: c.healthRow?.silentMs, sseSilentMs, transportSilentMs, sseSilentThresholdMs: wd.idleMs });
     const nextTick = (reason, bump = 0) => { c.watchdogDebug = { fired: c.watchdogDebug.fired + bump, lastSilentMs: sseSilentMs, lastReason: reason }; c.watchdogTimer = setTimeout(watchdogTick, 2000); };
     if (verdict.mode === "bridge" && transportSilentMs <= wd.idleMs) return nextTick("none");
     if (verdict.mode === "none" || c.recoveryPending || c.recovering) return nextTick(verdict.mode);
@@ -1450,7 +1472,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   c.needsRestore = needsRestore;
 
   function maybeAutoRestore(reason) {
-    if (c.cwdPending || c.engineRestarting || (c.branchSwitching || 0) > 0 || !needsRestore() || c.restoreTriedFor === c.sessionPath || ["starting", "not_started", "streaming"].includes(c.state)) return false;
+    if (c.cwdPending || c.engineRestarting || (c.branchSwitching || 0) > 0 || !needsRestore() || c.restoreTriedFor === c.sessionPath || ["starting", "not_started", "streaming", "compacting"].includes(c.state)) return false;
     c.restoreTriedFor = c.sessionPath;
     c.restoreAttempts += 1;
     void restoreSession(reason);
@@ -1582,7 +1604,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
         if (c.restoreCheckPending) { c.restoreCheckPending = false; clearTimeout(c.restoreCheckTimer); c.restoreCheckTimer = null; }
         maybeAutoRestore("bridge-state");
         const st = frame.pi?.state ?? frame.to ?? null;
-        if (c.needsAuthoritativeReload && st && st !== "streaming") void authoritativeReload("reconnect-idle");
+        if (c.needsAuthoritativeReload && st && !isBusyState(st)) void authoritativeReload("reconnect-idle");
         return;
       }
       if (frame.type === "session_model_fallback") {
@@ -1650,6 +1672,42 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
       if (frame.type === "extension_ui_request") return c.handleExtRequest(frame);
       if (frame.type === "rpc_reconciled") {
         if (frame.ok === true) { if (/504|超时/.test(String(el.notice?.textContent ?? ""))) c.showNotice(""); c.refreshStats?.(); shell.syncHeaderFromSession?.(c, { delay: 0 }); }
+        return;
+      }
+      if (frame.type === "compaction_start") {
+        c.state = "compacting";
+        if (c.streamStartedAt == null) c.streamStartedAt = Date.now();
+        c._compactingNotice = true;
+        c.showNotice("正在压缩上下文…可随时点「中止」或按 Esc 取消", "info");
+        applyComposerState();
+        shell.columnUpdated(c);
+        const { changed } = c.transcript.apply(frame);
+        flushLivePaint();
+        paintLive(c.transcript.items, changed);
+        return;
+      }
+      if (frame.type === "compaction_end") {
+        if (c._compactingNotice) {
+          c._compactingNotice = false;
+          c.showNotice("");
+        }
+        if (frame.aborted === true) {
+          shell.toast?.("已中止上下文压缩", "info");
+        } else if (frame.errorMessage) {
+          c.showNotice(`上下文压缩失败：${frame.errorMessage}`, true);
+        } else {
+          shell.toast?.("上下文压缩完成", "info");
+          c.refreshStats?.();
+        }
+        if (c.state === "compacting") {
+          c.state = c.lastSessionState?.isStreaming ? "streaming" : "idle";
+          if (!isBusyState(c.state)) c.streamStartedAt = null;
+          applyComposerState();
+          shell.columnUpdated(c);
+        }
+        const { changed } = c.transcript.apply(frame);
+        flushLivePaint();
+        paintLive(c.transcript.items, changed);
         return;
       }
       if (frame.type === "message_update" && frame.assistantMessageEvent?.type === "text_delta") { c.deltaCount += 1; if (c.firstDeltaAt == null) c.firstDeltaAt = performance.now(); }
@@ -1845,6 +1903,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     };
     try { return await deliver(); }
     catch (err) {
+      if (err.status === 409 && (err.payload?.error?.code === "COMPACTING" || err.code === "COMPACTING")) { dropLocalBubble(bubble); onBusyReject?.(); shell.toast?.("正在压缩上下文，请稍候完成或点「中止」取消", "warning"); return false; }
       if (err.status === 409 && err.payload?.code === "COMMAND_BUSY") { dropLocalBubble(bubble); onBusyReject?.(); shell.toast?.(err.payload?.message || "正在跑，先中止再执行这条命令", "warning"); return false; }
       if (err.status === 504) { c.showNotice(shell.modalOpen() ? "扩展命令正在等待你的输入（回执超时属预期，对话框仍在）" : "命令回执超时（504）：pi 可能仍在处理，请不要重复发送；等待事件流更新。", true); return true; }
       if (err.status === 503) { c.showNotice("pi 未就绪（503）：正在重启或已停止。", true); return false; }
@@ -1899,12 +1958,17 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   };
 
   c.abort = async () => {
+    const compacting = c.state === "compacting";
+    if (!compacting) {
+      try {
+        const cleared = await c.postJson("/api/clear-queue"), restored = [...(cleared?.steering ?? []), ...(cleared?.followUp ?? [])].join("\n");
+        if (restored) { el.input.value = [el.input.value, restored].filter(Boolean).join("\n"); autoGrowInput(); shell.toast("已清空队列并把内容放回输入框"); }
+      } catch (err) { console.warn("clear_queue failed", err); }
+    }
     try {
-      const cleared = await c.postJson("/api/clear-queue"), restored = [...(cleared?.steering ?? []), ...(cleared?.followUp ?? [])].join("\n");
-      if (restored) { el.input.value = [el.input.value, restored].filter(Boolean).join("\n"); autoGrowInput(); shell.toast("已清空队列并把内容放回输入框"); }
-    } catch (err) { console.warn("clear_queue failed", err); }
-    try { await c.postJson("/api/abort"); shell.toast?.("已中止（pi 会执行完队列里剩余的已排队消息）", "info"); }
-    catch (err) { shell.toast?.(`中止失败：${err.message}`, "error"); }
+      await c.postJson("/api/abort");
+      shell.toast?.(compacting ? "已发送中止压缩请求" : "已中止（pi 会执行完队列里剩余的已排队消息）", "info");
+    } catch (err) { shell.toast?.(`中止失败：${err.message}`, "error"); }
   };
 
   el.form.addEventListener("submit", (ev) => { ev.preventDefault(); c.submitPrompt(effectiveStreamingBehavior()); });
@@ -1912,7 +1976,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
   // ============================ User Message Actions ============================
   const userActions = new WeakMap();
   let editState = null;
-  function actionBlockReason() { return c.released || !(c.attachState === "attached" || c.attachState === "idle") ? "会话未接管" : c.state === "streaming" ? "正在跑，先中止" : ""; }
+  function actionBlockReason() { return c.released || !(c.attachState === "attached" || c.attachState === "idle") ? "会话未接管" : isBusyState() ? "正在跑，先中止" : ""; }
   function actionButton(kind, label, iconName) { const b = mkBtn(`msg-act msg-act-${kind}`, null, `msg-${kind}`, null, { "aria-label": label, title: label }); b.appendChild(xIcon(iconName)); return b; }
 
   function syncUserActionState(node) {
@@ -2400,7 +2464,7 @@ export function createColumn({ key, clientId: initialClientId, root, shell }) {
     el.root.dataset.client = c.clientId;
   };
 
-  c.refreshHeadStreaming = () => { el.root.dataset.streaming = c.state === "streaming" ? "true" : "false"; };
+  c.refreshHeadStreaming = () => { el.root.dataset.streaming = isBusyState() ? "true" : "false"; };
   c.focus = () => { el.input.focus(); };
   c.paintAttachments = paintAttachments;
   c.getDraftValue = () => el.input?.value ?? "";

@@ -222,6 +222,7 @@ writeModelsStore();
 
 let entries = Array.isArray(envState.entries) ? envState.entries.slice() : [];
 let streaming = false;
+let compacting = false;
 let paused = false;
 let muted = false;
 let accText = "";
@@ -409,6 +410,11 @@ function startPrompt(messageText) {
 }
 
 function abortRound() {
+  const wasCompacting = compacting;
+  if (wasCompacting) {
+    compacting = false;
+    out({ type: "compaction_end", reason: "auto", aborted: true, willRetry: false });
+  }
   const wasStreaming = streaming;
   resetStream();
   if (wasStreaming) {
@@ -416,8 +422,8 @@ function abortRound() {
     out({ type: "agent_end" });
   }
   out({ type: "agent_settled", aborted: true });
-  debug("aborted", { wasStreaming });
-  return wasStreaming;
+  debug("aborted", { wasStreaming, wasCompacting });
+  return wasStreaming || wasCompacting;
 }
 
 function applyControl(op) {
@@ -503,6 +509,26 @@ function applyControl(op) {
       paused = false;
       debug("resumed");
       return;
+    case "compaction_start": {
+      compacting = true;
+      const reason = typeof op.reason === "string" && op.reason ? op.reason : "threshold";
+      out({ type: "compaction_start", reason });
+      debug("emitted_compaction_start", { reason });
+      return;
+    }
+    case "compaction_end": {
+      compacting = false;
+      const frame = {
+        type: "compaction_end",
+        reason: typeof op.reason === "string" && op.reason ? op.reason : "threshold",
+        aborted: op.aborted === true,
+        willRetry: op.willRetry === true,
+      };
+      if (typeof op.errorMessage === "string" && op.errorMessage) frame.errorMessage = op.errorMessage;
+      out(frame);
+      debug("emitted_compaction_end", { aborted: frame.aborted, hasError: Boolean(frame.errorMessage) });
+      return;
+    }
     case "mute":
       // #70：此后不再回应任何请求（连 response 都不回），但进程还活着 = 假活引擎。
       // 新起的进程不受影响（muted 是进程内状态），所以桥重启该列后能自愈。
@@ -637,6 +663,7 @@ function handleLine(line) {
         sessionFile: state.sessionFile,
         cwd: state.cwd,
         isStreaming: streaming,
+        isCompacting: compacting,
         thinkingLevel: state.thinkingLevel,
         model: state.model,
         queue: { steering: [], followUp: [] },

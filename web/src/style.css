@@ -183,6 +183,8 @@ body:not([data-engine="idle"]) .state-dot { display: none; }
 .state[data-state="idle"]::before { background: var(--success); }
 .state[data-state="streaming"] { color: var(--accent-ink); background: var(--accent-soft); }
 .state[data-state="streaming"]::before { background: var(--accent); }
+.state[data-state="compacting"] { color: var(--warning); background: color-mix(in srgb, var(--warning) 16%, transparent); }
+.state[data-state="compacting"]::before { background: var(--warning); }
 .state[data-state="starting"], .state[data-state="not_started"], .state[data-state="stopping"] {
   color: var(--warning);
 }

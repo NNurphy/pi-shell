@@ -457,16 +457,30 @@ $script:currentIconPath = ''
 function Update-TrayIconFromTheme {
   try {
     $light = $true
-    $v = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction Stop).AppsUseLightTheme
-    if ($v -eq 0) { $light = $false }
+    $prop = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction SilentlyContinue
+    if ($null -ne $prop -and $null -ne $prop.AppsUseLightTheme) {
+      if ([int]$prop.AppsUseLightTheme -eq 0) { $light = $false }
+    }
     $path = if ($light) { $IconLight } else { $IconDark }
     if ($script:currentIconPath -ne $path) {
-      $old = $script:notifyIcon.Icon
-      $script:notifyIcon.Icon = New-Object System.Drawing.Icon($path)
-      if ($old) { $old.Dispose() }
-      $script:currentIconPath = $path
+      if (Test-Path -LiteralPath $path) {
+        $old = $script:notifyIcon.Icon
+        $script:notifyIcon.Icon = New-Object System.Drawing.Icon($path)
+        if ($old -and $old -ne [System.Drawing.SystemIcons]::Application) { $old.Dispose() }
+        $script:currentIconPath = $path
+      } else {
+        Log "theme icon missing: $path"
+        if (-not $script:notifyIcon.Icon) {
+          $script:notifyIcon.Icon = [System.Drawing.SystemIcons]::Application
+        }
+      }
     }
-  } catch { Log "theme icon switch failed: $($_.Exception.Message)" }
+  } catch {
+    Log "theme icon switch failed: $($_.Exception.Message)"
+    if (-not $script:notifyIcon.Icon) {
+      $script:notifyIcon.Icon = [System.Drawing.SystemIcons]::Application
+    }
+  }
 }
 Update-TrayIconFromTheme
 $script:notifyIcon.Text = 'pi-shell · 启动中'
@@ -618,6 +632,7 @@ Log "tray running pid=$PID port=$Port"
 try { [System.Windows.Forms.Application]::Run() }
 finally {
   $timer.Stop(); $timer.Dispose()
+  try { if ($menu) { $menu.Dispose() } } catch { }
   try { $pollPs.Stop(); $pollPs.Dispose(); $pollRs.Close(); $pollRs.Dispose() } catch { }
   try { $script:notifyIcon.Visible = $false; $script:notifyIcon.Dispose() } catch { }
 }

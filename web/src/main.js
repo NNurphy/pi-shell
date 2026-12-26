@@ -199,7 +199,7 @@ let lastPiVersion = "";
 let healthMaxEngines = 0;
 let fileOpenAvailable = null;
 const STATE_LABELS = {
-  not_started: "未启动", starting: "启动中…", idle: "空闲", streaming: "运行中",
+  not_started: "未启动", starting: "启动中…", idle: "空闲", streaming: "运行中", compacting: "正在压缩上下文",
   crashed: "已崩溃，等待重启", failed: "重启超限（请重启服务）", stopping: "停止中",
 };
 
@@ -1426,7 +1426,11 @@ function columnUpdated(c) {
   syncSplitButtons();
   const active = activeColumn();
   if (!active || (c && c !== active)) return;
-  els.state.textContent = active.state === "streaming" ? `streaming ${fmtElapsed(active.streamStartedAt)}` : active.state;
+  els.state.textContent = active.state === "streaming"
+    ? `streaming ${fmtElapsed(active.streamStartedAt)}`
+    : active.state === "compacting"
+      ? `压缩中 ${fmtElapsed(active.streamStartedAt)}`
+      : active.state;
   els.state.dataset.state = active.state;
   els.state.title = STATE_LABELS[active.state] ?? active.state;
   document.body.dataset.engine = active.state;
@@ -1484,7 +1488,7 @@ function buildSwitcher() {
     const col = columns.find((c) => c.key === btn.dataset.colKey);
     if (!col) continue;
     btn.setAttribute("aria-selected", col.key === activeKey ? "true" : "false");
-    btn.dataset.streaming = col.state === "streaming" ? "true" : "false";
+    btn.dataset.streaming = (col.state === "streaming" || col.state === "compacting") ? "true" : "false";
     btn.dataset.state = col.state === "failed" ? "error" : col.state;
   }
 }
@@ -1628,7 +1632,7 @@ async function addColumn() {
 async function closeColumn(col, { confirm = true } = {}) {
   if (!col) return false;
   if (columns.length <= 1) { showNotice("至少保留 1 列", true); return false; }
-  if (confirm && col.state === "streaming") {
+  if (confirm && (col.state === "streaming" || col.state === "compacting")) {
     const ok = await confirmModal(
       "该列正在生成回答。关闭不会中止它，会继续在后台运行；回来打开这条会话就能看到继续生长/最终的结果。继续？",
       { title: "关闭列", confirmText: "关闭", cancelText: "取消" },
@@ -1687,7 +1691,7 @@ document.addEventListener("keydown", (ev) => {
     const colWithPanel = columns.find((c) => c.commandPanelOpen());
     if (colWithPanel) { ev.preventDefault(); colWithPanel.closeCommandPanel(); return; }
     if (panels.handleEscape()) { ev.preventDefault(); return; }
-    if (activeColumn()?.state !== "streaming" && toaster.closeTop()) { ev.preventDefault(); return; }
+    if (activeColumn()?.state !== "streaming" && activeColumn()?.state !== "compacting" && toaster.closeTop()) { ev.preventDefault(); return; }
     const editingCol = columns.find((c) => c.isEditing?.() === true);
     if (editingCol) { ev.preventDefault(); editingCol.cancelEdit(); return; }
     ev.preventDefault();
@@ -1732,7 +1736,7 @@ let healthTimer = null;
 
 function scheduleHealthPoll() {
   clearTimeout(healthTimer);
-  const busy = columns.some((c) => c.state === "streaming" || c.bridgeDownWaiting);
+  const busy = columns.some((c) => c.state === "streaming" || c.state === "compacting" || c.bridgeDownWaiting);
   healthTimer = setTimeout(() => void pollHealth(), document.hidden && !busy ? HEALTH_HIDDEN_MS : HEALTH_VISIBLE_MS);
 }
 
@@ -1801,8 +1805,9 @@ async function pollHealth() {
 function tickStreamingClock() {
   if (document.hidden) return;
   const col = activeColumn();
-  if (!col || col.state !== "streaming") return;
-  els.state.textContent = `streaming ${fmtElapsed(col.streamStartedAt)}`;
+  if (!col) return;
+  if (col.state === "streaming") els.state.textContent = `streaming ${fmtElapsed(col.streamStartedAt)}`;
+  else if (col.state === "compacting") els.state.textContent = `压缩中 ${fmtElapsed(col.streamStartedAt)}`;
 }
 
 let deepLinkSession = (() => {

@@ -126,6 +126,7 @@ export class EnginePool {
       engine.detachedAt != null &&
       engine.sseCount() === 0 &&
       engine.state !== "streaming" &&
+      engine.state !== "compacting" &&
       !engine.busy &&
       !engine.pinned &&
       now - engine.detachedAt > this.detachIdleMs,
@@ -137,7 +138,7 @@ export class EnginePool {
     if (engine.pinned) return true;
     if (engine.state === "stopping") return false;
     if (engine.busy) return true;
-    if (engine.state === "streaming") return !this.pinExpired(engine, now);
+    if (engine.state === "streaming" || engine.state === "compacting") return !this.pinExpired(engine, now);
     if (this.isDetachedExpired(engine, now)) return false;
     if (engine.sseCount() > 0 || this.idlePolicy === "never") return true;
     return now - engine.lastSeenAt <= this.idleMs;
@@ -225,7 +226,7 @@ export class EnginePool {
     };
     for (const engine of this.list()) {
       if (engine.state === "stopping" || engine.pinned || engine.busy) continue;
-      if (engine.state === "streaming") {
+      if (engine.state === "streaming" || engine.state === "compacting") {
         if (!this.pinExpired(engine, now)) continue;
         this.log("warn", "engine_pin_expired", { id: engine.id, streamingMs: now - this.pinSince(engine), maxPinMs: this.maxPinMs });
         collect(engine, "pin-expired");

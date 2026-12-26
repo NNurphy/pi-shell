@@ -7,6 +7,7 @@ export function createTranscript() {
   const textBlocks = new Map();
   const textOrder = [];
   let thinkingItem = null;
+  let compactingItem = null;
   const toolsById = new Map();
   const toolItems = new Map();
   const touch = new Set();
@@ -152,6 +153,35 @@ export function createTranscript() {
           touch.add(item);
           if (id) toolsById.delete(id);
         }
+      } else if (type === "compaction_start") {
+        const reason = String(event.reason || "auto");
+        const text = reason === "manual"
+          ? "正在手动压缩上下文…"
+          : reason === "overflow"
+            ? "上下文溢出，正在自动压缩…"
+            : "正在自动压缩上下文…";
+        if (compactingItem && items.includes(compactingItem)) {
+          compactingItem.text = text;
+          compactingItem.compacting = true;
+          if (compactingItem.startedAt == null) compactingItem.startedAt = performance.now();
+          touch.add(compactingItem);
+        } else {
+          compactingItem = add("notice", text, { compacting: true, startedAt: performance.now() });
+        }
+      } else if (type === "compaction_end") {
+        const text = event.aborted === true
+          ? "已中止上下文压缩"
+          : event.errorMessage
+            ? `上下文压缩失败：${event.errorMessage}`
+            : "上下文压缩完成";
+        if (compactingItem && items.includes(compactingItem)) {
+          compactingItem.text = text;
+          compactingItem.compacting = false;
+          touch.add(compactingItem);
+        } else {
+          add("notice", text, { compacting: false });
+        }
+        compactingItem = null;
       }
       return { changed: [...touch] };
     },

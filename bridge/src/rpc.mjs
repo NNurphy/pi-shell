@@ -99,12 +99,14 @@ export class PiRpc extends EventEmitter {
     this._reqSeq = 0;
     this._writeQueue = [];
     this._writing = false;
+    this.compacting = false;
+    this._streaming = false;
   }
 
   snapshot() {
     const starting = this.state === "starting";
     return {
-      pid: this.childPid, state: this.state, starting,
+      pid: this.childPid, state: this.state, starting, compacting: this.compacting === true,
       startingMs: starting && this.handshakeStartedAt ? Math.max(0, Date.now() - this.handshakeStartedAt) : 0,
       handshakeDeadlineMs: this.handshakeDeadlineMs,
     };
@@ -149,6 +151,8 @@ export class PiRpc extends EventEmitter {
   start() {
     if (this.failed || this.stopping || this.child) return;
     const args = this.args();
+    this.compacting = false;
+    this._streaming = false;
     this._setState("starting", { via: "spawn" });
     this.spawnCount += 1;
     this.handshakeStartedAt = Date.now();
@@ -273,6 +277,8 @@ export class PiRpc extends EventEmitter {
   _startSilentTimer(id, entry) {
     if (!entry || entry.fixedTimeout) return;
     clearTimeout(entry.silentTimer);
+    entry.silentTimer = null;
+    if (this.compacting || this._openUiRequests.size > 0) return;
     entry.silentTimer = setTimeout(() => this._timeoutRequest(id, "inactivity"), entry.timeoutMs);
     entry.silentTimer.unref?.();
   }
@@ -288,13 +294,13 @@ export class PiRpc extends EventEmitter {
   _touchActivity(source) {
     this.lastActivityAt = Date.now();
     this.lastActivitySource = source;
-    if (!this._openUiRequests.size) for (const [id, entry] of this._pending) this._startSilentTimer(id, entry);
+    if (!this._openUiRequests.size && !this.compacting) for (const [id, entry] of this._pending) this._startSilentTimer(id, entry);
   }
 
   _timeoutRequest(id, reason) {
     const entry = this._pending.get(id);
     if (!entry) return;
-    if (reason === "inactivity" && this._openUiRequests.size > 0) return void this._startSilentTimer(id, entry);
+    if (reason === "inactivity" && (this._openUiRequests.size > 0 || this.compacting)) return void this._startSilentTimer(id, entry);
     this._pending.delete(id);
     this._clearTimers(entry);
     const now = Date.now();
@@ -382,28 +388,54 @@ export class PiRpc extends EventEmitter {
 
   sendUiResponse(id, fields = {}) {
     const ok = this._write({ type: "extension_ui_response", id, ...fields });
-    if (this._openUiRequests.delete(id) && this._openUiRequests.size === 0) this._resumeSilentTimers();
+    if (this._openUiRequests.delete(id) && this._openUiRequests.size === 0 && !this.compacting) this._resumeSilentTimers();
     this.log(ok ? "info" : "warn", "ext_ui_response", { id, sent: ok });
     return ok;
   }
 
   noteEvent(record) {
     if (this.failed || this.stopping) return;
-    if (record?.type === "agent_start") this._setState("streaming", { via: "agent_start" });
-    else if (record?.type === "agent_settled") this._setState("idle", { via: "agent_settled", aborted: record.aborted === true });
+    if (record?.type === "agent_start") {
+      this._streaming = true;
+      if (!this.compacting) this._setState("streaming", { via: "agent_start" });
+    } else if (record?.type === "agent_settled") {
+      this._streaming = false;
+      if (!this.compacting) this._setState("idle", { via: "agent_settled", aborted: record.aborted === true });
+    } else if (record?.type === "compaction_start") {
+      this.compacting = true;
+      this._pauseSilentTimers();
+      this._setState("compacting", { via: "compaction_start", reason: record.reason ?? null });
+    } else if (record?.type === "compaction_end") {
+      this.compacting = false;
+      if (this._openUiRequests.size === 0) this._resumeSilentTimers();
+      if (record.aborted === true) this._streaming = false;
+      this._setState(this._streaming ? "streaming" : "idle", {
+        via: "compaction_end", reason: record.reason ?? null, aborted: record.aborted === true,
+      });
+    }
   }
 
   noteGetState(data) {
     this.lastGetState = data ?? {};
     if (this.failed || this.stopping) return;
     const isStreaming = this.lastGetState.isStreaming === true;
-    this._setState(isStreaming ? "streaming" : "idle", { via: "get_state", isStreaming });
+    const isCompacting = this.lastGetState.isCompacting === true;
+    this._streaming = isStreaming;
+    this.compacting = isCompacting;
+    if (this.compacting) this._pauseSilentTimers();
+    else if (this._openUiRequests.size === 0) this._resumeSilentTimers();
+    this._setState(isCompacting ? "compacting" : isStreaming ? "streaming" : "idle", { via: "get_state", isStreaming, isCompacting });
   }
 
   notePromptDisposition(disposition) {
     if (this.failed || this.stopping) return;
-    if (disposition === "started" || disposition === "queued") this._setState("streaming", { via: `disposition:${disposition}` });
-    else if (disposition === "handled") this._setState("idle", { via: "disposition:handled" });
+    if (disposition === "started" || disposition === "queued") {
+      this._streaming = true;
+      if (!this.compacting) this._setState("streaming", { via: `disposition:${disposition}` });
+    } else if (disposition === "handled") {
+      this._streaming = false;
+      if (!this.compacting) this._setState("idle", { via: "disposition:handled" });
+    }
   }
 
   _onRecord(record) {
@@ -456,6 +488,8 @@ export class PiRpc extends EventEmitter {
     const pid = this.childPid;
     this._clearHandshakeRetry();
     this.child = this.childPid = null;
+    this.compacting = false;
+    this._streaming = false;
     this._decoder?.reset();
     this._decoder = null;
     this._writeQueue.length = 0;

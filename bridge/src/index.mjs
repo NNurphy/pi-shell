@@ -235,9 +235,9 @@ function createRpc(engine, cwd) {
   });
   engine.extra?.extStatuses?.clear();
   instance.on("state", ({ from, to, pid }) => {
-    if (to === "streaming") {
+    if (to === "streaming" || to === "compacting") {
       engine.noteStreaming();
-      if (!engine.extra.turnStartedAt) {
+      if (to === "streaming" && !engine.extra.turnStartedAt) {
         engine.extra.turnStartedAt = Date.now();
         engine.extra.turnNotified = false;
         engine.extra.lastAssistantText = "";
@@ -505,6 +505,14 @@ function noteSessionForEngine(engine, state = null, cwd = null, opts = {}) {
   if (!clientId) return null;
   const file = typeof state?.sessionFile === "string" && state.sessionFile ? state.sessionFile : null;
   if (!file) { forgetRememberedSession(clientId, "no-session-file"); return null; }
+  try {
+    fs.statSync(file);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      forgetRememberedSession(clientId, "session-not-persisted");
+      return null;
+    }
+  }
   return rememberSession(clientId, file, state, cwd ?? engine.extra?.cwd ?? null, opts);
 }
 
@@ -647,7 +655,7 @@ function broadcast(engine, payload) {
   if (!engine) return null;
   const seq = nextSseSeq(engine);
   const frame = { seq, engine: engine.owner ?? engine.id, ...payload };
-  if (engine.state === "streaming" && !CONTROL_FRAME_TYPES.has(frame?.type)) sseTailOf(engine).push({ seq, payload: frame });
+  if ((engine.state === "streaming" || engine.state === "compacting") && !CONTROL_FRAME_TYPES.has(frame?.type)) sseTailOf(engine).push({ seq, payload: frame });
   const clients = engine?.extra?.sseClients;
   if (clients) for (const res of clients) sseWrite(res, frame);
   return frame;
@@ -693,10 +701,10 @@ const engineSweep = setInterval(() => {
     const removed = pool.sweep();
     if (removed.length) log("info", "engine_swept", { ids: removed, remaining: pool.size });
     syncWakeLock();
-    // 通用长等待静默探活：仅对 streaming 且静默 ≥90s 的引擎轻探 get_state（不碰 idle 引擎、不碰弹窗等待）
+    // 通用长等待静默探活：仅对 streaming/compacting 且静默 ≥90s 的引擎轻探 get_state（不碰 idle 引擎、不碰弹窗等待）
     const now = Date.now();
     for (const engine of pool.list()) {
-      if (engine.state !== "streaming") continue;
+      if (engine.state !== "streaming" && engine.state !== "compacting") continue;
       if (engine.extra?.restarting || engine.extra?.recoveryProbing) continue;
       const rpc = engine.rpc;
       if (!rpc || (rpc._openUiRequests?.size ?? 0) > 0) continue;
@@ -751,6 +759,7 @@ function piHealth(engine) {
   return {
     version: PI?.version ?? null, pid: snap.pid, state: snap.state,
     starting: snap.starting === true, startingMs: snap.startingMs ?? 0,
+    compacting: snap.compacting === true,
     cwd: engine?.extra?.cwd ?? INITIAL_CWD, mcp: [...(engine?.mcp ?? [])],
   };
 }
@@ -2068,6 +2077,7 @@ async function handleNewSession(engine, req, res) {
   }
   const rpc0 = engine.rpc;
   if (!rpc0) return fail(503, "PI_NOT_READY", "pi 未就绪");
+  if (rpc0.state === "compacting" || rpc0.lastGetState?.isCompacting === true) return fail(409, "CONFLICT", "正在压缩上下文：请先中止再新建会话");
   if (rpc0.state === "streaming" || rpc0.lastGetState?.isStreaming === true) return fail(409, "CONFLICT", "正在运行中：请先中止再新建会话");
   if (engine.extra.restarting) return fail(503, "PI_NOT_READY", "引擎正在重启中");
 
@@ -2207,9 +2217,11 @@ async function handleBuiltinCommand(engine, res, parsed) {
   const { kind } = route;
   const rpc = engine.rpc;
 
-  if (cmd.busy === "deny" && (rpc?.state === "streaming" || rpc?.lastGetState?.isStreaming === true)) {
-    log("warn", "builtin_command_busy", { engine: engine.id, name: cmd.name, cls: cmd.cls });
-    const message = `正在跑，先中止再执行 /${cmd.name}`;
+  const compacting = rpc?.state === "compacting" || rpc?.lastGetState?.isCompacting === true;
+  const streaming = rpc?.state === "streaming" || rpc?.lastGetState?.isStreaming === true;
+  if (cmd.busy === "deny" && (streaming || compacting)) {
+    log("warn", "builtin_command_busy", { engine: engine.id, name: cmd.name, cls: cmd.cls, compacting });
+    const message = compacting ? `正在压缩上下文：请先中止再执行 /${cmd.name}` : `正在跑，先中止再执行 /${cmd.name}`;
     sendJson(res, 409, { error: { code: "CONFLICT", message }, handled: false, code: "COMMAND_BUSY", message });
     return true;
   }
@@ -2252,6 +2264,9 @@ async function handlePrompt(engine, req, res) {
     const parsed = parseBuiltin(message);
     if (parsed && (await handleBuiltinCommand(engine, res, parsed))) return;
   }
+  if (rpc.state === "compacting" || rpc.lastGetState?.isCompacting === true) {
+    return sendJson(res, 409, { error: { code: "COMPACTING", message: "正在压缩上下文，请等待完成或点击「中止」取消压缩" } });
+  }
   const flushed = await attachCoordinator.flush(engine);
   if (flushed.waitedMs > 0) log("info", "prompt_waited_for_attach", { engine: engine.id, waitedMs: flushed.waitedMs, ok: flushed.ok });
 
@@ -2264,8 +2279,8 @@ async function handlePrompt(engine, req, res) {
     if (!STREAMING_BEHAVIORS.has(body.streamingBehavior)) return sendError(res, 400, "BAD_REQUEST", 'streamingBehavior 只能是 "steer" 或 "followUp"');
     const curModel = engine.rpc?.lastGetState?.model ?? null;
     const modelText = `${curModel?.provider ?? ""} ${curModel?.id ?? ""} ${curModel?.api ?? ""}`;
-    if (body.streamingBehavior === "steer" && /(?:^|[\s/])ext-provider(?:-acp)?(?:$|[\s/:-])/i.test(modelText)) {
-      return sendError(res, 400, "BAD_REQUEST", "当前模型（ext-provider-acp）不支持运行中插话（steer），请改用排队（followUp）");
+    if (body.streamingBehavior === "steer" && /(?:^|[\s/])extProvider(?:-acp)?(?:$|[\s/:-])/i.test(modelText)) {
+      return sendError(res, 400, "BAD_REQUEST", "当前模型（extProvider-acp）不支持运行中插话（steer），请改用排队（followUp）");
     }
     params.streamingBehavior = body.streamingBehavior;
   }
@@ -2283,7 +2298,7 @@ async function handleAbort(engine, res) {
   if (!requireRpc(engine, res)) return;
   if (engine.extra) engine.extra.lastAbortedAt = Date.now();
   try {
-    await engine.rpc.request("abort");
+    await engine.rpc.request("abort", {}, { timeoutMs: 15000, fixedTimeout: true });
     log("info", "abort_ok", { engine: engine.id });
     sendJson(res, 200, { ok: true });
   } catch (err) { sendRpcError(res, err, log); }

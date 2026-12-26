@@ -93,6 +93,20 @@ rl.on("line", (line) => {
 });
 `;
 
+// H-5 夹具：new_session 预分配一个尚未落盘的 sessionFile（真实 pi 空会话在首条消息前不写盘）
+const H5_FAKE_PI = FAKE_PI.replace(
+  `    case "new_session":
+      sessionFile = null;
+      sessionId = "fake-session-" + ++seq;
+      return reply({ cancelled: false });`,
+  `    case "new_session": {
+      const dir = path.join(process.env.PI_SHELL_SESSIONS_DIR || runtimeCwd, "unpersisted");
+      sessionFile = path.join(dir, "prealloc-" + ++seq + ".jsonl");
+      sessionId = "fake-session-" + seq;
+      return reply({ cancelled: false });
+    }`,
+);
+
 function freePort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -120,7 +134,7 @@ async function waitFor(fn, { ms = 20000, step = 100 } = {}) {
 }
 
 /** 夹具：假 agentDir（install 树 + 假 pi）+ 会话目录 + 项目目录 + 空 MCP 配置 + 独立日志 */
-function buildFixture(tag) {
+function buildFixture(tag, cliScript = FAKE_PI) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `pi-shell-reconnect-${tag}-`)));
   const agentDir = path.join(root, "agent");
   const pkgDir = path.join(agentDir, "install", "releases", "1.5.0", "node_modules", "@earendil-works", "pi-coding-agent");
@@ -131,7 +145,7 @@ function buildFixture(tag) {
     JSON.stringify({ name: "pi-coding-agent", version: "1.5.0", bin: { pi: "cli.js" } }, null, 2),
     "utf8",
   );
-  fs.writeFileSync(path.join(pkgDir, "cli.js"), FAKE_PI, "utf8");
+  fs.writeFileSync(path.join(pkgDir, "cli.js"), cliScript, "utf8");
   fs.writeFileSync(path.join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: {} }, null, 2), "utf8");
 
   const home = path.join(root, "home");
@@ -155,12 +169,13 @@ function buildFixture(tag) {
   const mcpShellConfig = path.join(root, "pi-shell-mcp.json");
   fs.writeFileSync(mcpShellConfig, JSON.stringify({ default: [], rules: [] }, null, 2), "utf8");
   const logFile = path.join(root, "logs", "bridge.log");
+  const lastSessionsFile = path.join(root, "pi-shell-last-sessions.json");
 
-  return { root, agentDir, home, project, sessionsDir, sessionFile, mcpShellConfig, logFile };
+  return { root, agentDir, home, project, sessionsDir, sessionFile, mcpShellConfig, logFile, lastSessionsFile };
 }
 
-async function startBridge(tag, env = {}) {
-  const fixture = buildFixture(tag);
+async function startBridge(tag, env = {}, cliScript = FAKE_PI) {
+  const fixture = buildFixture(tag, cliScript);
   const port = await freePort();
   let stderrText = "";
   const child = spawn(process.execPath, [BRIDGE_ENTRY], {
@@ -173,6 +188,7 @@ async function startBridge(tag, env = {}) {
       PI_SHELL_AGENT_SESSIONS_DIR: "",
       PI_SHELL_MCP_CONFIG: fixture.mcpShellConfig,
       PI_SHELL_ORIGINS_FILE: path.join(fixture.root, "sessions-origins.json"),
+      PI_SHELL_LAST_SESSIONS_FILE: fixture.lastSessionsFile,
       PI_SHELL_LOG_DIR: path.join(fixture.root, "logs"),
       PI_SHELL_LOG_FILE: fixture.logFile,
       PI_SHELL_CWD: fixture.home,
@@ -466,6 +482,68 @@ test("4) idle-sweep 回收（真实事故路径）→ 重连同样恢复", { tim
     await bridge.stop();
   }
 });
+test("6) H-5 空会话预分配未落盘路径 → 不记入记忆、释放后重连不报 NOT_FOUND", { timeout: 120000 }, async () => {
+  const bridge = await startBridge("h5", {}, H5_FAKE_PI);
+  try {
+    const client = "reconnect-h5";
+    await openFixtureSession(bridge, client);
+
+    // 先确认旧会话已经真的写入磁盘记忆
+    const oldRemembered = await waitFor(() => {
+      try {
+        const doc = JSON.parse(fs.readFileSync(bridge.fixture.lastSessionsFile, "utf8"));
+        return { ok: samePath(doc?.sessions?.[client]?.path, bridge.fixture.sessionFile), doc };
+      } catch {
+        return { ok: false };
+      }
+    }, { ms: 10000, step: 100 });
+    assert.equal(oldRemembered.ok, true, "打开旧会话后应先写入记忆");
+
+    // 新建空会话：fake pi 预分配一个磁盘上并不存在的 sessionFile（H-5）
+    const created = await bridge.api("/api/session/new", { method: "POST", client, body: {} });
+    assert.equal(created.status, 200, `new 应 200：${created.text.slice(0, 300)}`);
+    const preallocated = created.json?.state?.sessionFile;
+    assert.equal(typeof preallocated, "string", "fake pi 应返回预分配 sessionFile");
+    assert.equal(fs.existsSync(preallocated), false, "预分配空会话文件不应已落盘");
+
+    // 调思考级别触发 noteSessionForEngine（get_state 仍带未落盘路径）
+    const thinking = await bridge.api("/api/thinking", { method: "POST", client, body: { level: "high" } });
+    assert.equal(thinking.status, 200, `thinking 应 200：${thinking.text.slice(0, 300)}`);
+
+    // 磁盘记忆必须已清空（旧会话记忆被删除，未落盘路径不写入）
+    const cleared = await waitFor(() => {
+      try {
+        const doc = JSON.parse(fs.readFileSync(bridge.fixture.lastSessionsFile, "utf8"));
+        const sessions = doc?.sessions && typeof doc.sessions === "object" ? doc.sessions : {};
+        return { ok: Object.keys(sessions).length === 0, sessions };
+      } catch {
+        return { ok: true, sessions: {} };
+      }
+    }, { ms: 10000, step: 100 });
+    assert.equal(cleared.ok, true, `磁盘记忆应已清空，实际 ${JSON.stringify(cleared.sessions)}`);
+
+    await releaseEngine(bridge, client);
+
+    // 重连：因记忆已清空，不会尝试恢复未落盘路径，不应广播 session_attach_failed / NOT_FOUND
+    const sse = await openSse(bridge, client);
+    try {
+      const idled = await waitFor(async () => {
+        const { json } = await bridge.api("/api/health", { client });
+        return { ok: json?.pi?.state === "idle", json };
+      }, { ms: 20000 });
+      assert.equal(idled.ok, true, "重连后新引擎应 idle");
+      await sleep(1200);
+      const failedFrame = sse.frames.find((f) => f.type === "session_attach_failed");
+      assert.equal(failedFrame, undefined, `重连不应广播 session_attach_failed：${JSON.stringify(failedFrame)}`);
+    } finally {
+      sse.close();
+    }
+    assert.doesNotMatch(bridge.readLog(), /\|engine_restore_failed\|.*code=NOT_FOUND/, "重连不应报 NOT_FOUND");
+  } finally {
+    await bridge.stop();
+  }
+});
+
 test("5) 不回归 409：引擎被回收期间别的列打开了同一会话 → 重连不抢（CONFLICT）", { timeout: 120000 }, async () => {
   const bridge = await startBridge("conflict");
   try {

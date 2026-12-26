@@ -42,7 +42,7 @@ export function countActiveEngines(engines) {
     if (!engine) continue;
     const state = engine.state;
     const starting = state === "starting" || engine.rpc?.snapshot?.()?.starting === true;
-    const streaming = state === "streaming";
+    const streaming = state === "streaming" || state === "compacting";
     const busy = engine.busy === true;
     if (streaming || starting || busy) count += 1;
   }
